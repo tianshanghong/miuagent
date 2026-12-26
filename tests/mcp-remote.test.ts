@@ -718,6 +718,9 @@ describe('page MCP bridge and MV3 companion extension', () => {
     const manifest = JSON.parse(readFileSync(resolve(root, 'manifest.json'), 'utf8')) as Record<string, unknown>
     expect(manifest.manifest_version).toBe(3)
     expect(manifest.name).toBe('miuAgent Companion MCP Bridge')
+    expect(typeof manifest.description).toBe('string')
+    expect((manifest.description as string).length).toBeLessThanOrEqual(132)
+    expect(manifest.description).toBe('Connect miuAgent (DeepSeek Harness in your browser) to remote or local MCP servers that block browser CORS.')
     expect(manifest.icons).toEqual({
       16: 'icons/icon-16.png', 48: 'icons/icon-48.png', 128: 'icons/icon-128.png',
     })
@@ -890,7 +893,9 @@ describe('production companion extension packaging', () => {
     }
 
     const manifestText = new TextDecoder().decode(Buffer.from(output['manifest.json'] as string, 'base64'))
-    const manifest = JSON.parse(manifestText) as { content_scripts: Array<{ matches: string[] }> }
+    const manifest = JSON.parse(manifestText) as { description?: string; content_scripts: Array<{ matches: string[] }> }
+    expect(typeof manifest.description).toBe('string')
+    expect(manifest.description?.length ?? Infinity).toBeLessThanOrEqual(132)
     expect(manifest.content_scripts[0]?.matches).toEqual(['https://miuagent.com/*'])
     expect(manifestText).not.toContain('127.0.0.1')
     expect(manifestText).not.toContain('localhost')

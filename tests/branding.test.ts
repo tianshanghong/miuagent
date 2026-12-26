@@ -697,7 +697,13 @@ describe('packed miuAgent brand assets', () => {
         title: 'Run DeepSeek Harness Online in Your Browser — miuAgent',
         description: 'Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools.',
         canonical: 'https://miuagent.com/',
-        extra: ['Not affiliated with DeepSeek', 'Local backup', '/dsh/local', 'Open Workspace'],
+        extra: [
+          'Not affiliated with DeepSeek',
+          'Local backup',
+          '/dsh/local',
+          'Open Workspace',
+          'Privacy: the companion extension collects, stores, or transmits no personal data, browsing history, or analytics; it only relays user-configured MCP requests from https://miuagent.com with credentials omitted.',
+        ],
       },
       {
         path: 'zh/index.html',
@@ -705,7 +711,12 @@ describe('packed miuAgent brand assets', () => {
         title: 'DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent',
         description: 'miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：无需安装 Node.js、无需注册登录，支持 OPFS 持久化工作区、Python 3.13 双层沙盒、BYOK 密钥隔离与远端 MCP。',
         canonical: 'https://miuagent.com/zh',
-        extra: ['立即打开工作台', '本地备份', '/dsh/local'],
+        extra: [
+          '立即打开工作台',
+          '本地备份',
+          '/dsh/local',
+          '隐私说明：伴生扩展不收集、不存储也不上传任何个人数据、浏览历史或统计遥测，仅按用户配置中继来自 https://miuagent.com 的 MCP 请求且不携带 Cookie。',
+        ],
       },
     ] as const
     for (const page of landingPages) {

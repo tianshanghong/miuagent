@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "miuAgent Companion MCP Bridge",
   "version": "0.1.0",
-  "description": "Routes miuAgent remote MCP requests through the extension host to avoid browser CORS restrictions. No popup, no extra extension permissions beyond target host access.",
+  "description": "Connect miuAgent (DeepSeek Harness in your browser) to remote or local MCP servers that block browser CORS.",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
@@ -13,10 +13,19 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
-      "js": ["bridge-core.js", "content.js"],
+      "matches": [
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": [
+        "bridge-core.js",
+        "content.js"
+      ],
       "run_at": "document_start"
     }
   ],
-  "host_permissions": ["http://*/*", "https://*/*"]
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ]
 }

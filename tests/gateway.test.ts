@@ -832,6 +832,48 @@ describe('Cloudflare production entry, config and extension packaging', () => {
     expect(assetCalls).toBe(0)
   })
 
+  it('301-redirects legacy /?lang=zh root requests to /zh while preserving other query params and without touching ASSETS', async () => {
+    let assetCalls = 0
+    const redirectEnv = {
+      ...cfBase,
+      ASSETS: { fetch: async () => { assetCalls += 1; return new Response('asset') } },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    for (const method of ['GET', 'HEAD']) {
+      for (const [path, location] of [
+        ['/?lang=zh', 'https://miuagent.com/zh'],
+        ['/?lang=ZH', 'https://miuagent.com/zh'],
+        ['/?lang=zh&utm_source=v2ex', 'https://miuagent.com/zh?utm_source=v2ex'],
+        ['/?utm_source=v2ex&lang=zh', 'https://miuagent.com/zh?utm_source=v2ex'],
+      ] as const) {
+        const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`, { method }), redirectEnv)
+        expect(response.status, `${method} ${path}`).toBe(301)
+        expect(response.headers.get('location'), `${method} ${path}`).toBe(location)
+      }
+    }
+    expect(assetCalls).toBe(0)
+
+    const seen: string[] = []
+    const serveEnv = {
+      ...cfBase,
+      ASSETS: {
+        fetch: async (request: Request) => {
+          seen.push(request.url)
+          return new Response('<!doctype html><html><body>Home</body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          })
+        },
+      },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    for (const path of ['/', '/?lang=en']) {
+      const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`), serveEnv)
+      expect(response.status, path).toBe(200)
+    }
+    expect(seen).toEqual(['https://miuagent.com/', 'https://miuagent.com/?lang=en'])
+  })
+
   it('rewrites GET/HEAD /app and /zh to trailing-slash assets paths with 200 and HTML security headers', async () => {
     const seen: Array<{ url: string; method: string }> = []
     const env = {

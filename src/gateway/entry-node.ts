@@ -30,7 +30,17 @@ if (existsSync(publicDir)) {
   registerRoute('/about/', redirectTo('/'))
   registerRoute('/about/zh', redirectTo('/zh'))
   registerRoute('/about/zh/', redirectTo('/zh'))
-  registerRoute('/', serveHtmlFile('index.html'))
+  const serveHome = (c: Context): Response | Promise<Response> => {
+    const url = new URL(c.req.url)
+    if (url.searchParams.get('lang')?.toLowerCase() === 'zh') {
+      const params = new URLSearchParams(url.searchParams)
+      params.delete('lang')
+      const query = params.toString()
+      return c.redirect(`${url.origin}/zh${query === '' ? '' : `?${query}`}`, 301)
+    }
+    return serveHtmlFile('index.html')(c)
+  }
+  registerRoute('/', serveHome)
   registerRoute('/zh', serveHtmlFile('zh/index.html'))
   registerRoute('/zh/', serveHtmlFile('zh/index.html'))
   registerRoute('/app', serveHtmlFile('app/index.html'))

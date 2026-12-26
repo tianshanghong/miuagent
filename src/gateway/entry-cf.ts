@@ -240,6 +240,12 @@ export async function handleCloudflareRequest(request: Request, env: CfEnv): Pro
   }
   const isGetOrHead = request.method === 'GET' || request.method === 'HEAD'
   if (isGetOrHead) {
+    if (url.pathname === '/' && url.searchParams.get('lang')?.toLowerCase() === 'zh') {
+      const params = new URLSearchParams(url.searchParams)
+      params.delete('lang')
+      const query = params.toString()
+      return Response.redirect(`${url.origin}/zh${query === '' ? '' : `?${query}`}`, 301)
+    }
     if (url.pathname === '/about' || url.pathname === '/about/') {
       return Response.redirect(`${url.origin}/${url.search}`, 301)
     }
