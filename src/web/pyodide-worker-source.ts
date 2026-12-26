@@ -158,9 +158,6 @@ function lockGlobal(name, value) {
     try { globalThis[name] = value; } catch (e2) {}
   }
 }
-function makeBlobUrl(bytes, type) {
-  return URL.createObjectURL(new Blob([bytes], { type: type }));
-}
 function bytesEqual(a, b) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
@@ -208,27 +205,42 @@ function parsePythonArgs(argv) {
 }
 
 async function initialize(assets) {
-  let pyodideJsUrl = null;
-  let asmJsUrl = null;
-  let wasmUrl = null;
-  let stdlibUrl = null;
-  const nativeFetch = typeof fetch === 'function' ? fetch.bind(globalThis) : null;
+  const wasmBytes = new Uint8Array(assets.pyodideAsmWasm);
+  const stdlibBytes = new Uint8Array(assets.pythonStdlibZip);
+  const asmJsSource = new TextDecoder().decode(new Uint8Array(assets.pyodideAsmJs));
+  const pyodideJsSource = new TextDecoder().decode(new Uint8Array(assets.pyodideJs));
+  const nativeInstantiateStreaming = typeof WebAssembly !== 'undefined' && typeof WebAssembly.instantiateStreaming === 'function'
+    ? WebAssembly.instantiateStreaming.bind(WebAssembly)
+    : null;
+  let booting = true;
   try {
-    pyodideJsUrl = makeBlobUrl(assets.pyodideJs, 'text/javascript');
-    asmJsUrl = makeBlobUrl(assets.pyodideAsmJs, 'text/javascript');
-    wasmUrl = makeBlobUrl(assets.pyodideAsmWasm, 'application/wasm');
-    stdlibUrl = makeBlobUrl(assets.pythonStdlibZip, 'application/zip');
-    let booting = true;
-    globalThis.fetch = function sandboxFetch(input, init) {
+    globalThis.fetch = function sandboxFetch(input) {
       const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input && input.href ? input.href : input));
-      if (booting && nativeFetch) {
-        if (url === 'https://pyodide.local/pyodide.asm.wasm') return nativeFetch(wasmUrl, init);
-        if (url === 'https://pyodide.local/python_stdlib.zip') return nativeFetch(stdlibUrl, init);
+      if (booting) {
+        if (url === 'https://pyodide.local/pyodide.asm.wasm') {
+          return Promise.resolve(new Response(wasmBytes.slice(), { status: 200, headers: { 'Content-Type': 'application/wasm' } }));
+        }
+        if (url === 'https://pyodide.local/python_stdlib.zip') {
+          return Promise.resolve(new Response(stdlibBytes.slice(), { status: 200, headers: { 'Content-Type': 'application/zip' } }));
+        }
       }
-      throw new TypeError('Network access is disabled in the Pyodide sandbox');
+      return Promise.reject(new TypeError('Network access is disabled in the Pyodide sandbox'));
     };
-    importScripts(asmJsUrl);
-    importScripts(pyodideJsUrl);
+    if (nativeInstantiateStreaming) {
+      WebAssembly.instantiateStreaming = async function sandboxInstantiateStreaming(source, importObject) {
+        const response = await source;
+        if (booting && response && typeof response.clone === 'function') {
+          try {
+            return await nativeInstantiateStreaming(response.clone(), importObject);
+          } catch (e) {
+            return await WebAssembly.instantiate(await response.arrayBuffer(), importObject);
+          }
+        }
+        return nativeInstantiateStreaming(response, importObject);
+      };
+    }
+    (0, eval)(asmJsSource);
+    (0, eval)(pyodideJsSource);
     const init = globalThis.loadPyodide;
     if (typeof init !== 'function') throw new Error('Pyodide loadPyodide global is missing');
     const lockText = new TextDecoder().decode(assets.pyodideLockJson);
@@ -240,11 +252,10 @@ async function initialize(assets) {
       stderr: function (text) { stderr += text; },
       stdin: function () { return null; },
     });
-    booting = false;
   } finally {
-    const urls = [pyodideJsUrl, asmJsUrl, wasmUrl, stdlibUrl];
-    for (let i = 0; i < urls.length; i++) {
-      if (urls[i]) { try { URL.revokeObjectURL(urls[i]); } catch (e) {} }
+    booting = false;
+    if (nativeInstantiateStreaming) {
+      WebAssembly.instantiateStreaming = nativeInstantiateStreaming;
     }
   }
   lockGlobal('fetch', function blockedFetch() { throw new TypeError('Network access is disabled in the Pyodide sandbox'); });

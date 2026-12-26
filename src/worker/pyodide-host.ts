@@ -65,6 +65,55 @@ function containsPath(root: string, path: string): boolean {
   return root === '/' || path === root || path.startsWith(`${root}/`)
 }
 
+const TMP_ALIAS_INSTALLED = new WeakSet<object>()
+const SINGLE_PATH_VFS_METHODS = [
+  'readFileSync', 'existsSync', 'statSync', 'readdirSync', 'realpathSync', 'mkdirSync',
+  'writeFileSync', 'openFileSync', 'appendFileSync', 'truncateSync', 'chmodSync',
+  'unlinkSync', 'rmSync', 'mkdtempSync', 'whenReadable', 'open', 'opendir',
+] as const
+const TWO_PATH_VFS_METHODS = ['renameSync', 'linkSync'] as const
+
+/** Map absolute `/tmp` and `/tmp/...` paths onto `/dsh/tmp` so all tools share one temp namespace. */
+export function normalizeTmpVfsPath(path: string): string {
+  if (!path.startsWith('/')) return path
+  const hasTrailingSlash = path.length > 1 && path.endsWith('/')
+  const resolved = resolvePosixPath(path, '/')
+  let mapped: string | undefined
+  if (resolved === '/tmp') mapped = '/dsh/tmp'
+  else if (resolved.startsWith('/tmp/')) mapped = `/dsh/tmp${resolved.slice('/tmp'.length)}`
+  if (mapped === undefined) return path
+  return hasTrailingSlash ? `${mapped}/` : mapped
+}
+
+/** Idempotently alias `/tmp` -> `/dsh/tmp` on the host MemoryVfs instance and ensure `/dsh/tmp` exists. */
+export function installTmpAlias(vfs: object): void {
+  if (TMP_ALIAS_INSTALLED.has(vfs)) return
+  TMP_ALIAS_INSTALLED.add(vfs)
+  const record = vfs as Record<string, unknown>
+  for (const method of SINGLE_PATH_VFS_METHODS) {
+    const original = record[method]
+    if (typeof original !== 'function') continue
+    record[method] = function wrappedSinglePath(...args: unknown[]): unknown {
+      if (typeof args[0] === 'string') args[0] = normalizeTmpVfsPath(args[0])
+      return (original as (...inner: unknown[]) => unknown).apply(this, args)
+    }
+  }
+  for (const method of TWO_PATH_VFS_METHODS) {
+    const original = record[method]
+    if (typeof original !== 'function') continue
+    record[method] = function wrappedTwoPath(...args: unknown[]): unknown {
+      if (typeof args[0] === 'string') args[0] = normalizeTmpVfsPath(args[0])
+      if (typeof args[1] === 'string') args[1] = normalizeTmpVfsPath(args[1])
+      return (original as (...inner: unknown[]) => unknown).apply(this, args)
+    }
+  }
+  const existsSync = record.existsSync
+  const mkdirSync = record.mkdirSync
+  if (typeof existsSync === 'function' && typeof mkdirSync === 'function') {
+    if (!existsSync.call(vfs, '/dsh/tmp')) mkdirSync.call(vfs, '/dsh/tmp', { recursive: true })
+  }
+}
+
 /** Map a Landlock launcher path onto the Worker VFS (/tmp -> /dsh/tmp, drop /dev/null). */
 function mapLandlockPath(raw: string, cwd: string): string | undefined {
   const absolute = resolvePosixPath(raw, cwd)

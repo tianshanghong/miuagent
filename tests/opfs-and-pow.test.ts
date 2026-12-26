@@ -382,31 +382,59 @@ describe('OPFS platform config exclusion and image runtime persona', () => {
     expect(root2.getDirectory('home/profiles/web')?.children.has('cordis.patch.yml')).toBe(true)
   })
 
-  it('packs browser runtime facts into the image system-prompt personaSuffix while preserving personaPrefix', () => {
+  it('disables desktop harness-dev-context and packs miuagent-branding runtime prompt without shadowing', async () => {
     const imageBytes = new Uint8Array(readFileSync(resolve(process.cwd(), 'public', 'vfs', VFS_INTEGRITY.imageFile)))
     const entries = parseTar(new Uint8Array(gunzipSync(imageBytes)))
     const patch = entries.find(entry => entry.name === 'home/cordis.patch.yml')
     expect(patch).toBeDefined()
     const text = new TextDecoder().decode(patch?.bytes)
-    expect(text).toContain('system-prompt')
-    expect(text).toContain('personaPrefix')
-    expect(text).toContain('{{model}}')
-    expect(text).toContain('personaSuffix')
-    expect(text).toContain('dsh-web')
-    expect(text).toContain('Runtime environment:')
-    expect(text).toContain('Pyodide')
-    expect(text).toContain('Add workspace')
-    const suffixText = text.slice(text.indexOf('personaSuffix'))
-    expect(suffixText).not.toContain('{{')
-    expect(suffixText).toContain('binary-safe')
-    expect(suffixText).toContain('cp')
-    expect(suffixText).toContain('base64')
-    expect(suffixText).toContain('sha256sum')
-    expect(suffixText).toContain('if/then/fi')
-    expect(suffixText).toContain('LibreOffice')
-    expect(suffixText).toContain('Poppler')
-    expect(suffixText).toContain('document_render')
-    expect(suffixText).toContain('/dsh/home/attachments/v1/files')
+    expect(text).toContain('harness-dev-context')
+    expect(text).toMatch(/id:\s*harness-dev-context[\s\S]{0,80}disabled:\s*true/u)
+    expect(text).toContain('ui-brand-miuagent')
+    expect(text).not.toContain('personaSuffix')
+
+    const bundledPlugin = entries.find(entry => entry.name === 'node_modules/miuagent-branding/lib/index.js')
+    expect(bundledPlugin).toBeDefined()
+    const bundledSource = new TextDecoder().decode(bundledPlugin?.bytes)
+    expect(bundledSource).toContain('miuagent:runtime-environment')
+    expect(bundledSource).toContain('DEPLOYMENT_PERSONA_SUFFIX')
+    expect(bundledSource).toContain('BROWSER_RUNTIME_PROMPT')
+    expect(bundledSource).toContain('/dsh/tmp')
+    const localPluginPath = resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'index.js')
+
+    const { pathToFileURL } = await import('node:url')
+    const plugin = await import(pathToFileURL(localPluginPath).href) as {
+      name: string
+      inject: string[]
+      BROWSER_RUNTIME_PROMPT: string
+      apply: (ctx: {
+        systemPrompt: {
+          getSectionOrder: (key: string) => number
+          section: (entry: { name: string; order: number; text: string }) => void
+        }
+      }) => void
+    }
+    expect(plugin.name).toBe('miuagent-branding')
+    expect(plugin.inject).toEqual(['systemPrompt'])
+    const registered: Array<{ name: string; order: number; text: string }> = []
+    plugin.apply({
+      systemPrompt: {
+        getSectionOrder: key => key === 'DEPLOYMENT_PERSONA_SUFFIX' ? 10200 : -1,
+        section: entry => { registered.push(entry) },
+      },
+    })
+    expect(registered).toHaveLength(1)
+    expect(registered[0]?.name).toBe('miuagent:runtime-environment')
+    expect(registered[0]?.order).toBe(10201)
+    const promptText = registered[0]?.text ?? ''
+    expect(promptText).not.toContain('{{')
+    for (const token of [
+      'Runtime environment:', 'miuAgent', 'dsh-web', 'Pyodide', 'Add workspace',
+      'binary-safe', 'cp', 'base64', 'sha256sum', 'if/then/fi', 'LibreOffice', 'Poppler',
+      'document_render', '/dsh/home/attachments/v1/files', '/dsh/tmp',
+    ]) {
+      expect(promptText, token).toContain(token)
+    }
   })
 })
 

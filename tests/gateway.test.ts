@@ -302,7 +302,7 @@ describe('free pool guardrails', () => {
     expect(error.error.message).toContain('Settings → Models')
   })
 
-  it('rejects models outside the free allow-list and truncates max_tokens above 4096', async () => {
+  it('rejects models outside the free allow-list and clamps max_tokens to default 16384 or FREE_MAX_TOKENS', async () => {
     const { app } = makeApp()
     const token = await getToken(app)
     const rejected = await freeRequest(app, token, IP_A, messagesBody({ model: 'deepseek-v4-pro' }))
@@ -321,7 +321,14 @@ describe('free pool guardrails', () => {
     const ok = await freeRequest(custom.app, customToken, IP_A, messagesBody({ max_tokens: 256000 }))
     expect(ok.status).toBe(200)
     await ok.text()
-    expect(JSON.parse(capturedBody).max_tokens).toBe(4096)
+    expect(JSON.parse(capturedBody).max_tokens).toBe(16384)
+
+    const overridden = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key', FREE_MAX_TOKENS: '8192' }, { fetchImpl })
+    const overriddenToken = await getToken(overridden.app)
+    const okOverride = await freeRequest(overridden.app, overriddenToken, IP_A, messagesBody({ max_tokens: 256000 }))
+    expect(okOverride.status).toBe(200)
+    await okOverride.text()
+    expect(JSON.parse(capturedBody).max_tokens).toBe(8192)
   })
 
   it('trips the global daily budget breaker with 429 + exhaustion header, while BYOK bypasses it', async () => {
@@ -384,7 +391,7 @@ describe('free pool guardrails', () => {
     const ok = await freeRequest(custom.app, customToken, IP_A, messagesBody({ max_tokens: 256000.9 }), '/anthropic/v1/messages')
     expect(ok.status).toBe(200)
     await ok.text()
-    expect(JSON.parse(captured).max_tokens).toBe(4096)
+    expect(JSON.parse(captured).max_tokens).toBe(16384)
     const fractional = await freeRequest(custom.app, customToken, IP_A, messagesBody({ max_tokens: 100.9 }), '/anthropic/v1/messages')
     expect(fractional.status).toBe(200)
     await fractional.text()

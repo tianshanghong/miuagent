@@ -29,7 +29,7 @@ import {
 import { gzipBytes, isCredentialsPath, openOpfs, snapshotVfsToTarGz, type OpfsPersistence } from './opfs.ts'
 import { LocalMountHost } from './local-mount-host.ts'
 import {
-  applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, resolvePyodideGrants,
+  applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, installTmpAlias, resolvePyodideGrants,
   sanitizePyodideEnv, type PyodideAssetLoader, type PyodidePolicy, type PyodideVfs,
 } from './pyodide-host.ts'
 import { QuotaClient } from './quota-client.ts'
@@ -314,6 +314,7 @@ async function readOverlayFile(overlay: Uint8Array, targetName: string): Promise
 }
 
 async function wireVfs(vfs: MemoryVfs, opfs: OpfsPersistence | undefined): Promise<void> {
+  installTmpAlias(vfs)
   const persistedNamedRefs = await getNamedRefs().catch(() => ({} as Record<string, NamedRefEntry>))
   const hasByok = Boolean(await getByokApiKey().catch(() => undefined))
   const scrubState: CredentialScrubState = {
@@ -341,7 +342,11 @@ async function wireVfs(vfs: MemoryVfs, opfs: OpfsPersistence | undefined): Promi
         try {
           // Synchronous rewrite closes the window where plaintext could be read
           // or mirrored; the re-entrant mutation is ignored by the flag above.
-          vfs.writeFileSync(target, text)
+          vfs.writeFileSync(target, text, { mode: 0o600 })
+          // MemoryVfs only applies `mode` when creating an entry and keeps an
+          // existing file's bits on rewrite, so enforce owner-only explicitly
+          // when the credentials file was first created with the default 0644.
+          vfs.chmodSync(target, 0o600)
         } catch (error) {
           console.warn('dsh-web vault: failed to sanitize credentials file', error)
         } finally {

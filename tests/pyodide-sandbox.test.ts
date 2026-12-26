@@ -9,12 +9,12 @@ import { expectedPyodideSha256, verifyPyodideResponse } from '../src/worker/fetc
 import { applySecurityHeaders, HTML_CSP } from '../src/gateway/app.ts'
 import {
   PYODIDE_MAX_FILE_BYTES, PYODIDE_MAX_TOTAL_BYTES,
-  applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, sanitizePyodideEnv,
-  type PyodidePolicy, type PyodideVfs,
+  applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, installTmpAlias, normalizeTmpVfsPath,
+  sanitizePyodideEnv, type PyodidePolicy, type PyodideVfs,
 } from '../src/worker/pyodide-host.ts'
 import { createChildProcessModule, parseLandlockPolicy, type PythonExecRequest, type PythonExecResult } from '../src/worker/shell-supervisor.ts'
 import { isDshWebShellStartFrame, runDshWebShellProcess } from '../src/worker/shell-child.ts'
-import { buildSandboxIframeHtml } from '../src/web/pyodide-sandbox.ts'
+import { buildSandboxIframeHtml, buildSandboxSrcdoc } from '../src/web/pyodide-sandbox.ts'
 import { buildPyodideWorkerSource } from '../src/web/pyodide-worker-source.ts'
 import { installFetchInterceptor } from '../src/worker/fetch-interceptor.ts'
 
@@ -633,6 +633,62 @@ describe('Pyodide worker /tmp bridge', () => {
     expect(source).toContain("FS.symlink('/dsh/tmp', '/tmp')")
     expect(source).toContain("FS.lstat('/tmp')")
     expect(source).toContain("FS.readlink('/tmp') === '/dsh/tmp'")
+  })
+
+  it('aliases /tmp to /dsh/tmp at the host MemoryVfs boundary idempotently', async () => {
+    expect(normalizeTmpVfsPath('/tmp')).toBe('/dsh/tmp')
+    expect(normalizeTmpVfsPath('/tmp/sub/file.py')).toBe('/dsh/tmp/sub/file.py')
+    expect(normalizeTmpVfsPath('/tmp/')).toBe('/dsh/tmp/')
+    expect(normalizeTmpVfsPath('/tmp2/file.py')).toBe('/tmp2/file.py')
+    expect(normalizeTmpVfsPath('tmp/file.py')).toBe('tmp/file.py')
+
+    const { vfs } = makeVfs()
+    installTmpAlias(vfs)
+    const wrappedWrite = vfs.writeFileSync
+    installTmpAlias(vfs)
+    expect(vfs.writeFileSync).toBe(wrappedWrite)
+    expect(vfs.existsSync('/dsh/tmp')).toBe(true)
+
+    vfs.mkdirSync('/tmp/sub', { recursive: true })
+    vfs.writeFileSync('/tmp/sub/script.py', 'print(1)\n')
+    expect(vfs.existsSync('/dsh/tmp/sub/script.py')).toBe(true)
+    expect(await vfs.promises.readFile('/tmp/sub/script.py', 'utf8')).toBe('print(1)\n')
+    expect(await vfs.promises.readFile('/dsh/tmp/sub/script.py', 'utf8')).toBe('print(1)\n')
+
+    vfs.renameSync('/tmp/sub/script.py', '/tmp/sub/moved.py')
+    expect(vfs.existsSync('/dsh/tmp/sub/script.py')).toBe(false)
+    expect(vfs.existsSync('/dsh/tmp/sub/moved.py')).toBe(true)
+
+    vfs.mkdirSync('/tmp2', { recursive: true })
+    vfs.writeFileSync('/tmp2/keep.txt', 'stay')
+    expect(vfs.existsSync('/tmp2/keep.txt')).toBe(true)
+    expect(vfs.existsSync('/dsh/tmp2/keep.txt')).toBe(false)
+  })
+})
+
+describe('Pyodide WebKit opaque-origin bootstrap', () => {
+  it('boots purely from in-memory buffers without blob URLs, nativeFetch, or importScripts', () => {
+    const source = buildPyodideWorkerSource()
+    expect(source).not.toContain('makeBlobUrl')
+    expect(source).not.toContain('nativeFetch')
+    expect(source).not.toContain('importScripts(asmJsUrl)')
+    expect(source).not.toContain('importScripts(pyodideJsUrl)')
+    expect(source).toContain('application/wasm')
+    expect(source).toContain('application/zip')
+    expect(source).toContain('new Response(')
+    expect(source).toContain('WebAssembly.instantiateStreaming')
+    expect(source).toContain('WebAssembly.instantiate(await response.arrayBuffer()')
+    expect(source).toContain('(0, eval)(asmJsSource)')
+    expect(source).toContain('(0, eval)(pyodideJsSource)')
+
+    const srcdoc = buildSandboxSrcdoc()
+    const workerDecl = srcdoc.indexOf('const worker = new Worker(workerUrl);')
+    const revokeDef = srcdoc.indexOf('const revokeWorkerUrl =')
+    expect(workerDecl).toBeGreaterThan(-1)
+    expect(revokeDef).toBeGreaterThan(workerDecl)
+    expect(srcdoc).not.toContain('const worker = new Worker(workerUrl);URL.revokeObjectURL(workerUrl);')
+    expect(srcdoc).toContain('worker.onmessage = (event) => { revokeWorkerUrl();')
+    expect(srcdoc).toContain('worker.onerror = (event) => {  revokeWorkerUrl();')
   })
 })
 

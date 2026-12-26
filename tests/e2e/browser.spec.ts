@@ -666,9 +666,33 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
   await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toContainText('Local-first in your browser')
   await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toContainText('Companion Extension')
 
-  await sendMessage(page, 'write hello.txt xylophone-v21-marker')
-  await expect(page.getByText('Done. I wrote', { exact: false })).toBeVisible({ timeout: 60_000 })
-  await expect(page.getByText(HELLO_VFS, { exact: false }).first()).toBeVisible()
+  const agentBodies: Array<{ system?: unknown; tools?: unknown }> = []
+  const captureAgentRequest = (request: { method(): string; url(): string; postData(): string | null }): void => {
+    if (request.method() !== 'POST') return
+    if (!request.url().includes('/anthropic/') || !request.url().includes('/messages')) return
+    const raw = request.postData()
+    if (raw === null) return
+    try {
+      const parsed = JSON.parse(raw) as { system?: unknown; tools?: unknown }
+      if (Array.isArray(parsed.tools) && parsed.tools.length > 0) agentBodies.push(parsed)
+    } catch {
+      // ignore non-JSON bodies
+    }
+  }
+  page.on('request', captureAgentRequest)
+  try {
+    await sendMessage(page, 'write hello.txt xylophone-v21-marker')
+    await expect(page.getByText('Done. I wrote', { exact: false })).toBeVisible({ timeout: 60_000 })
+    await expect(page.getByText(HELLO_VFS, { exact: false }).first()).toBeVisible()
+  } finally {
+    page.off('request', captureAgentRequest)
+  }
+  expect(agentBodies.length).toBeGreaterThan(0)
+  const serializedSystem = JSON.stringify(agentBodies[0]?.system ?? '')
+  expect(serializedSystem).toContain('miuAgent')
+  expect(serializedSystem).toContain('Pyodide')
+  expect(serializedSystem).toContain('/dsh/tmp')
+  expect(serializedSystem).not.toContain('pnpm run dev:web')
 
   // Session search is disabled by default: no /wasm/ request on boot or during normal chat.
   expect(wasmRequests).toHaveLength(0)
@@ -1044,6 +1068,14 @@ test('8. dual-sandbox Pyodide runs python3 from bash, verifies assets, blocks re
   await expect(tmpReply).toContainText('A=TMP_FROM_PY', { timeout: 120_000 })
   await expect(tmpReply).toContainText('B=TMP_FROM_PY')
   await expect(tmpReply).toContainText('PY2=TMP_FROM_PY')
+
+  // Files created via the write tool under /tmp share /dsh/tmp with bash and python3.
+  await sendMessage(page, 'write file: /tmp/e2e_tmp_check.py print("TMP_WRITE_TOOL_OK")')
+  await expect(page.getByText('Write result:', { exact: false }).last()).toContainText('/tmp/e2e_tmp_check.py', { timeout: 60_000 })
+  await sendMessage(page, 'run bash: ls /tmp/e2e_tmp_check.py && python3 /tmp/e2e_tmp_check.py')
+  const writeTmpReply = page.getByText('Bash result:', { exact: false }).last()
+  await expect(writeTmpReply).toContainText('/tmp/e2e_tmp_check.py', { timeout: 120_000 })
+  await expect(writeTmpReply).toContainText('TMP_WRITE_TOOL_OK')
 
   expect(pyodideRequests).toHaveLength(5)
   expect(externalRequests).toEqual([])

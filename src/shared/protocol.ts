@@ -208,7 +208,7 @@ export interface QuotaClaimResponse {
 }
 
 export const DEFAULT_FREE_MODEL = 'deepseek-flash'
-export const FREE_MAX_TOKENS = 4096
+export const FREE_MAX_TOKENS = 16384
 export const FREE_MAX_BODY_BYTES = 1024 * 1024
 export const FREE_ASR_MAX_BODY_BYTES = 6 * 1024 * 1024
 export const BYOK_MAX_BODY_BYTES = 6 * 1024 * 1024

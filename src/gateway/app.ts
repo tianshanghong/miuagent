@@ -24,6 +24,7 @@ export interface GatewayConfig {
   readonly deepseekApiKey: string | undefined
   readonly hmacSecret: string
   readonly freeAllowedModels: readonly string[]
+  readonly freeMaxTokens: number
   readonly freeMaxBodyBytes: number
   readonly freeAsrMaxBodyBytes: number
   readonly freeAllowSpeech: boolean
@@ -89,6 +90,7 @@ export function resolveGatewayConfig(env: Env, options: GatewayConfigOptions = {
     deepseekApiKey: env.DEEPSEEK_API_KEY || undefined,
     hmacSecret: mode === 'deepseek' ? env.QUOTA_HMAC_SECRET as string : (env.QUOTA_HMAC_SECRET || 'dsh-web-dev-secret-change-me'),
     freeAllowedModels: (env.FREE_ALLOWED_MODELS ?? DEFAULT_FREE_MODEL).split(',').map(v => v.trim()).filter(Boolean),
+    freeMaxTokens: Math.max(1, intEnv(env, 'FREE_MAX_TOKENS', FREE_MAX_TOKENS)),
     freeMaxBodyBytes: intEnv(env, 'FREE_MAX_BODY_BYTES', FREE_MAX_BODY_BYTES),
     freeAsrMaxBodyBytes: intEnv(env, 'FREE_ASR_MAX_BODY_BYTES', FREE_ASR_MAX_BODY_BYTES),
     freeAllowSpeech: !['0', 'false'].includes((env.FREE_ALLOW_SPEECH ?? '').trim().toLowerCase()),
@@ -455,6 +457,9 @@ function planMock(body: unknown): MockPlan {
     if (toolName === 'grep') {
       return { text: `Grep result:\n${lastToolResultText(messages).slice(0, 6000)}` }
     }
+    if (toolName === 'write' && !lastToolResultText(messages).includes(MOCK_WRITE_PATH)) {
+      return { text: `Write result:\n${lastToolResultText(messages).slice(0, 1200)}` }
+    }
     return { text: `Done. I wrote \`${MOCK_WRITE_PATH}\` using the write tool.` }
   }
   if (tools.some(tool => tool?.name === 'glob')) {
@@ -497,6 +502,18 @@ function planMock(body: unknown): MockPlan {
           id: 'toolu_mock_bash_1',
           name: 'bash',
           input: { command: (bash[1] as string).trim(), description: 'mock bash command' },
+        },
+      }
+    }
+  }
+  if (hasWriteTool) {
+    const writeFile = /write\s+file:[ \t]*(\S+)[ \t]+([\s\S]+)/i.exec(promptText)
+    if (writeFile !== null) {
+      return {
+        toolUse: {
+          id: 'toolu_mock_write_file_1',
+          name: 'write',
+          input: { file_path: writeFile[1] as string, content: `${writeFile[2] as string}\n` },
         },
       }
     }
@@ -1001,8 +1018,8 @@ export function createGatewayApp(config: GatewayConfig): Hono {
           [HEADER_PROXY_MODE]: 'anon-free',
         }, 'model_not_allowed')
       }
-      const requestedMax = typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens) ? body.max_tokens : FREE_MAX_TOKENS
-      body.max_tokens = Math.max(1, Math.min(Math.trunc(requestedMax), FREE_MAX_TOKENS))
+      const requestedMax = typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens) ? body.max_tokens : config.freeMaxTokens
+      body.max_tokens = Math.max(1, Math.min(Math.trunc(requestedMax), config.freeMaxTokens))
       bodyBytes = encoder.encode(JSON.stringify(body))
     }
 
