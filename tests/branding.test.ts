@@ -1,0 +1,844 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { gunzipSync } from 'node:zlib'
+import { describe, expect, it } from 'vitest'
+import { parseTar } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/tar.ts'
+import { VFS_INTEGRITY } from '../src/generated/vfs-integrity.ts'
+import {
+  createUiLocaleController, detectBrowserLocale, formatDismissNoticeLabel, formatEphemeralModeBanner,
+  formatLocalMountDiskFailure, formatLocalMountRootReadError, formatLocalMountStaleFile,
+  formatLocalMountUnmountedWarning, formatLocalMountUnsafeDirDelete, formatLockConflictBanner,
+  formatMcpCorsBanner, formatMcpCorsGuideLabel, formatQuotaExhaustedBanner, normalizeUiLocale,
+  type LocalMountDiskAction, type UiLocale,
+} from '../src/web/i18n.ts'
+
+type Child = unknown
+interface VNode {
+  type: unknown
+  props: Record<string, unknown>
+  children: Child[]
+}
+
+function textOf(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (node !== null && typeof node === 'object') return textOf((node as VNode).children)
+  return ''
+}
+
+function findAll(node: unknown, predicate: (node: VNode) => boolean): VNode[] {
+  const out: VNode[] = []
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) { value.forEach(visit); return }
+    if (value === null || typeof value !== 'object') return
+    const vnode = value as VNode
+    if (typeof vnode.type === 'string' && predicate(vnode)) out.push(vnode)
+    for (const child of vnode.children ?? []) visit(child)
+  }
+  visit(node)
+  return out
+}
+
+describe('host shell bilingual i18n', () => {
+  it('normalizes UI locale tags and detects the first zh*/en* browser preference', () => {
+    for (const tag of ['zh', 'zh-CN', 'zh-TW', 'ZH-Hans', ' zh-HK ']) {
+      expect(normalizeUiLocale(tag), tag).toBe('zh')
+    }
+    for (const tag of ['en', 'en-US', 'ja', 'fr', undefined, '']) {
+      expect(normalizeUiLocale(tag), String(tag)).toBe('en')
+    }
+    expect(detectBrowserLocale({ languages: ['zh-CN', 'en-US'] })).toBe('zh')
+    expect(detectBrowserLocale({ languages: ['en-US', 'zh-CN'] })).toBe('en')
+    expect(detectBrowserLocale({ languages: ['ja-JP', 'zh-TW'] })).toBe('zh')
+    expect(detectBrowserLocale({ languages: ['ja-JP', 'fr-FR'] })).toBe('en')
+    expect(detectBrowserLocale({ languages: [], language: 'zh-CN' })).toBe('zh')
+    expect(detectBrowserLocale({})).toBe('en')
+    expect(detectBrowserLocale({ language: 'en-GB' })).toBe('en')
+    expect(detectBrowserLocale({ languages: ['ja-JP'] })).toBe('en')
+  })
+
+  it('tracks browser fallback until dsh sync, only notifies real changes, and unsubscribes', () => {
+    const nav = { languages: ['zh-CN', 'en-US'] }
+    const controller = createUiLocaleController(nav)
+    expect(controller.getLocale()).toBe('zh')
+    const seen: UiLocale[] = []
+    const unsubscribe = controller.subscribe(locale => { seen.push(locale) })
+
+    // Chinese browser + Settings -> English must become authoritative English.
+    controller.sync('en-US')
+    expect(controller.getLocale()).toBe('en')
+    expect(seen).toEqual(['en'])
+
+    controller.sync('en')
+    expect(seen).toEqual(['en'])
+
+    controller.sync('zh-Hans')
+    expect(controller.getLocale()).toBe('zh')
+    expect(seen).toEqual(['en', 'zh'])
+
+    unsubscribe()
+    controller.sync('en')
+    expect(controller.getLocale()).toBe('en')
+    expect(seen).toEqual(['en', 'zh'])
+  })
+
+  it('formats every shell banner and local-mount notice in English and Chinese', () => {
+    expect(formatLockConflictBanner('en')).toBe('Another tab is already running miuAgent. Loading is paused to prevent local data conflicts. Close the other tab and reload.')
+    expect(formatLockConflictBanner('zh')).toBe('检测到另一个标签页正在运行 miuAgent，为防止本地数据冲突已暂停加载，请关闭其他标签页后刷新。')
+    expect(formatEphemeralModeBanner('en')).toBe('Browser storage (OPFS) is unavailable in this window (e.g. private browsing). Running in temporary memory; data will not persist after reload.')
+    expect(formatEphemeralModeBanner('zh')).toBe('当前浏览器环境不支持 OPFS（如无痕模式），已降级为临时内存运行，刷新后数据不会保留。')
+    expect(formatQuotaExhaustedBanner('en')).toBe('Daily free quota exhausted. Open Settings → Models and enter your own DeepSeek API key to continue.')
+    expect(formatQuotaExhaustedBanner('zh')).toBe('免费额度已用完，请点击 Settings → Models 填入你自己的 DeepSeek API Key 继续使用。')
+    expect(formatMcpCorsBanner('https://mcp.example', 'en')).toBe('Remote MCP (https://mcp.example) does not allow browser CORS. Install and enable the miuAgent Companion extension, then reload (CORS-enabled MCP servers need no extension).')
+    expect(formatMcpCorsBanner('https://mcp.example', 'zh')).toBe('远程 MCP（https://mcp.example）未开放浏览器 CORS，无法直连。请安装并启用 miuAgent 伴生扩展后刷新页面（支持 CORS 的 MCP 无需扩展）。')
+    expect(formatMcpCorsGuideLabel('en')).toBe('Setup guide →')
+    expect(formatMcpCorsGuideLabel('zh')).toBe('安装指南 →')
+    expect(formatDismissNoticeLabel('en')).toBe('Dismiss notice')
+    expect(formatDismissNoticeLabel('zh')).toBe('关闭提示')
+
+    expect(formatLocalMountUnmountedWarning('en', '/dsh/local/proj')).toBe('Directory /dsh/local/proj is not bound to your local disk (local folder permission resets after reload). This write is kept only in browser memory; click Add workspace in the sidebar and re-select the folder to resume syncing.')
+    expect(formatLocalMountUnmountedWarning('zh', '/dsh/local/proj')).toBe('目录 /dsh/local/proj 当前未绑定本机硬盘（刷新页面后会释放本地目录授权），本次写入仅保存在浏览器内存中；请点击侧边栏 Add workspace 重新选择原目录以恢复同步。')
+    expect(formatLocalMountUnmountedWarning('en')).toBe('Local folder is not bound to your local disk.')
+    expect(formatLocalMountUnmountedWarning('zh')).toBe('本地目录未绑定本机硬盘。')
+    expect(formatLocalMountRootReadError('en', 'NotAllowedError', 'denied')).toBe('Could not read the selected local folder (NotAllowedError: denied). Click Add workspace in the sidebar to grant access and try again.')
+    expect(formatLocalMountRootReadError('zh', 'NotAllowedError', 'denied')).toBe('无法读取所选本地目录（NotAllowedError: denied）。请重新点击侧边栏 Add workspace 授权后重试。')
+    expect(formatLocalMountStaleFile('en', 'readme.txt')).toBe('Local file readme.txt was modified externally; skipped overwrite and synced the latest disk version.')
+    expect(formatLocalMountStaleFile('zh', 'readme.txt')).toBe('本地文件 readme.txt 已被外部修改，已跳过覆盖并同步磁盘最新版本。')
+    expect(formatLocalMountUnsafeDirDelete('en', 'sub')).toBe('Local directory sub contains externally modified or unmounted files; skipped deletion and synced the latest disk state.')
+    expect(formatLocalMountUnsafeDirDelete('zh', 'sub')).toBe('本地目录 sub 包含外部修改或未挂载文件，已跳过删除并同步磁盘最新状态。')
+
+    const actions: Record<LocalMountDiskAction, { en: string; zh: string }> = {
+      'create-parent': { en: 'create parent directory for', zh: '创建父目录' },
+      'stat-file': { en: 'inspect', zh: '探测文件' },
+      'stat-parent': { en: 'inspect parent directory for', zh: '探测父目录' },
+      'stat-dir': { en: 'inspect directory', zh: '探测目录' },
+      'sync-disk': { en: 'sync to disk', zh: '同步到磁盘' },
+    }
+    for (const [action, wording] of Object.entries(actions) as Array<[LocalMountDiskAction, { en: string; zh: string }]>) {
+      expect(formatLocalMountDiskFailure('en', 'sub/a.txt', action, 'NotAllowedError', 'denied'))
+        .toBe(`Failed to ${wording.en} local file sub/a.txt (NotAllowedError: denied). Click Add workspace in the sidebar to grant access and try again.`)
+      expect(formatLocalMountDiskFailure('zh', 'sub/a.txt', action, 'NotAllowedError', 'denied'))
+        .toBe(`本地文件 sub/a.txt ${wording.zh}失败（NotAllowedError: denied）。请重新点击侧边栏 Add workspace 授权后重试。`)
+    }
+  })
+})
+
+describe('miuagent-branding local client plugin', () => {
+  it('registers the Warm Editorial Paper tokens, 5 public slots, brand DOM and style cleanup', () => {
+    const manifest = JSON.parse(readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'package.json'), 'utf8')) as { dsh?: { client?: { inject?: string[] } } }
+    expect(manifest.dsh?.client?.inject).toContain('@deepseek-ai/dsh-client-locale')
+    const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
+    expect(source).not.toMatch(/^\s*(?:import|export)\s/mu)
+
+    let registration: { id?: string; factory?: (req: (id: string) => unknown) => { inject: string[]; apply: (ctx: unknown) => void } } | undefined
+    const styles: Array<{
+      attributes: Record<string, string>
+      textContent: string
+      removed: boolean
+      setAttribute(name: string, value: string): void
+      getAttribute(name: string): string | undefined
+      remove(): void
+    }> = []
+    const parentChildren: unknown[] = []
+    const windowMock: {
+      __ModuleLoader__: { load(entry: typeof registration): void }
+      __DSH_LOCAL_BACKUP__?: {
+        isEphemeral(): boolean
+        exportBackup(): Promise<{ filename: string; byteLength: number }>
+        importBackup(file: File): Promise<{ fileCount: number; dirCount: number }>
+      }
+      __DSH_UI_LOCALE__?: { sync(activeLocale: string): void }
+      localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void }
+    } = { __ModuleLoader__: { load(entry: typeof registration) { registration = entry } } }
+    const rootElement = { inert: false }
+    const documentMock = {
+      body: { tagName: 'BODY' },
+      head: {
+        appendChild(node: (typeof styles)[number]) {
+          parentChildren.push(node)
+          return node
+        },
+      },
+      getElementById(id: string) {
+        return id === 'root' ? rootElement : null
+      },
+      createElement(tag: string) {
+        const node = {
+          tagName: tag.toUpperCase(),
+          attributes: {} as Record<string, string>,
+          textContent: '',
+          removed: false,
+          setAttribute(name: string, value: string) { node.attributes[name] = value },
+          getAttribute(name: string) { return node.attributes[name] },
+          remove() { node.removed = true },
+        }
+        if (tag === 'style') styles.push(node)
+        return node
+      },
+    }
+    new Function('window', 'document', source)(windowMock, documentMock)
+    expect(registration?.id).toBe('miuagent-branding')
+    expect(typeof registration?.factory).toBe('function')
+
+    const createElement = (type: unknown, props: Record<string, unknown> | null, ...children: Child[]): VNode => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity),
+    })
+    const reactEffectCleanups: Array<() => void | (() => void)> = []
+    const React = {
+      createElement,
+      Fragment: 'Fragment',
+      useState(initial: unknown) {
+        return [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}]
+      },
+      useRef(initial: unknown) {
+        return { current: initial }
+      },
+      useEffect(effect: () => void | (() => void)) {
+        const cleanup = effect()
+        if (typeof cleanup === 'function') reactEffectCleanups.push(cleanup)
+      },
+    }
+    const plugin = registration!.factory!((id: string) => {
+      if (id === 'react') return React
+      throw new Error(`unexpected require: ${id}`)
+    })
+    expect(plugin.inject).toEqual(['slots', 'theme', 'locale'])
+
+    const overrideCalls: Array<{ source: string; tokens: Record<string, { light: string; dark: string }> }> = []
+    const localeCalls: Array<{ namespace: string; dictionaries: Record<string, Record<string, string>> }> = []
+    const effects: Array<() => void> = []
+    const syncedLocales: string[] = []
+    const localeListeners = new Set<() => void>()
+    let activeLocale = 'en'
+    windowMock.__DSH_UI_LOCALE__ = { sync: value => { syncedLocales.push(value) } }
+    const slots = new Map<string, { options: Record<string, unknown>; component: (props: Record<string, unknown>) => unknown }>()
+    const ctx = {
+      theme: {
+        overrideTokens(source: string, tokens: Record<string, { light: string; dark: string }>) {
+          overrideCalls.push({ source, tokens })
+          return () => {}
+        },
+      },
+      locale: {
+        register(namespace: string, dictionaries: Record<string, Record<string, string>>) {
+          localeCalls.push({ namespace, dictionaries })
+          return () => {}
+        },
+        getLocale() { return { active: activeLocale } },
+        getSnapshot() { return { active: activeLocale } },
+        subscribe(listener: () => void) {
+          localeListeners.add(listener)
+          return () => { localeListeners.delete(listener) }
+        },
+      },
+      effect(callback: () => void | (() => void)) {
+        const cleanup = callback()
+        if (typeof cleanup === 'function') effects.push(cleanup)
+        return () => { cleanup?.() }
+      },
+      slots: {
+        inject(_name: string, callback: () => unknown) { return callback() },
+        register(options: Record<string, unknown>, component: (props: Record<string, unknown>) => unknown) {
+          slots.set(String(options.name), { options, component })
+          return () => {}
+        },
+      },
+    }
+    plugin.apply(ctx)
+    expect(syncedLocales).toEqual(['en'])
+    expect(localeListeners.size).toBe(1)
+    activeLocale = 'zh'
+    for (const listener of [...localeListeners]) listener()
+    expect(syncedLocales).toEqual(['en', 'zh'])
+
+    expect(overrideCalls).toHaveLength(1)
+    const { source: overrideSource, tokens } = overrideCalls[0]!
+    expect(overrideSource).toBe('miuagent-branding')
+    expect(localeCalls).toHaveLength(1)
+    expect(localeCalls[0]?.namespace).toBe('miuagent.branding')
+    const enDictionary = localeCalls[0]!.dictionaries.en
+    const zhDictionary = localeCalls[0]!.dictionaries.zh
+    expect(enDictionary.heroHeadline).toBe('Your workspace, right in the browser.')
+    expect(zhDictionary.heroHeadline).toBe('就在浏览器里的本地工作台')
+    expect(enDictionary['backup.title']).toBe('Local backup')
+    expect(zhDictionary['backup.title']).toBe('本地备份')
+    expect(enDictionary['backup.export']).toBe('Export backup')
+    expect(enDictionary['backup.import']).toBe('Import backup')
+    expect(enDictionary['backup.importConfirm']).toContain('overwrite all current sessions')
+    expect(zhDictionary['backup.importConfirm']).toContain('覆盖当前全部会话')
+    expect(enDictionary['backup.description']).toContain('/dsh/local')
+    expect(zhDictionary['backup.description']).toContain('/dsh/local')
+    expect(enDictionary['footer.tagline']).toBe('Local-first in your browser')
+    expect(enDictionary['footer.about']).toBe('About')
+    expect(enDictionary['footer.extension']).toBe('Companion Extension')
+    expect(zhDictionary['footer.tagline']).toBe('浏览器本地运行')
+    expect(zhDictionary['footer.about']).toBe('关于')
+    expect(zhDictionary['footer.extension']).toBe('伴生扩展')
+    expect(enDictionary['welcome.title']).toBe('Welcome to miuAgent')
+    expect(zhDictionary['welcome.title']).toBe('欢迎使用 miuAgent')
+    expect(enDictionary['welcome.subtitle']).toBe('Your local-first AI workspace running directly in the browser — no account required.')
+    expect(zhDictionary['welcome.subtitle']).toBe('无需注册登录，直接在浏览器本地运行的 AI 工作台。')
+    expect(enDictionary['welcome.continue']).toBe('Continue')
+    expect(zhDictionary['welcome.continue']).toBe('开始使用')
+    expect(enDictionary.aboutHref).toBe('/')
+    expect(enDictionary.extensionHref).toBe('/#extension')
+    expect(zhDictionary.aboutHref).toBe('/zh')
+    expect(zhDictionary.extensionHref).toBe('/zh#extension')
+    expect(JSON.stringify(enDictionary)).not.toContain('DeepSeek Harness 0.2')
+    expect(JSON.stringify(zhDictionary)).not.toContain('DeepSeek Harness 0.2')
+    for (const [name, entry] of Object.entries(tokens)) {
+      expect(name).toMatch(/^--(?:dsw|dsh|miu)-/u)
+      expect(Object.keys(entry).sort()).toEqual(['dark', 'light'])
+      expect(typeof entry.light).toBe('string')
+      expect(typeof entry.dark).toBe('string')
+      expect(entry.light.length).toBeGreaterThan(0)
+      expect(entry.dark.length).toBeGreaterThan(0)
+    }
+    expect(tokens['--dsw-alias-bg-base']).toEqual({ light: '#FAF8F4', dark: '#151311' })
+    expect(tokens['--dsw-alias-brand-primary']).toEqual({ light: '#C4532A', dark: '#E89B73' })
+    expect(tokens['--dsw-alias-label-primary-foreground']).toEqual({ light: '#FFFFFF', dark: '#151311' })
+    expect(tokens['--dsw-alias-brand-primary-new-colorprimary-new-color']).toEqual({ light: '#C4532A', dark: '#E89B73' })
+    expect(tokens['--miu-primary']).toEqual({ light: '#C4532A', dark: '#E89B73' })
+    expect(tokens['--dsh-font-family-text-default']?.light).toContain("'Inter'")
+    expect(tokens['--dsh-font-family-text-default']?.dark).toContain("'Inter'")
+    expect(tokens['--dsw-font-family-brand']?.light).toContain("'Microsoft YaHei'")
+    expect(tokens['--dsw-font-family-brand']?.dark).toContain("'Microsoft YaHei'")
+    expect(tokens['--dsw-font-family-brand']?.light).not.toMatch(/SimSun/u)
+    for (const required of [
+      '--dsw-alias-brand-text', '--dsw-alias-button-primary-fill', '--dsw-alias-button-primary-hover',
+      '--dsw-alias-button-primary-dimmed', '--dsw-alias-button-info-fill', '--dsw-alias-button-info-hover',
+      '--dsw-alias-label-primary', '--dsw-alias-label-primary-bluish', '--dsw-alias-label-primary-dimmed',
+      '--dsw-alias-label-secondary', '--dsw-alias-label-tertiary', '--dsw-alias-label-caption',
+      '--dsw-alias-link', '--dsw-alias-bg-layer-1', '--dsw-alias-bg-layer-2', '--dsw-alias-bg-layer-3',
+      '--dsw-alias-bg-overlay', '--dsw-alias-bg-module-platform', '--dsw-alias-bg-multi-select',
+      '--dsw-alias-border-l1', '--dsw-alias-border-l2', '--dsw-alias-border-l3', '--dsw-alias-border-l4',
+      '--dsw-alias-settings-card-fill', '--dsw-alias-settings-card-stroke',
+      '--dsw-alias-button-elevated-fill', '--dsw-alias-button-floating-fill', '--dsw-alias-button-floating-hover',
+      '--dsw-alias-button-ghost-active-fill', '--dsw-alias-button-ghost-active-hover', '--dsw-alias-button-ghost-active-border',
+      '--dsw-alias-interactive-bg-active', '--dsw-alias-interactive-bg-hover', '--dsw-alias-interactive-bg-hover-solid',
+      '--dsw-alias-interactive-bg-hover-accent', '--dsw-alias-interactive-bg-hover-danger',
+      '--dsw-alias-state-business-primary', '--dsw-alias-state-business-tertiary',
+      '--dsw-alias-state-success-primary', '--dsw-alias-state-success-secondary', '--dsw-alias-state-success-tertiary',
+      '--dsw-alias-state-error-primary', '--dsw-alias-state-error-secondary',
+      '--dsw-alias-state-warn-label', '--dsw-alias-state-warn-primary', '--dsw-alias-state-warn-secondary',
+      '--dsw-alias-state-warn-tertiary', '--dsw-specific-sidebar-fill',
+      '--dsw-specific-sidebar-nav-item-active', '--dsw-specific-sidebar-nav-item-active-accent',
+      '--dsw-specific-input-major', '--dsw-specific-bubble', '--dsw-specific-bubble-highlight',
+      '--dsw-specific-selector', '--dsw-alias-markdown-code-block', '--dsw-alias-markdown-code-block-banner',
+      '--dsw-alias-markdown-inline-code', '--dsw-alias-markdown-tag', '--dsw-alias-menu-icon',
+      '--dsw-alias-menu-group-header-fill', '--dsw-menu-surface-fill', '--dsw-specific-menu',
+      '--dsw-focus-ring-color', '--dsw-font-family-brand', '--dsh-font-family-text-default',
+      '--miu-primary-hover', '--miu-primary-tint', '--miu-on-primary', '--miu-background', '--miu-sidebar',
+      '--miu-surface', '--miu-elevated', '--miu-text', '--miu-text-secondary', '--miu-text-muted',
+      '--miu-border', '--miu-success', '--miu-success-bg', '--miu-warning', '--miu-warning-bg',
+      '--miu-error', '--miu-error-bg',
+    ]) {
+      expect(tokens[required], required).toBeDefined()
+    }
+
+    expect([...slots.keys()].sort()).toEqual([
+      'conversation.hero.brand.mark', 'conversation.hero.frame', 'settings.general.group.data.item',
+      'settings.onboarding', 'sidebar.brand.mark', 'sidebar.brand.name',
+    ])
+    const mark = slots.get('sidebar.brand.mark')!.component({ size: 20 })
+    expect(findAll(mark, node => node.props['data-miuagent-brand'] === 'mark')).toHaveLength(1)
+    const path = findAll(mark, node => node.type === 'path')[0]
+    const sealPath = 'M9.5 3 H22.5 A6.5 6.5 0 0 1 29 9.5 V22.5 A6.5 6.5 0 0 1 22.5 29 H9.5 A6.5 6.5 0 0 1 3 22.5 V9.5 A6.5 6.5 0 0 1 9.5 3 Z M8.8 11.2 L15 8.8 L15 20.8 L8.8 23.2 Z M17 8.8 L23.2 11.2 L23.2 23.2 L17 20.8 Z'
+    expect(path?.props.d).toBe(sealPath)
+    expect(path?.props.fill).toBe('currentColor')
+    expect(path?.props.fillRule).toBe('evenodd')
+    expect(path?.props.stroke).toBeUndefined()
+    expect(findAll(mark, node => node.type === 'svg')[0]?.props.width).toBe(20)
+    const wordmark = slots.get('sidebar.brand.name')!.component({})
+    expect(textOf(wordmark)).toBe('miuAgent')
+    expect(findAll(wordmark, node => node.props['data-miuagent-brand'] === 'wordmark')).toHaveLength(1)
+    expect(slots.get('conversation.hero.brand.mark')?.options.locale).toBe('miuagent.branding')
+    const heroMark = slots.get('conversation.hero.brand.mark')!.component({})
+    const heroLockup = findAll(heroMark, node => node.props['data-miuagent-brand'] === 'hero-mark')
+    expect(heroLockup).toHaveLength(1)
+    expect(heroLockup[0]?.type).toBe('span')
+    expect(heroLockup[0]?.props.className).toBe('miu-hero-lockup')
+    expect(findAll(heroMark, node => node.type === 'svg')[0]?.props.width).toBe(30)
+    expect(findAll(heroMark, node => node.props['data-miuagent-brand'] === 'hero-icon')).toHaveLength(1)
+    const heroHeadline = findAll(heroMark, node => node.props['data-miuagent-brand'] === 'hero-headline')
+    expect(heroHeadline).toHaveLength(1)
+    expect(heroHeadline[0]?.props.className).toBe('miu-hero-headline')
+    expect(textOf(heroHeadline[0])).toBe('Your workspace, right in the browser.')
+    const zhHeroMark = slots.get('conversation.hero.brand.mark')!.component({
+      t: (key: string) => key === 'heroHeadline' ? '就在浏览器里的本地工作台' : key,
+    })
+    expect(textOf(findAll(zhHeroMark, node => node.props['data-miuagent-brand'] === 'hero-headline')[0])).toBe('就在浏览器里的本地工作台')
+
+    expect(slots.get('conversation.hero.frame')?.options.locale).toBe('miuagent.branding')
+    const frame = slots.get('conversation.hero.frame')!.component
+    const heroTree = frame({ hero: true, children: 'HERO-CHILD' }) as VNode
+    const heroText = textOf(heroTree)
+    expect(heroText).toContain('miuAgent · Local-first in your browser ·')
+    expect(heroText).toContain('About')
+    expect(heroText).toContain('Companion Extension')
+    const links = findAll(heroTree, node => node.type === 'a')
+    expect(links.map(link => link.props.href)).toEqual(['/', '/#extension'])
+    expect(links.map(link => textOf(link))).toEqual(['About', 'Companion Extension'])
+    expect(links.every(link => link.props.target === '_blank' && link.props.rel === 'noopener noreferrer')).toBe(true)
+    expect(findAll(heroTree, node => node.props['data-miuagent-brand'] === 'hero-footer')).toHaveLength(1)
+    expect(findAll(heroTree, node => node.props.className === 'miu-hero-glow')).toHaveLength(1)
+    expect(heroTree.type).toBe('div')
+    expect(heroTree.props.className).toBe('miu-hero-frame')
+    expect(heroTree.props['data-miuagent-brand']).toBe('hero-frame')
+
+    // Leaving the hero must keep the exact same top-level div and fixed child slots
+    // so React never unmounts/remounts scrollBody + composer on the first message.
+    const nonHeroTree = frame({ hero: false, children: 'PLAIN-CHILD' }) as VNode
+    expect(nonHeroTree.type).toBe('div')
+    expect(nonHeroTree.type).toBe(heroTree.type)
+    expect(nonHeroTree.props.className).toBe('miu-hero-frame')
+    expect(nonHeroTree.props['data-miuagent-brand']).toBe('hero-frame')
+    expect(nonHeroTree.children).toHaveLength(3)
+    expect(nonHeroTree.children[1]).toBe('PLAIN-CHILD')
+    expect(findAll(nonHeroTree, node => node.props['data-miuagent-brand'] === 'hero-footer')).toHaveLength(0)
+    expect(findAll(nonHeroTree, node => node.props.className === 'miu-hero-glow')).toHaveLength(0)
+    expect(textOf(nonHeroTree)).toBe('PLAIN-CHILD')
+    expect(textOf(nonHeroTree)).not.toContain('/about')
+
+    const zhHeroTree = frame({
+      hero: true,
+      children: 'ZH-HERO-CHILD',
+      t: (key: string) => zhDictionary[key] ?? key,
+    }) as VNode
+    const zhHeroText = textOf(zhHeroTree)
+    expect(zhHeroText).toContain('miuAgent · 浏览器本地运行 · ')
+    expect(zhHeroText).toContain('关于')
+    expect(zhHeroText).toContain('伴生扩展')
+    const zhLinks = findAll(zhHeroTree, node => node.type === 'a')
+    expect(zhLinks.map(link => textOf(link))).toEqual(['关于', '伴生扩展'])
+    expect(zhLinks.map(link => link.props.href)).toEqual(['/zh', '/zh#extension'])
+    const missingKeyHero = frame({
+      hero: true,
+      children: 'MISS',
+      t: (key: string) => key,
+    }) as VNode
+    expect(textOf(missingKeyHero)).toContain('miuAgent · Local-first in your browser · ')
+
+    const backupSlot = slots.get('settings.general.group.data.item')!
+    expect(backupSlot.options).toMatchObject({
+      id: 'miuagent-local-backup',
+      order: 10,
+      locale: 'miuagent.branding',
+    })
+    windowMock.__DSH_LOCAL_BACKUP__ = {
+      isEphemeral: () => false,
+      exportBackup: async () => ({ filename: 'miuagent-backup-20260102-030405.tar.gz', byteLength: 1 }),
+      importBackup: async () => ({ fileCount: 1, dirCount: 1 }),
+    }
+    const backupRow = backupSlot.component({ t: (key: string) => enDictionary[key] ?? key })
+    expect(findAll(backupRow, node => node.props.className === 'miu-backup-row')).toHaveLength(1)
+    const backupText = textOf(backupRow)
+    expect(backupText).toContain('Local backup')
+    expect(backupText).toContain('Export or restore all sessions, workspaces, and settings')
+    expect(backupText).toContain('API keys, MCP secrets, and mounted /dsh/local folders are not included')
+    const backupButtons = findAll(backupRow, node => node.type === 'button')
+    expect(backupButtons.map(button => textOf(button))).toEqual(['Export backup', 'Import backup'])
+    expect(backupButtons.every(button => button.props.type === 'button' && button.props.disabled !== true)).toBe(true)
+    const fileInput = findAll(backupRow, node => node.type === 'input')[0]
+    expect(fileInput?.props.type).toBe('file')
+    expect(String(fileInput?.props.accept)).toContain('.tar.gz')
+    expect((fileInput?.props.style as { display?: string } | undefined)?.display).toBe('none')
+
+    const zhBackupRow = backupSlot.component({ t: (key: string) => zhDictionary[key] ?? key })
+    const zhBackupText = textOf(zhBackupRow)
+    expect(zhBackupText).toContain('本地备份')
+    expect(zhBackupText).toContain('导出备份')
+    expect(zhBackupText).toContain('导入备份')
+    expect(findAll(zhBackupRow, node => node.type === 'button').map(button => textOf(button)))
+      .toEqual(['导出备份', '导入备份'])
+
+    windowMock.__DSH_LOCAL_BACKUP__ = {
+      isEphemeral: () => true,
+      exportBackup: async () => ({ filename: 'miuagent-backup-20260102-030405.tar.gz', byteLength: 1 }),
+      importBackup: async () => ({ fileCount: 1, dirCount: 1 }),
+    }
+    const ephemeralRow = backupSlot.component({ t: (key: string) => enDictionary[key] ?? key })
+    const ephemeralButtons = findAll(ephemeralRow, node => node.type === 'button')
+    expect(ephemeralButtons[0]?.props.disabled).toBe(false)
+    expect(ephemeralButtons[1]?.props.disabled).toBe(true)
+    expect(textOf(ephemeralRow)).toContain('Restore is unavailable in private/ephemeral mode.')
+
+    const welcomeSlot = slots.get('settings.onboarding')!
+    expect(welcomeSlot.options).toMatchObject({
+      id: 'miuagent-welcome',
+      order: -110,
+      locale: 'miuagent.branding',
+    })
+    const storageValues = new Map<string, string>()
+    windowMock.localStorage = {
+      getItem: key => storageValues.get(key) ?? null,
+      setItem: (key, value) => { storageValues.set(key, value) },
+    }
+    rootElement.inert = false
+    const welcomeCompletions: string[] = []
+    const welcomeTree = welcomeSlot.component({
+      t: (key: string) => enDictionary[key] ?? key,
+      complete: () => { welcomeCompletions.push('en') },
+    })
+    expect(findAll(welcomeTree, node => node.props['data-miuagent-welcome'] === 'dialog')).toHaveLength(1)
+    const welcomeText = textOf(welcomeTree)
+    expect(welcomeText).toContain('Welcome to miuAgent')
+    expect(welcomeText).toContain('Your local-first AI workspace running directly in the browser — no account required.')
+    expect(welcomeText).toContain('Settings → Models')
+    expect(welcomeText).toContain('Plugins → Connectors')
+    expect(welcomeText).toContain('Local backup')
+    expect(welcomeText).not.toContain('DeepSeek Harness 0.2')
+    expect(rootElement.inert).toBe(true)
+
+    const zhWelcomeTree = welcomeSlot.component({
+      t: (key: string) => zhDictionary[key] ?? key,
+      complete: () => { welcomeCompletions.push('zh') },
+    })
+    const zhWelcomeText = textOf(zhWelcomeTree)
+    expect(zhWelcomeText).toContain('欢迎使用 miuAgent')
+    expect(zhWelcomeText).toContain('无需注册登录，直接在浏览器本地运行的 AI 工作台。')
+    expect(zhWelcomeText).toContain('开始使用')
+    expect(zhWelcomeText).not.toContain('DeepSeek Harness 0.2')
+    expect(findAll(welcomeTree, node => node.type === 'a')[0]?.props.href).toBe('/')
+    expect(findAll(zhWelcomeTree, node => node.type === 'a')[0]?.props.href).toBe('/zh')
+
+    const welcomeContinue = findAll(welcomeTree, node => node.props['data-miuagent-welcome'] === 'continue')
+    expect(welcomeContinue).toHaveLength(1)
+    expect(welcomeContinue[0]?.type).toBe('button')
+    expect(textOf(welcomeContinue[0])).toBe('Continue')
+    ;(welcomeContinue[0]?.props.onClick as (() => void))()
+    expect(storageValues.get('miuagent.welcomeVersion')).toBe('2026-12-25.1')
+    expect(welcomeCompletions).toEqual(['en'])
+    expect(rootElement.inert).toBe(false)
+
+    const acknowledgedWelcome = welcomeSlot.component({
+      t: (key: string) => enDictionary[key] ?? key,
+      complete: () => { welcomeCompletions.push('ack') },
+    })
+    expect(acknowledgedWelcome).toBeNull()
+    expect(welcomeCompletions).toEqual(['en', 'ack'])
+    expect(rootElement.inert).toBe(false)
+
+    expect(styles).toHaveLength(1)
+    expect(styles[0]?.getAttribute('data-plugin')).toBe('miuagent-branding')
+    expect(styles[0]?.textContent).toContain('@font-face')
+    expect(styles[0]?.textContent).toContain('/fonts/newsreader-latin-500-v1.woff2')
+    expect(styles[0]?.textContent).toContain('/fonts/inter-latin-wght-v1.woff2')
+    expect(styles[0]?.textContent).toContain('font-weight:100 900')
+    expect(styles[0]?.textContent).toContain('.miu-brand-wordmark')
+    expect(styles[0]?.textContent).toContain('.miu-hero-frame{display:contents;}')
+    expect(styles[0]?.textContent).toContain('.miu-hero-lockup{display:inline-flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:11px;max-width:100%;}')
+    expect(styles[0]?.textContent).toContain('.miu-hero-headline{')
+    expect(styles[0]?.textContent).toContain('[data-conversation-content] span:has([data-miuagent-brand="hero-mark"]){flex:0 1 auto;max-width:100%;min-width:0;}')
+    expect(styles[0]?.textContent).toContain('[data-conversation-content] span:has([data-miuagent-brand="hero-mark"]) + span{display:none;}')
+    expect(styles[0]?.textContent).toContain('.miu-hero-glow')
+    expect(styles[0]?.textContent).toContain('prefers-reduced-motion: reduce')
+    expect(styles[0]?.textContent).toContain('.miu-backup-row{')
+    expect(styles[0]?.textContent).toContain('.miu-backup-button{')
+    expect(styles[0]?.textContent).toContain('.miu-backup-button:focus-visible')
+    expect(styles[0]?.textContent).not.toMatch(/\.miu-backup-row\{[^}]*border-bottom/u)
+    expect(styles[0]?.textContent).toContain('@supports not (top: anchor(bottom))')
+    expect(styles[0]?.textContent).toContain('body > [data-menu-material="translucent"][role="menu"], body > [data-menu-material="translucent"][data-menu-popup]')
+    expect(styles[0]?.textContent).toContain('top:auto;bottom:16px;left:12px;right:12px;margin-inline:auto;max-width:min(360px,calc(100vw - 24px));')
+    expect(styles[0]?.textContent).toContain('max-height: calc(100dvh - 32px)')
+    expect(styles[0]?.textContent).toContain('flex-direction: column')
+    expect(styles[0]?.textContent).toContain('flex: 1 1 auto; min-height: 0; overflow-y: auto;')
+    expect(styles[0]?.textContent).toContain('flex: none')
+    expect(styles[0]?.textContent).toMatch(/\.miu-welcome-continue\{[^}]*color:var\(--miu-on-primary\);/u)
+    const cssText = styles[0]?.textContent ?? ''
+    for (const match of cssText.matchAll(/var\((--[a-z0-9-]+)\)/gu)) {
+      const cssVar = match[1]!
+      expect(tokens[cssVar], `undefined CSS token ${cssVar}`).toBeDefined()
+    }
+    for (const cleanup of effects) cleanup()
+    for (const cleanup of reactEffectCleanups) cleanup?.()
+    expect(styles[0]?.removed).toBe(true)
+    expect(localeListeners.size).toBe(0)
+  })
+  it('keeps the welcome modal acknowledged for the session when localStorage throws and portals when available', () => {
+    const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
+    let registration: { factory?: (req: (id: string) => unknown) => { inject: string[]; apply: (ctx: unknown) => void } } | undefined
+    const rootElement = { inert: false }
+    const body = { tagName: 'BODY' }
+    const portalCalls: Array<{ node: unknown; container: unknown }> = []
+    const windowMock = {
+      __ModuleLoader__: { load(entry: typeof registration) { registration = entry } },
+      localStorage: {
+        getItem(): string | null { throw new Error('storage blocked') },
+        setItem(): void { throw new Error('storage blocked') },
+      },
+    }
+    const documentMock = {
+      body,
+      head: { appendChild() {} },
+      getElementById(id: string) { return id === 'root' ? rootElement : null },
+      createElement(tag: string) {
+        return {
+          tagName: tag.toUpperCase(),
+          attributes: {} as Record<string, string>,
+          textContent: '',
+          setAttribute(name: string, value: string) { this.attributes[name] = value },
+          getAttribute(name: string) { return this.attributes[name] },
+          remove() {},
+        }
+      },
+    }
+    new Function('window', 'document', source)(windowMock, documentMock)
+    const createElement = (type: unknown, props: Record<string, unknown> | null, ...children: Child[]): VNode => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity),
+    })
+    const React = {
+      createElement,
+      Fragment: 'Fragment',
+      useState(initial: unknown) {
+        return [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}]
+      },
+      useRef(initial: unknown) { return { current: initial } },
+      useEffect(effect: () => void | (() => void)) { effect() },
+    }
+    const ReactDOM = {
+      createPortal(node: unknown, container: unknown) {
+        portalCalls.push({ node, container })
+        return node
+      },
+    }
+    const plugin = registration!.factory!((id: string) => {
+      if (id === 'react') return React
+      if (id === 'react-dom') return ReactDOM
+      throw new Error(`unexpected require: ${id}`)
+    })
+    const slots = new Map<string, { component: (props: Record<string, unknown>) => unknown }>()
+    const ctx = {
+      theme: { overrideTokens() { return () => {} } },
+      locale: {
+        register() { return () => {} },
+        getLocale() { return { active: 'en' } },
+        subscribe() { return () => {} },
+      },
+      effect(callback: () => void | (() => void)) { return callback() },
+      slots: {
+        inject(_name: string, callback: () => unknown) { return callback() },
+        register(options: Record<string, unknown>, component: (props: Record<string, unknown>) => unknown) {
+          slots.set(String(options.name), { component })
+          return () => {}
+        },
+      },
+    }
+    plugin.apply(ctx)
+    const welcome = slots.get('settings.onboarding')!.component
+    const completions: string[] = []
+    const first = welcome({ complete: () => { completions.push('first') } })
+    expect(portalCalls).toHaveLength(1)
+    expect(portalCalls[0]?.container).toBe(body)
+    expect(findAll(first, node => node.props['data-miuagent-welcome'] === 'dialog')).toHaveLength(1)
+    expect(rootElement.inert).toBe(true)
+    const continueButton = findAll(first, node => node.props['data-miuagent-welcome'] === 'continue')[0]
+    ;(continueButton?.props.onClick as (() => void))()
+    expect(completions).toEqual(['first'])
+    expect(rootElement.inert).toBe(false)
+
+    // Even with localStorage throwing, the module-level session flag suppresses re-opening.
+    const second = welcome({ complete: () => { completions.push('second') } })
+    expect(second).toBeNull()
+    expect(completions).toEqual(['first', 'second'])
+    expect(rootElement.inert).toBe(false)
+  })
+})
+
+describe('packed miuAgent brand assets', () => {
+  it('packs ui-brand overrides, untransformed client plugin, fonts, favicon, about page and extension icons', () => {
+    const image = gunzipSync(readFileSync(resolve(process.cwd(), 'public', 'vfs', VFS_INTEGRITY.imageFile)))
+    const entries = new Map(parseTar(new Uint8Array(image)).map(entry => [entry.name, entry.bytes]))
+    const homePatch = new TextDecoder().decode(entries.get('home/cordis.patch.yml'))
+    expect(homePatch).toMatch(/id:\s*ui-brand-official[\s\S]{0,160}?disabled:\s*true/u)
+    expect(homePatch).toContain('ui-brand-miuagent')
+    expect(homePatch).toContain('miuagent-branding')
+    expect(homePatch).toContain('welcomeNoticeVersion')
+    expect(homePatch).toContain('2026-09-28.1')
+    const clientBytes = entries.get('node_modules/miuagent-branding/lib/client.js')
+    expect(clientBytes).toBeDefined()
+    const clientText = new TextDecoder().decode(clientBytes)
+    expect(clientText.startsWith('window.__ModuleLoader__.load(')).toBe(true)
+    expect(clientText).toContain("id: 'miuagent-branding'")
+    expect(entries.has('node_modules/miuagent-branding/lib/index.js')).toBe(true)
+
+    const fontPath = resolve(process.cwd(), 'public', 'fonts', 'newsreader-latin-500-v1.woff2')
+    const licensePath = resolve(process.cwd(), 'public', 'fonts', 'Newsreader-OFL.txt')
+    const fontBytes = readFileSync(fontPath)
+    expect(fontBytes.byteLength).toBeGreaterThan(10_000)
+    expect(fontBytes.byteLength).toBeLessThan(40_000)
+    expect(readFileSync(licensePath, 'utf8')).toContain('SIL OPEN FONT LICENSE')
+    const interFont = readFileSync(resolve(process.cwd(), 'public', 'fonts', 'inter-latin-wght-v1.woff2'))
+    expect(interFont.byteLength).toBeGreaterThan(10_000)
+    expect(interFont.byteLength).toBeLessThan(100_000)
+    expect(readFileSync(resolve(process.cwd(), 'public', 'fonts', 'Inter-OFL.txt'), 'utf8')).toContain('SIL OPEN FONT LICENSE')
+
+    const sealPath = 'M9.5 3 H22.5 A6.5 6.5 0 0 1 29 9.5 V22.5 A6.5 6.5 0 0 1 22.5 29 H9.5 A6.5 6.5 0 0 1 3 22.5 V9.5 A6.5 6.5 0 0 1 9.5 3 Z M8.8 11.2 L15 8.8 L15 20.8 L8.8 23.2 Z M17 8.8 L23.2 11.2 L23.2 23.2 L17 20.8 Z'
+    const favicon = readFileSync(resolve(process.cwd(), 'public', 'favicon.svg'), 'utf8')
+    expect(favicon).toContain(sealPath)
+    expect(favicon).toContain('fill-rule="evenodd"')
+    expect(favicon).toContain('path{fill:#C4532A}')
+    expect(favicon).toContain('@media(prefers-color-scheme:dark)')
+    expect(favicon).toContain('path{fill:#E89B73}')
+
+    expect(existsSync(resolve(process.cwd(), 'public', 'about'))).toBe(false)
+    const landingCss = readFileSync(resolve(process.cwd(), 'public', 'landing.css'), 'utf8')
+    expect(landingCss).toContain('@font-face')
+    expect(landingCss).toContain("font-family: 'Newsreader'")
+    expect(landingCss).toContain("font-family: 'Inter'")
+    const landingPages = [
+      {
+        path: 'index.html',
+        lang: 'en',
+        title: 'Run DeepSeek Harness Online in Your Browser — miuAgent',
+        description: 'Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools.',
+        canonical: 'https://miuagent.com/',
+        extra: ['Not affiliated with DeepSeek', 'Local backup', '/dsh/local', 'Open Workspace'],
+      },
+      {
+        path: 'zh/index.html',
+        lang: 'zh-Hans',
+        title: 'DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent',
+        description: 'miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：无需安装 Node.js、无需注册登录，支持 OPFS 持久化工作区、Python 3.13 双层沙盒、BYOK 密钥隔离与远端 MCP。',
+        canonical: 'https://miuagent.com/zh',
+        extra: ['立即打开工作台', '本地备份', '/dsh/local'],
+      },
+    ] as const
+    for (const page of landingPages) {
+      const html = readFileSync(resolve(process.cwd(), 'public', page.path), 'utf8')
+      expect(html, page.path).not.toMatch(/<script/iu)
+      expect(html).toContain(`<html lang="${page.lang}">`)
+      expect(html).toContain(`<title>${page.title}</title>`)
+      expect(html).toContain(`<meta name="description" content="${page.description}" />`)
+      expect(html).toContain(`<link rel="canonical" href="${page.canonical}" />`)
+      expect(html).toContain('<link rel="alternate" hreflang="en" href="https://miuagent.com/" />')
+      expect(html).toContain('<link rel="alternate" hreflang="zh-Hans" href="https://miuagent.com/zh" />')
+      expect(html).toContain('<link rel="alternate" hreflang="x-default" href="https://miuagent.com/" />')
+      expect(html).toContain('property="og:image" content="https://miuagent.com/og-card.png"')
+      expect(html).toContain('name="twitter:card" content="summary_large_image"')
+      expect(html).toContain('href="/app"')
+      expect(html).toContain('data-miuagent-cta="open-app"')
+      expect(html).toContain('src="/workspace-preview.png"')
+      expect(html).toContain('width="1280"')
+      expect(html).toContain('height="800"')
+      expect(html).toContain('<table')
+      expect(html).toContain('miuAgent (Browser-Local)')
+      expect(html).toContain('npx @deepseek-ai/dsh web')
+      expect(html).toContain('Cloud VM / VPS')
+      expect(html).toContain('id="extension"')
+      expect(html).toContain('id="faq"')
+      expect(html).toContain('id="open-source"')
+      expect(html).toContain('/downloads/miuagent-companion-v0.1.0.zip')
+      expect(html).toContain('https://github.com/tianshanghong/miuagent')
+      expect(html).toContain(sealPath)
+      expect(html).toContain('/fonts/newsreader-latin-500-v1.woff2')
+      expect(html).toContain('/fonts/inter-latin-wght-v1.woff2')
+      expect(html).toContain('/fonts/Newsreader-OFL.txt')
+      expect(html).toContain('/fonts/Inter-OFL.txt')
+      expect(html).toContain('<link rel="stylesheet" href="/landing.css" />')
+      expect(html).not.toContain('@font-face')
+      for (const text of page.extra) expect(html).toContain(text)
+      const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/iu.exec(html)?.[1]?.replace(/<[^>]*>/gu, ' ').trim() ?? ''
+      const bodyHtml = /<body[^>]*>([\s\S]*?)<\/body>/iu.exec(html)?.[1] ?? ''
+      const visibleText = bodyHtml.replace(/<[^>]*>/gu, ' ').replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ')
+      if (page.lang === 'en') {
+        expect(h1).toContain('Online')
+        const onlineCount = (visibleText.match(/\bonline\b/giu) ?? []).length
+        expect(onlineCount).toBeGreaterThanOrEqual(2)
+        expect(onlineCount).toBeLessThanOrEqual(4)
+      } else {
+        expect(h1).toContain('网页版')
+        const webCount = (visibleText.match(/网页版/gu) ?? []).length
+        const onlineCount = (visibleText.match(/在线/gu) ?? []).length
+        expect(webCount).toBeGreaterThanOrEqual(2)
+        expect(webCount).toBeLessThanOrEqual(4)
+        expect(onlineCount).toBeGreaterThanOrEqual(2)
+        expect(onlineCount).toBeLessThanOrEqual(4)
+      }
+      const downloadAnchor = /<a\b[^>]*href="\/downloads\/miuagent-companion-v0\.1\.0\.zip"[^>]*>/iu.exec(html)?.[0] ?? ''
+      expect(downloadAnchor).toMatch(/\bdownload\b/iu)
+    }
+    const previewPng = readFileSync(resolve(process.cwd(), 'public', 'workspace-preview.png'))
+    expect([...previewPng.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    expect(previewPng.readUInt32BE(16)).toBe(1280)
+    expect(previewPng.readUInt32BE(20)).toBe(800)
+    expect(previewPng.byteLength).toBeLessThanOrEqual(350_000)
+
+    const indexHtml = readFileSync(resolve(process.cwd(), 'src', 'web', 'index.html'), 'utf8')
+    expect(indexHtml).toContain('<div id="root"></div>')
+    expect(indexHtml).not.toContain('<main')
+    expect(indexHtml).toContain('--dsh-boot-bg')
+    expect(indexHtml).toContain('<meta name="robots" content="noindex, follow" />')
+    expect(indexHtml).toContain('<link rel="canonical" href="https://miuagent.com/app" />')
+    expect(indexHtml).toContain('property="og:image" content="https://miuagent.com/og-card.png"')
+    expect(indexHtml).toContain('name="twitter:card" content="summary_large_image"')
+    expect(indexHtml).not.toContain('application/ld+json')
+    expect(indexHtml).toContain('href="/"')
+    expect(indexHtml).toContain('href="/zh"')
+
+    const robots = readFileSync(resolve(process.cwd(), 'public', 'robots.txt'), 'utf8')
+    expect(robots).toContain('Sitemap: https://miuagent.com/sitemap.xml')
+    expect(robots).toContain('Disallow: /_quota/')
+    expect(robots).not.toContain('Disallow: /app')
+    const sitemap = readFileSync(resolve(process.cwd(), 'public', 'sitemap.xml'), 'utf8')
+    expect(sitemap).toContain('<loc>https://miuagent.com/</loc>')
+    expect(sitemap).toContain('<loc>https://miuagent.com/zh</loc>')
+    expect(sitemap).not.toContain('/about')
+    expect(sitemap).not.toContain('/app')
+    expect(sitemap).not.toContain('<lastmod')
+    expect(sitemap.match(/hreflang="en"/g)).toHaveLength(2)
+    expect(sitemap.match(/hreflang="zh-Hans"/g)).toHaveLength(2)
+    expect(sitemap.match(/hreflang="x-default"/g)).toHaveLength(2)
+    const llms = readFileSync(resolve(process.cwd(), 'public', 'llms.txt'), 'utf8')
+    expect(llms).toContain('https://miuagent.com/')
+    expect(llms).toContain('https://miuagent.com/zh')
+    expect(llms).toContain('https://miuagent.com/app')
+    expect(llms).toContain('https://github.com/tianshanghong/miuagent')
+    expect(llms).toContain('https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip')
+    expect(llms.split('\n').filter(line => line.trim() !== '').length).toBeLessThanOrEqual(20)
+
+    for (const [file, other] of [['README.md', './README.zh-CN.md'], ['README.zh-CN.md', './README.md']] as const) {
+      const readme = readFileSync(resolve(process.cwd(), file), 'utf8')
+      expect(readme, file).toContain(other)
+      expect(readme, file).not.toContain('V2.4.')
+      expect(readme, file).not.toContain('POW_INCREMENT_PER_CLAIM')
+    }
+    const readmeEn = readFileSync(resolve(process.cwd(), 'README.md'), 'utf8')
+    const readmeZh = readFileSync(resolve(process.cwd(), 'README.zh-CN.md'), 'utf8')
+    expect(readmeEn).toContain('# miuAgent — Run DeepSeek Harness Online in Your Browser')
+    expect(readmeEn).toMatch(/\bonline\b/iu)
+    expect(readmeEn).toContain('zero-install')
+    expect(readmeEn).toContain('browser-local')
+    expect(readmeEn).toContain('[![miuAgent — DeepSeek Harness online browser workspace](./public/workspace-preview.png)](https://miuagent.com/app)')
+    expect(readmeEn).toContain('https://miuagent.com/app')
+    expect(readmeEn).toContain('https://github.com/tianshanghong/miuagent')
+    expect(readmeEn).toContain('cp wrangler.jsonc wrangler.prod.jsonc')
+    expect(readmeEn).toContain('npm run deploy:cf:prod')
+    expect(readmeZh).toContain('# miuAgent — DeepSeek Harness 网页版（免安装，浏览器本地运行）')
+    expect(readmeZh).toContain('网页版')
+    expect(readmeZh).toContain('在线')
+    expect(readmeZh).toContain('[![miuAgent — DeepSeek Harness 网页版在线工作台](./public/workspace-preview.png)](https://miuagent.com/app)')
+    expect(readmeZh).toContain('https://miuagent.com/zh')
+    expect(readmeZh).toContain('https://miuagent.com/app')
+    expect(readmeZh).toContain('cp wrangler.jsonc wrangler.prod.jsonc')
+    expect(readmeZh).toContain('npm run deploy:cf:prod')
+    const ogCard = readFileSync(resolve(process.cwd(), 'public', 'og-card.png'))
+    expect([...ogCard.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    expect(ogCard.readUInt32BE(16)).toBe(1200)
+    expect(ogCard.readUInt32BE(20)).toBe(630)
+
+    expect(readFileSync(resolve(process.cwd(), 'LICENSE'), 'utf8')).toContain('MIT License')
+
+    for (const size of [16, 48, 128]) {
+      const png = readFileSync(resolve(process.cwd(), 'extension', 'icons', `icon-${String(size)}.png`))
+      expect([...png.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+      expect(png.toString('ascii', 12, 16)).toBe('IHDR')
+      expect(png.readUInt32BE(16)).toBe(size)
+      expect(png.readUInt32BE(20)).toBe(size)
+    }
+  })
+})

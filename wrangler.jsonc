@@ -1,0 +1,58 @@
+{
+  "name": "miuagent",
+  "main": "src/gateway/entry-cf.ts",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "your-domain.example",
+      "custom_domain": true
+    },
+    {
+      "pattern": "www.your-domain.example",
+      "custom_domain": true
+    }
+  ],
+  "assets": {
+    "directory": "./dist/public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "QUOTA_DO",
+        "class_name": "QuotaDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "QuotaDurableObject"
+      ]
+    }
+  ],
+  "vars": {
+    "UPSTREAM_MODE": "deepseek",
+    "UPSTREAM_BASE_URL": "https://api.deepseek.com",
+    "FREE_ALLOWED_MODELS": "deepseek-flash",
+    "DAILY_FREE_BUDGET_USD": "1",
+    "FREE_DAILY_IP_TOKENS": "500000",
+    "FREE_DAILY_IP_REQUESTS": "50",
+    "FREE_DAILY_IP_TOOL_REQUESTS": "10",
+    "POW_BASE_DIFFICULTY": "16",
+    "POW_INCREMENT_PER_CLAIM": "2",
+    "POW_MAX_CLAIMS_PER_WINDOW": "8",
+    "TRUST_PROXY_HOPS": "0",
+    "FREE_MAX_CONCURRENCY": "2",
+    "FREE_ALLOW_SPEECH": "1"
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}

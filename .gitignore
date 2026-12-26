@@ -1,0 +1,15 @@
+node_modules/
+dist/
+public/vfs/
+public/wasm/
+public/pyodide/
+src/generated/
+.wrangler/
+.env
+*.log
+test-results/
+playwright-report/
+public/fonts/
+public/downloads/
+wrangler.prod.jsonc
+wrangler.local.jsonc

@@ -1,0 +1,1120 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { HTML_CSP, WORKER_CSP, applySecurityHeaders, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions } from '../src/gateway/app.ts'
+import { QuotaDurableObject, handleCloudflareRequest, type CfEnv } from '../src/gateway/entry-cf.ts'
+import { DatabaseSync } from 'node:sqlite'
+import { extractClientIp, maskIpPrefix, normalizeIp } from '../src/gateway/client-ip.ts'
+import { MemoryQuotaStore } from '../src/gateway/quota-store.ts'
+import { solvePow, verifyPow } from '../src/shared/pow.ts'
+import {
+  BYOK_MAX_BODY_BYTES, FREE_ASR_MAX_BODY_BYTES, FREE_MAX_BODY_BYTES,
+  HEADER_DAILY_BUDGET_EXHAUSTED, HEADER_PROXY_MODE, HEADER_QUOTA_REMAINING,
+  type QuotaChallenge, type QuotaClaimResponse,
+} from '../src/shared/protocol.ts'
+
+const IP_A = '203.0.113.7'
+const IP_B = '198.51.100.22'
+const baseEnv = {
+  UPSTREAM_MODE: 'mock',
+  POW_BASE_DIFFICULTY: '4',
+  POW_INCREMENT_PER_CLAIM: '2',
+  FREE_DAILY_IP_REQUESTS: '20',
+  FREE_DAILY_IP_TOKENS: '1000000',
+  DAILY_FREE_BUDGET_USD: '1',
+  QUOTA_HMAC_SECRET: 'test-secret-0123456789-abcdefghijklmnopqrstuvwxyz',
+}
+
+function makeApp(env: Record<string, string | undefined> = {}, options: GatewayConfigOptions = {}) {
+  const store = options.store ?? new MemoryQuotaStore()
+  const config = resolveGatewayConfig({ ...baseEnv, ...env }, { ipMode: 'node', store, ...options })
+  return { app: createGatewayApp(config), store, config }
+}
+
+function envFor(remoteAddress: string) {
+  return { remoteAddress }
+}
+
+async function getChallenge(app: ReturnType<typeof createGatewayApp>, remote = IP_A): Promise<QuotaChallenge> {
+  const response = await app.request('http://localhost/_quota/challenge', { method: 'POST', body: '{}' }, envFor(remote))
+  expect(response.status).toBe(200)
+  return await response.json() as QuotaChallenge
+}
+
+async function getToken(app: ReturnType<typeof createGatewayApp>, remote = IP_A): Promise<string> {
+  const challenge = await getChallenge(app, remote)
+  const solution = await solvePow(challenge.nonce, challenge.difficulty)
+  const response = await app.request('http://localhost/_quota/claim', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ challenge, solution }),
+  }, envFor(remote))
+  expect(response.status).toBe(200)
+  return (await response.json() as QuotaClaimResponse).token
+}
+
+const messagesBody = (overrides: Record<string, unknown> = {}): string => JSON.stringify({
+  model: 'deepseek-flash',
+  max_tokens: 1000,
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  ...overrides,
+})
+
+function freeRequest(
+  app: ReturnType<typeof createGatewayApp>,
+  token: string,
+  remote = IP_A,
+  body: string = messagesBody(),
+  path = '/anthropic/messages',
+) {
+  return app.request(`http://localhost${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': token, accept: 'text/event-stream' },
+    body,
+  }, envFor(remote))
+}
+
+describe('client IP extraction', () => {
+  it('ignores X-Forwarded-For entirely when trustProxyHops is 0 and uses the TCP peer', () => {
+    const ip = extractClientIp(new Headers({ 'x-forwarded-for': '1.2.3.4' }), {
+      mode: 'node', remoteAddress: '9.9.9.9', trustProxyHops: 0,
+    })
+    expect(ip).toBe('9.9.9.9')
+    expect(maskIpPrefix(ip as string)).toBe('9.9.9.0/24')
+  })
+
+  it('walks from the right by the trusted hop count when trustProxyHops > 0', () => {
+    const headers = new Headers({ 'x-forwarded-for': '10.0.0.1, 198.51.100.22, 172.16.0.9' })
+    expect(extractClientIp(headers, { mode: 'node', remoteAddress: '127.0.0.1', trustProxyHops: 1 })).toBe('172.16.0.9')
+    expect(extractClientIp(headers, { mode: 'node', remoteAddress: '127.0.0.1', trustProxyHops: 2 })).toBe('198.51.100.22')
+    expect(extractClientIp(headers, { mode: 'node', remoteAddress: '127.0.0.1', trustProxyHops: 3 })).toBe('10.0.0.1')
+  })
+
+  it('Cloudflare mode reads only CF-Connecting-IP and ignores X-Forwarded-For / socket', () => {
+    const headers = new Headers({
+      'cf-connecting-ip': '192.0.2.33',
+      'x-forwarded-for': '1.1.1.1, 8.8.8.8',
+    })
+    expect(extractClientIp(headers, { mode: 'cf', remoteAddress: '10.0.0.2', trustProxyHops: 5 })).toBe('192.0.2.33')
+    expect(maskIpPrefix('192.0.2.33')).toBe('192.0.2.0/24')
+    expect(maskIpPrefix('2001:db8:abcd:12::1')).toBe('2001:db8:abcd::/48')
+    expect(extractClientIp(new Headers({ 'x-forwarded-for': '1.1.1.1' }), { mode: 'cf' })).toBeUndefined()
+  })
+
+  it('falls back to the TCP peer when X-Forwarded-For has fewer entries than trusted hops, and folds hex IPv4-mapped IPv6', () => {
+    const headers = new Headers({ 'x-forwarded-for': '1.2.3.4' })
+    expect(extractClientIp(headers, { mode: 'node', remoteAddress: '203.0.113.9', trustProxyHops: 2 })).toBe('203.0.113.9')
+    expect(extractClientIp(headers, { mode: 'node', remoteAddress: '203.0.113.9', trustProxyHops: 1 })).toBe('1.2.3.4')
+    expect(normalizeIp('::ffff:c000:0201')).toBe('192.0.2.1')
+    expect(maskIpPrefix('::ffff:c000:0201')).toBe('192.0.2.0/24')
+  })
+
+  it('gateway challenge uses socket IP when trustProxyHops is 0 and CF header in CF mode', async () => {
+    const { app } = makeApp({ TRUST_PROXY_HOPS: '0' })
+    const res = await app.request('http://localhost/_quota/challenge', {
+      method: 'POST', headers: { 'x-forwarded-for': '1.2.3.4' },
+    }, envFor(IP_A))
+    expect((await res.json() as QuotaChallenge).ipPrefix).toBe('203.0.113.0/24')
+
+    const { app: cfApp } = makeApp({}, { ipMode: 'cf' })
+    const cfRes = await cfApp.request('http://localhost/_quota/challenge', {
+      method: 'POST', headers: { 'cf-connecting-ip': IP_B, 'x-forwarded-for': '1.2.3.4' },
+    }, envFor('10.0.0.1'))
+    expect((await cfRes.json() as QuotaChallenge).ipPrefix).toBe('198.51.100.0/24')
+  })
+})
+
+describe('quota challenge and claim', () => {
+  it('issues a solvable challenge and escalates difficulty after each claim', async () => {
+    const { app } = makeApp()
+    const first = await getChallenge(app)
+    expect(first.difficulty).toBe(4)
+    expect(first.ipPrefix).toBe('203.0.113.0/24')
+    const solution = await solvePow(first.nonce, first.difficulty)
+    expect(await verifyPow(first.nonce, first.difficulty, solution)).toBe(true)
+    let wrong = ''
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const candidate = `bad-${String(attempt)}`
+      if (!(await verifyPow(first.nonce, first.difficulty, candidate))) {
+        wrong = candidate
+        break
+      }
+    }
+    expect(wrong).not.toBe('')
+    expect(await verifyPow(first.nonce, first.difficulty, wrong)).toBe(false)
+    const claim = await app.request('http://localhost/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challenge: first, solution }),
+    }, envFor(IP_A))
+    expect(claim.status).toBe(200)
+    const token = (await claim.json() as QuotaClaimResponse).token
+    expect(token.startsWith('dsh_anon_')).toBe(true)
+    const second = await getChallenge(app)
+    expect(second.difficulty).toBe(6)
+  })
+
+  it('rejects nonce replay', async () => {
+    const { app } = makeApp()
+    const challenge = await getChallenge(app)
+    const solution = await solvePow(challenge.nonce, challenge.difficulty)
+    const body = JSON.stringify({ challenge, solution })
+    const first = await app.request('http://localhost/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body,
+    }, envFor(IP_A))
+    expect(first.status).toBe(200)
+    const replay = await app.request('http://localhost/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body,
+    }, envFor(IP_A))
+    expect(replay.status).toBe(409)
+    expect((await replay.json() as { error: { code: string } }).error.code).toBe('nonce_replayed')
+  })
+
+  it('rejects forged signatures and IP-prefix mismatches', async () => {
+    const { app } = makeApp()
+    const challenge = await getChallenge(app, IP_A)
+    const solution = await solvePow(challenge.nonce, challenge.difficulty)
+    const forged = await app.request('http://localhost/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challenge: { ...challenge, sig: 'AAAA' }, solution }),
+    }, envFor(IP_A))
+    expect(forged.status).toBe(403)
+    expect((await forged.json() as { error: { code: string } }).error.code).toBe('invalid_signature')
+
+    const mismatch = await app.request('http://localhost/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challenge, solution }),
+    }, envFor(IP_B))
+    expect(mismatch.status).toBe(403)
+    expect((await mismatch.json() as { error: { code: string } }).error.code).toBe('ip_prefix_mismatch')
+  })
+
+  it('rejects expired challenges', async () => {
+    let clock = 1_700_000_000_000
+    const { app } = makeApp({}, { now: () => clock })
+    const challenge = await getChallenge(app)
+    const solution = await solvePow(challenge.nonce, challenge.difficulty)
+    clock += 61_000
+    const response = await app.request('http://localhost/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challenge, solution }),
+    }, envFor(IP_A))
+    expect(response.status).toBe(400)
+    expect((await response.json() as { error: { code: string } }).error.code).toBe('challenge_expired')
+  })
+
+  it('binds anonymous tokens to the issuing network prefix', async () => {
+    const { app } = makeApp()
+    const token = await getToken(app, IP_A)
+    const wrongNetwork = await freeRequest(app, token, IP_B)
+    expect(wrongNetwork.status).toBe(401)
+  })
+
+  it('enforces the claim-window cap even for pre-issued challenges', async () => {
+    const { app } = makeApp({ POW_MAX_CLAIMS_PER_WINDOW: '1' })
+    const first = await getChallenge(app)
+    const second = await getChallenge(app)
+    const claim = (challenge: QuotaChallenge, solution: string) => app.request('http://localhost/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challenge, solution }),
+    }, envFor(IP_A))
+    expect((await claim(first, await solvePow(first.nonce, first.difficulty))).status).toBe(200)
+    const overCap = await claim(second, await solvePow(second.nonce, second.difficulty))
+    expect(overCap.status).toBe(429)
+    expect((await overCap.json() as { error: { code: string } }).error.code).toBe('pow_claim_limit')
+  })
+})
+
+describe('free pool guardrails', () => {
+  it('allows 4 concurrent free requests by default and releases individual leases on stream cancel', async () => {
+    expect(resolveGatewayConfig({ ...baseEnv }).freeMaxConcurrency).toBe(4)
+    expect(resolveGatewayConfig({ ...baseEnv, FREE_MAX_CONCURRENCY: '0' }).freeMaxConcurrency).toBe(1)
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = []
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => {
+      calls++
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) { controllers.push(controller) },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const { app } = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key' }, { fetchImpl })
+    const token = await getToken(app)
+
+    const active = []
+    for (let index = 0; index < 4; index++) {
+      const response = await freeRequest(app, token)
+      expect(response.status).toBe(200)
+      active.push(response)
+    }
+    expect(controllers).toHaveLength(4)
+
+    const rejected = await freeRequest(app, token)
+    expect(rejected.status).toBe(429)
+    expect(rejected.headers.get(HEADER_DAILY_BUDGET_EXHAUSTED)).toBeNull()
+    expect(rejected.headers.get('retry-after')).toBe('1')
+    expect((await rejected.json() as { error: { code: string } }).error.code).toBe('concurrency_limit')
+
+    await active[0]?.body?.cancel()
+    const fifth = await freeRequest(app, token)
+    expect(fifth.status).toBe(200)
+    expect(controllers).toHaveLength(5)
+    const sixth = await freeRequest(app, token)
+    expect(sixth.status).toBe(429)
+    for (const controller of controllers) {
+      try { controller.close() } catch { /* stream already cancelled */ }
+    }
+  })
+
+  it('releases the concurrency slot when the upstream request throws', async () => {
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => {
+      calls++
+      if (calls === 1) throw new Error('network down')
+      return new Response('data: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const { app } = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key' }, { fetchImpl })
+    const token = await getToken(app)
+    const failed = await freeRequest(app, token)
+    expect(failed.status).toBe(502)
+    const next = await freeRequest(app, token)
+    expect(next.status).toBe(200)
+    await next.text()
+  })
+
+  it('accepts a 300 KB free-pool message under the default 1 MiB limit and returns actionable 413 above it', async () => {
+    expect(FREE_MAX_BODY_BYTES).toBe(1024 * 1024)
+    expect(FREE_ASR_MAX_BODY_BYTES).toBe(6 * 1024 * 1024)
+    expect(BYOK_MAX_BODY_BYTES).toBe(6 * 1024 * 1024)
+    const { app } = makeApp()
+    const token = await getToken(app)
+    const body = messagesBody({ padding: 'x'.repeat(300 * 1024) })
+    const ok = await freeRequest(app, token, IP_A, body)
+    expect(ok.status).toBe(200)
+    await ok.text()
+
+    const huge = JSON.stringify({ model: 'deepseek-flash', max_tokens: 10, padding: 'x'.repeat(1024 * 1024) })
+    const response = await freeRequest(app, token, IP_A, huge)
+    expect(response.status).toBe(413)
+    const error = await response.json() as { error: { message: string; code?: string } }
+    expect(error.error.code).toBe('body_too_large')
+    expect(error.error.message).toContain('Free tier request body limit exceeded')
+    expect(error.error.message).toContain('start a new session')
+    expect(error.error.message).toContain('Settings → Models')
+  })
+
+  it('rejects models outside the free allow-list and truncates max_tokens above 4096', async () => {
+    const { app } = makeApp()
+    const token = await getToken(app)
+    const rejected = await freeRequest(app, token, IP_A, messagesBody({ model: 'deepseek-v4-pro' }))
+    expect(rejected.status).toBe(403)
+    expect((await rejected.json() as { error: { code: string } }).error.code).toBe('model_not_allowed')
+
+    let capturedBody = ''
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      capturedBody = typeof init?.body === 'string'
+        ? init.body
+        : new TextDecoder().decode(init?.body as Uint8Array)
+      return new Response('data: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const custom = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key' }, { fetchImpl })
+    const customToken = await getToken(custom.app)
+    const ok = await freeRequest(custom.app, customToken, IP_A, messagesBody({ max_tokens: 256000 }))
+    expect(ok.status).toBe(200)
+    await ok.text()
+    expect(JSON.parse(capturedBody).max_tokens).toBe(4096)
+  })
+
+  it('trips the global daily budget breaker with 429 + exhaustion header, while BYOK bypasses it', async () => {
+    const { app } = makeApp({ DAILY_FREE_BUDGET_USD: '0' })
+    const token = await getToken(app)
+    const blocked = await freeRequest(app, token)
+    expect(blocked.status).toBe(429)
+    expect(blocked.headers.get(HEADER_DAILY_BUDGET_EXHAUSTED)).toBe('1')
+    expect(blocked.headers.get(HEADER_PROXY_MODE)).toBe('anon-free')
+
+    const byok = await app.request('http://localhost/anthropic/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'test-key-byok' },
+      body: messagesBody(),
+    }, envFor(IP_A))
+    expect(byok.status).toBe(200)
+    expect(byok.headers.get(HEADER_PROXY_MODE)).toBe('byok-passthrough')
+    await byok.text()
+  })
+
+  it('accounts SSE usage and daily request counts after a free stream completes', async () => {
+    const { app, store } = makeApp()
+    const token = await getToken(app)
+    const response = await freeRequest(app, token)
+    expect(response.status).toBe(200)
+    expect(response.headers.get(HEADER_PROXY_MODE)).toBe('anon-free')
+    expect(response.headers.get(HEADER_QUOTA_REMAINING)).toBe('19')
+    const text = await response.text()
+    expect(text).toContain('message_start')
+    expect(text).toContain('message_stop')
+    const day = new Date().toISOString().slice(0, 10)
+    const usage = await store.getDailyIpUsage(maskIpPrefix(IP_A), day)
+    expect(usage.requests).toBe(1)
+    expect(usage.tokens).toBeGreaterThan(0)
+    expect(await store.getDailyGlobalMicroUsd(day)).toBeGreaterThan(0)
+  })
+
+  it('rejects malformed anthropic paths and enforces the whitelist and max_tokens on canonical message paths', async () => {
+    const { app } = makeApp()
+    const token = await getToken(app)
+    const disallowed = messagesBody({ model: 'deepseek-v4-pro', max_tokens: 256000 })
+    for (const path of ['/anthropic//messages', '/anthropic/v1/messages/', '/anthropic/%2e%2e/messages', '/anthropic/files/']) {
+      const response = await freeRequest(app, token, IP_A, disallowed, path)
+      expect(response.status).toBe(404)
+      const payload = await response.json() as { error: { code?: string; type?: string } }
+      expect(['invalid_path', 'not_found_error']).toContain(payload.error.code ?? payload.error.type)
+    }
+
+    const viaV1 = await freeRequest(app, token, IP_A, disallowed, '/anthropic/v1/messages')
+    expect(viaV1.status).toBe(403)
+    expect((await viaV1.json() as { error: { code: string } }).error.code).toBe('model_not_allowed')
+
+    let captured = ''
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      captured = new TextDecoder().decode(init?.body as Uint8Array)
+      return new Response('data: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const custom = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key' }, { fetchImpl })
+    const customToken = await getToken(custom.app)
+    const ok = await freeRequest(custom.app, customToken, IP_A, messagesBody({ max_tokens: 256000.9 }), '/anthropic/v1/messages')
+    expect(ok.status).toBe(200)
+    await ok.text()
+    expect(JSON.parse(captured).max_tokens).toBe(4096)
+    const fractional = await freeRequest(custom.app, customToken, IP_A, messagesBody({ max_tokens: 100.9 }), '/anthropic/v1/messages')
+    expect(fractional.status).toBe(200)
+    await fractional.text()
+    expect(JSON.parse(captured).max_tokens).toBe(100)
+  })
+
+  it('counts top-level JSON usage for non-streaming free messages responses', async () => {
+    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify({
+      id: 'msg_json', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'hi' }],
+      usage: { input_tokens: 50000, output_tokens: 4096 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const { app, store } = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key' }, { fetchImpl })
+    const token = await getToken(app)
+    const response = await freeRequest(app, token, IP_A, messagesBody({ stream: false }))
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toContain('application/json')
+    const body = await response.json() as { usage: { input_tokens: number } }
+    expect(body.usage.input_tokens).toBe(50000)
+    const day = new Date().toISOString().slice(0, 10)
+    const usage = await store.getDailyIpUsage(maskIpPrefix(IP_A), day)
+    expect(usage.requests).toBe(1)
+    expect(usage.tokens).toBe(54096)
+    expect(await store.getDailyGlobalMicroUsd(day)).toBeCloseTo(50000 * 0.28 + 4096 * 0.42, 4)
+  })
+
+  it('keeps Authorization Bearer for free Search/Fetch calls and charges fixed micro-USD with an independent daily cap', async () => {
+    const seen: Headers[] = []
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      seen.push(new Headers(init?.headers))
+      return new Response(JSON.stringify({ results: [], content: 'ok' }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })
+    }
+    const { app, store } = makeApp({
+      UPSTREAM_MODE: 'deepseek',
+      DEEPSEEK_API_KEY: 'server-free-key',
+      FREE_TOOL_MICRO_USD: '1500',
+      FREE_DAILY_IP_TOOL_REQUESTS: '2',
+    }, { fetchImpl })
+    const token = await getToken(app)
+    for (const path of ['/v1/tools/search', '/v1/tools/fetch']) {
+      const response = await app.request(`http://localhost${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ query: 'hello' }),
+      }, envFor(IP_A))
+      expect(response.status).toBe(200)
+      await response.text()
+    }
+    expect(seen).toHaveLength(2)
+    for (const headers of seen) {
+      expect(headers.get('authorization')).toBe('Bearer server-free-key')
+      expect(headers.get('x-api-key')).toBeNull()
+    }
+    const day = new Date().toISOString().slice(0, 10)
+    const usage = await store.getDailyIpUsage(maskIpPrefix(IP_A), day)
+    expect(usage.requests).toBe(2)
+    expect(usage.tools).toBe(2)
+    expect(await store.getDailyGlobalMicroUsd(day)).toBeCloseTo(3000, 4)
+
+    const capped = await app.request('http://localhost/v1/tools/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ query: 'over' }),
+    }, envFor(IP_A))
+    expect(capped.status).toBe(429)
+    expect(capped.headers.get(HEADER_DAILY_BUDGET_EXHAUSTED)).toBe('1')
+    expect((await capped.json() as { error: { code: string } }).error.code).toBe('ip_daily_tool_limit')
+  })
+
+  it('disables the Files API on the free pool while allowing BYOK files paths', async () => {
+    const fetchImpl: typeof fetch = async () => new Response('{"ok":true}', {
+      status: 200, headers: { 'content-type': 'application/json' },
+    })
+    const { app } = makeApp({ UPSTREAM_MODE: 'deepseek' }, { fetchImpl })
+    const token = await getToken(app)
+    const blocked = await app.request('http://localhost/anthropic/files', {
+      method: 'GET', headers: { 'x-api-key': token },
+    }, envFor(IP_A))
+    expect(blocked.status).toBe(403)
+    expect((await blocked.json() as { error: { code: string } }).error.code).toBe('files_not_allowed_on_free_pool')
+
+    const byok = await app.request('http://localhost/anthropic/files/file_123', {
+      method: 'GET', headers: { 'x-api-key': 'test-key-byok' },
+    }, envFor(IP_A))
+    expect(byok.status).toBe(200)
+    await byok.text()
+  })
+
+  it('returns 402 quota-exceeded headers when FREE_ALLOW_SPEECH is disabled and keeps BYOK speech up to 6 MiB', async () => {
+    const disabled = makeApp({ UPSTREAM_MODE: 'mock', FREE_ALLOW_SPEECH: '0' })
+    const disabledToken = await getToken(disabled.app)
+    for (const path of ['/v1/tools/asr', '/v1/tools/tts']) {
+      const response = await disabled.app.request(`http://localhost${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${disabledToken}` },
+        body: '{}',
+      }, envFor(IP_A))
+      expect(response.status).toBe(402)
+      expect(response.headers.get(HEADER_PROXY_MODE)).toBe('anon-free')
+      expect(response.headers.get(HEADER_DAILY_BUDGET_EXHAUSTED)).toBe('1')
+      expect((await response.json() as { error: { code: string } }).error.code).toBe('speech_not_allowed_on_free_pool')
+    }
+    expect(resolveGatewayConfig({ ...baseEnv, FREE_ALLOW_SPEECH: 'false' }).freeAllowSpeech).toBe(false)
+    expect(resolveGatewayConfig({ ...baseEnv }).freeAllowSpeech).toBe(true)
+
+    const calls: Array<{ url: string; method: string; headers: Headers; body: Uint8Array | undefined; signal: AbortSignal | null | undefined }> = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input)
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        headers: new Headers(init?.headers),
+        body: init?.body instanceof Uint8Array ? init.body : undefined,
+        signal: init?.signal,
+      })
+      if (url.endsWith('/v1/tools/asr')) {
+        return new Response(JSON.stringify({ text: 'hello transcript', duration_ms: 1000 }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/v1/tools/tts')) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2]))
+            controller.enqueue(new Uint8Array([3, 4]))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const { app } = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key' }, { fetchImpl })
+
+    const boundary = '----dshspeechboundary'
+    const wavPadding = 'a'.repeat(5 * 1024 * 1024)
+    const multipart = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n`
+      + 'Content-Type: audio/wav\r\n\r\n' + wavPadding + `\r\n--${boundary}--\r\n`
+    const asr = await app.request('http://localhost/v1/tools/asr', {
+      method: 'POST',
+      headers: {
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+        authorization: 'Bearer test-key-speech',
+      },
+      body: multipart,
+    }, envFor(IP_A))
+    expect(asr.status).toBe(200)
+    expect(await asr.json()).toEqual({ text: 'hello transcript', duration_ms: 1000 })
+    expect(calls[0]?.url).toBe('https://api.deepseek.com/v1/tools/asr')
+    expect(calls[0]?.method).toBe('POST')
+    expect(calls[0]?.headers.get('content-type')).toBe(`multipart/form-data; boundary=${boundary}`)
+    expect(calls[0]?.headers.get('authorization')).toBe('Bearer test-key-speech')
+    expect(calls[0]?.headers.get('x-api-key')).toBeNull()
+    expect(new TextDecoder().decode(calls[0]?.body)).toBe(multipart)
+    expect(calls[0]?.body?.byteLength).toBeGreaterThan(5 * 1024 * 1024)
+    expect(calls[0]?.signal).toBeDefined()
+
+    const tts = await app.request('http://localhost/v1/tools/tts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer test-key-speech' },
+      body: JSON.stringify({ text: 'hi' }),
+    }, envFor(IP_A))
+    expect(tts.status).toBe(200)
+    expect(tts.headers.get('content-type')).toBe('application/octet-stream')
+    expect(new Uint8Array(await tts.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]))
+    expect(calls[1]?.url).toBe('https://api.deepseek.com/v1/tools/tts')
+    expect(calls[1]?.headers.get('authorization')).toBe('Bearer test-key-speech')
+    expect(calls[1]?.headers.get('x-api-key')).toBeNull()
+
+    const malformed = await app.request('http://localhost/v1/tools/asr/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer test-key-speech' },
+      body: '{}',
+    }, envFor(IP_A))
+    expect(malformed.status).toBe(404)
+
+    const mock = makeApp()
+    const mockAsr = await mock.app.request('http://localhost/v1/tools/asr', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'test-key-user' }, body: '{}',
+    }, envFor(IP_A))
+    expect(mockAsr.status).toBe(200)
+    expect(await mockAsr.json()).toEqual({ text: 'mock transcript', duration_ms: 1000 })
+    const mockTts = await mock.app.request('http://localhost/v1/tools/tts', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'test-key-user' }, body: '{}',
+    }, envFor(IP_A))
+    expect(mockTts.status).toBe(200)
+    expect(mockTts.headers.get('content-type')).toBe('application/octet-stream')
+    expect((await mockTts.arrayBuffer()).byteLength).toBeGreaterThan(0)
+  })
+
+  it('allows free-pool ASR/TTS by default, streams raw PCM TTS, and accounts tool quotas and configurable micro-USD', async () => {
+    const calls: Array<{ url: string; headers: Headers; body: Uint8Array | undefined }> = []
+    let heldController: ReadableStreamDefaultController<Uint8Array> | undefined
+    let holdTts = false
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input)
+      calls.push({ url, headers: new Headers(init?.headers), body: init?.body instanceof Uint8Array ? init.body : undefined })
+      if (url.endsWith('/v1/tools/asr')) {
+        return new Response(JSON.stringify({ text: 'free transcript', duration_ms: 1000 }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/v1/tools/tts')) {
+        if (holdTts) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) { heldController = controller; controller.enqueue(new Uint8Array([9, 8])) },
+          })
+          return new Response(stream, { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2]))
+            controller.enqueue(new Uint8Array([3, 4]))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+      }
+      return new Response('data: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const { app, store } = makeApp({
+      UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-key',
+      FREE_SPEECH_MICRO_USD: '12345', FREE_DAILY_IP_TOOL_REQUESTS: '3',
+      FREE_MAX_CONCURRENCY: '1',
+    }, { fetchImpl })
+    const token = await getToken(app)
+    const day = new Date().toISOString().slice(0, 10)
+
+    const boundary = '----freeboundary'
+    const multipart = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n`
+      + 'Content-Type: audio/wav\r\n\r\n' + 'b'.repeat(2 * 1024 * 1024) + `\r\n--${boundary}--\r\n`
+    const asr = await app.request('http://localhost/v1/tools/asr', {
+      method: 'POST',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, authorization: `Bearer ${token}` },
+      body: multipart,
+    }, envFor(IP_A))
+    expect(asr.status).toBe(200)
+    expect(await asr.json()).toEqual({ text: 'free transcript', duration_ms: 1000 })
+    expect(calls[0]?.headers.get('authorization')).toBe('Bearer server-key')
+    expect(calls[0]?.headers.get('content-type')).toBe(`multipart/form-data; boundary=${boundary}`)
+    expect(calls[0]?.body?.byteLength).toBe(new TextEncoder().encode(multipart).byteLength)
+    expect(await store.getDailyIpUsage(maskIpPrefix(IP_A), day)).toMatchObject({ tools: 1 })
+    expect(await store.getDailyGlobalMicroUsd(day)).toBe(12345)
+
+    const tts = await app.request('http://localhost/v1/tools/tts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ text: 'hi' }),
+    }, envFor(IP_A))
+    expect(tts.status).toBe(200)
+    expect(tts.headers.get(HEADER_PROXY_MODE)).toBe('anon-free')
+    expect(new Uint8Array(await tts.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]))
+    expect(await store.getDailyIpUsage(maskIpPrefix(IP_A), day)).toMatchObject({ tools: 2 })
+    expect(await store.getDailyGlobalMicroUsd(day)).toBe(24690)
+
+    holdTts = true
+    const held = await app.request('http://localhost/v1/tools/tts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ text: 'held' }),
+    }, envFor(IP_A))
+    expect(held.status).toBe(200)
+    const reader = held.body?.getReader()
+    expect(reader).toBeDefined()
+    const first = await reader!.read()
+    expect(first.value).toEqual(new Uint8Array([9, 8]))
+    const concurrent = await freeRequest(app, token, IP_A)
+    expect(concurrent.status).toBe(429)
+    expect((await concurrent.json() as { error: { code: string } }).error.code).toBe('concurrency_limit')
+    await reader!.cancel()
+    try { heldController?.close() } catch { /* upstream already cancelled */ }
+
+    const next = await freeRequest(app, token, IP_A)
+    expect(next.status).toBe(200)
+    await next.text()
+    expect(await store.getDailyIpUsage(maskIpPrefix(IP_A), day)).toMatchObject({ tools: 3 })
+
+    const overTools = await app.request('http://localhost/v1/tools/asr', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: '{}',
+    }, envFor(IP_A))
+    expect(overTools.status).toBe(429)
+    expect(overTools.headers.get(HEADER_DAILY_BUDGET_EXHAUSTED)).toBe('1')
+    expect((await overTools.json() as { error: { code: string } }).error.code).toBe('ip_daily_tool_limit')
+
+    const budget = makeApp({ UPSTREAM_MODE: 'mock', DAILY_FREE_BUDGET_USD: '0' })
+    const budgetToken = await getToken(budget.app)
+    const blocked = await budget.app.request('http://localhost/v1/tools/tts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${budgetToken}` },
+      body: '{}',
+    }, envFor(IP_A))
+    expect(blocked.status).toBe(429)
+    expect(blocked.headers.get(HEADER_DAILY_BUDGET_EXHAUSTED)).toBe('1')
+    expect((await blocked.json() as { error: { code: string } }).error.code).toBe('daily_budget_exhausted')
+  })
+})
+
+describe('gateway configuration fail-closed checks', () => {
+  it('serves /wasm with immutable cache headers and no CSP', async () => {
+    const headers = new Headers({ 'content-type': 'application/wasm' })
+    applySecurityHeaders(headers, '/wasm/sqlite3.test.wasm')
+    expect(headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(headers.get('content-security-policy')).toBeNull()
+    expect(headers.get('x-content-type-options')).toBe('nosniff')
+
+    const workerHeaders = new Headers({ 'content-type': 'application/javascript' })
+    applySecurityHeaders(workerHeaders, '/assets/worker-abc.js')
+    expect(workerHeaders.get('content-security-policy')).toBe(WORKER_CSP)
+    const pyodideHeaders = new Headers({ 'content-type': 'application/javascript' })
+    applySecurityHeaders(pyodideHeaders, '/pyodide/pyodide.test.js')
+    expect(pyodideHeaders.get('content-security-policy')).toBeNull()
+    const fontHeaders = new Headers({ 'content-type': 'font/woff2' })
+    applySecurityHeaders(fontHeaders, '/fonts/newsreader-latin-500-v1.woff2')
+    expect(fontHeaders.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(fontHeaders.get('content-security-policy')).toBeNull()
+    const htmlHeaders = new Headers({ 'content-type': 'text/html; charset=utf-8' })
+    applySecurityHeaders(htmlHeaders, '/')
+    expect(htmlHeaders.get('content-security-policy')).toBe(HTML_CSP)
+
+    const { app } = makeApp()
+    const response = await app.request('http://localhost/wasm/sqlite3.test.wasm')
+    expect(response.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(response.headers.get('content-security-policy')).toBeNull()
+  })
+
+  it('rejects missing or short QUOTA_HMAC_SECRET when UPSTREAM_MODE=deepseek', () => {
+    expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'deepseek' })).toThrow(/QUOTA_HMAC_SECRET/)
+    expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'deepseek', QUOTA_HMAC_SECRET: '' })).toThrow(/QUOTA_HMAC_SECRET/)
+    expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'deepseek', QUOTA_HMAC_SECRET: 'too-short' })).toThrow(/QUOTA_HMAC_SECRET/)
+    expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'deepseek', QUOTA_HMAC_SECRET: 'x'.repeat(31) })).toThrow(/QUOTA_HMAC_SECRET/)
+    expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'deepseek', QUOTA_HMAC_SECRET: 'x'.repeat(32) })).not.toThrow()
+    expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'mock' })).not.toThrow()
+  })
+
+  it('uses lease ids and injectable clock for MemoryQuotaStore concurrency TTL', async () => {
+    let clock = 1_000_000
+    const store = new MemoryQuotaStore(() => clock)
+    const first = await store.tryAcquireConcurrency('203.0.113.0/24', 5_000, 2)
+    expect(typeof first).toBe('string')
+    const second = await store.tryAcquireConcurrency('203.0.113.0/24', 5_000, 2)
+    expect(typeof second).toBe('string')
+    expect(second).not.toBe(first)
+    expect(await store.tryAcquireConcurrency('203.0.113.0/24', 5_000, 2)).toBeNull()
+    await store.releaseConcurrency('203.0.113.0/24', first as string)
+    await store.releaseConcurrency('203.0.113.0/24', first as string)
+    const third = await store.tryAcquireConcurrency('203.0.113.0/24', 5_000, 2)
+    expect(typeof third).toBe('string')
+    clock += 5_000
+    expect(typeof await store.tryAcquireConcurrency('203.0.113.0/24', 5_000, 2)).toBe('string')
+  })
+
+  it('enforces leased concurrency in the Cloudflare Durable Object SQLite store', async () => {
+    const db = new DatabaseSync(':memory:')
+    const sql = {
+      exec(query: string, ...bindings: Array<string | number | null>) {
+        const trimmed = query.trimStart().toUpperCase()
+        if (trimmed.startsWith('SELECT')) {
+          const rows = db.prepare(query).all(...bindings) as Array<Record<string, unknown>>
+          return { toArray: <T>() => rows as T[] }
+        }
+        db.prepare(query).run(...bindings)
+        return { toArray: <T>() => [] as T[] }
+      },
+    }
+    const state = {
+      storage: { sql },
+      blockConcurrencyWhile: async <T>(callback: () => Promise<T>): Promise<T> => await callback(),
+    }
+    const object = new QuotaDurableObject(state as never, {})
+    const call = async (op: string, args: unknown[]): Promise<unknown> => {
+      const response = await object.fetch(new Request('https://quota.internal/op', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, args }),
+      }))
+      expect(response.status).toBe(200)
+      return (await response.json() as { result: unknown }).result
+    }
+    const leases: string[] = []
+    for (let index = 0; index < 4; index++) {
+      const lease = await call('tryAcquireConcurrency', ['203.0.113.0/24', 60_000, 4])
+      expect(typeof lease).toBe('string')
+      leases.push(lease as string)
+    }
+    expect(await call('tryAcquireConcurrency', ['203.0.113.0/24', 60_000, 4])).toBeNull()
+    await call('releaseConcurrency', ['203.0.113.0/24', leases[0]])
+    await call('releaseConcurrency', ['203.0.113.0/24', leases[0]])
+    expect(typeof await call('tryAcquireConcurrency', ['203.0.113.0/24', 60_000, 4])).toBe('string')
+    await call('releaseConcurrency', ['203.0.113.0/24', leases[1]])
+    await call('releaseConcurrency', ['203.0.113.0/24', leases[2]])
+    await call('releaseConcurrency', ['203.0.113.0/24', leases[3]])
+    await call('releaseConcurrency', ['203.0.113.0/24', leases[0]])
+    const short = await call('tryAcquireConcurrency', ['203.0.113.0/24', 1, 4])
+    expect(typeof short).toBe('string')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect(typeof await call('tryAcquireConcurrency', ['203.0.113.0/24', 60_000, 4])).toBe('string')
+  })
+})
+
+describe('Cloudflare production entry, config and extension packaging', () => {
+  const cfBase = {
+    UPSTREAM_MODE: 'mock',
+    QUOTA_HMAC_SECRET: 'test-secret-0123456789-abcdefghijklmnopqrstuvwxyz',
+    FREE_MAX_CONCURRENCY: '4',
+    FREE_ALLOW_SPEECH: '1',
+  }
+
+  it('redirects www.miuagent.com to the apex origin with 301 and preserves path/query', async () => {
+    let assetCalls = 0
+    const env = {
+      ...cfBase,
+      ASSETS: { fetch: async () => { assetCalls += 1; return new Response('asset') } },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    const response = await handleCloudflareRequest(new Request('https://www.miuagent.com/foo?x=1'), env)
+    expect(response.status).toBe(301)
+    expect(response.headers.get('location')).toBe('https://miuagent.com/foo?x=1')
+    expect(assetCalls).toBe(0)
+  })
+
+  it('301-redirects legacy /about and /about/zh paths without touching ASSETS', async () => {
+    let assetCalls = 0
+    const env = {
+      ...cfBase,
+      ASSETS: { fetch: async () => { assetCalls += 1; return new Response('asset') } },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    const cases: Array<[string, string]> = [
+      ['/about', 'https://miuagent.com/'],
+      ['/about/', 'https://miuagent.com/'],
+      ['/about/?x=1', 'https://miuagent.com/?x=1'],
+      ['/about/zh', 'https://miuagent.com/zh'],
+      ['/about/zh/', 'https://miuagent.com/zh'],
+      ['/about/zh?x=1&y=2', 'https://miuagent.com/zh?x=1&y=2'],
+    ]
+    for (const [path, location] of cases) {
+      for (const method of ['GET', 'HEAD']) {
+        const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`, { method }), env)
+        expect(response.status, `${method} ${path}`).toBe(301)
+        expect(response.headers.get('location'), `${method} ${path}`).toBe(location)
+      }
+    }
+    expect(assetCalls).toBe(0)
+  })
+
+  it('rewrites GET/HEAD /app and /zh to trailing-slash assets paths with 200 and HTML security headers', async () => {
+    const seen: Array<{ url: string; method: string }> = []
+    const env = {
+      ...cfBase,
+      ASSETS: {
+        fetch: async (request: Request) => {
+          seen.push({ url: request.url, method: request.method })
+          return new Response('<!doctype html><html><body>App</body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          })
+        },
+      },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    for (const path of ['/app', '/app/', '/zh', '/zh/']) {
+      for (const method of ['GET', 'HEAD']) {
+        const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`, { method }), env)
+        expect(response.status, `${method} ${path}`).toBe(200)
+        expect(response.headers.get('content-security-policy')).toBe(HTML_CSP)
+        expect(response.headers.get('x-frame-options')).toBe('DENY')
+        expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+      }
+    }
+    expect(seen).toEqual([
+      { url: 'https://miuagent.com/app/', method: 'GET' },
+      { url: 'https://miuagent.com/app/', method: 'HEAD' },
+      { url: 'https://miuagent.com/app/', method: 'GET' },
+      { url: 'https://miuagent.com/app/', method: 'HEAD' },
+      { url: 'https://miuagent.com/zh/', method: 'GET' },
+      { url: 'https://miuagent.com/zh/', method: 'HEAD' },
+      { url: 'https://miuagent.com/zh/', method: 'GET' },
+      { url: 'https://miuagent.com/zh/', method: 'HEAD' },
+    ])
+  })
+
+  it('serves downloads as 200 without forcing immutable caching in security headers', async () => {
+    const headers = new Headers({ 'content-type': 'application/zip' })
+    applySecurityHeaders(headers, '/downloads/miuagent-companion-v0.1.0.zip')
+    expect(headers.get('cache-control') ?? '').not.toContain('immutable')
+    const zipResponse = await handleCloudflareRequest(
+      new Request('https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip'),
+      {
+        ...cfBase,
+        ASSETS: {
+          fetch: async () => new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+            status: 200,
+            headers: { 'content-type': 'application/zip' },
+          }),
+        },
+        QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+      } as unknown as CfEnv,
+    )
+    expect(zipResponse.status).toBe(200)
+    expect(zipResponse.headers.get('cache-control') ?? '').not.toContain('immutable')
+  })
+
+  it('passes unknown paths through to ASSETS without falling back to an HTML shell', async () => {
+    const seen: string[] = []
+    const env = {
+      ...cfBase,
+      ASSETS: {
+        fetch: async (request: Request) => {
+          seen.push(request.url)
+          return new Response('not found', { status: 404, headers: { 'content-type': 'text/plain' } })
+        },
+      },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    const response = await handleCloudflareRequest(new Request('https://miuagent.com/missing-page'), env)
+    expect(response.status).toBe(404)
+    expect(seen).toEqual(['https://miuagent.com/missing-page'])
+  })
+
+  it('creates a fresh Durable Object stub and gateway app for every gateway request', async () => {
+    let idCalls = 0
+    let getCalls = 0
+    const stub = {
+      fetch: async () => Response.json({ result: 0 }),
+    }
+    const env = {
+      ...cfBase,
+      ASSETS: { fetch: async () => new Response('asset') },
+      QUOTA_DO: {
+        idFromName: (_name: string) => { idCalls += 1; return { id: idCalls } },
+        get: (_id: unknown) => { getCalls += 1; return stub },
+      },
+    } as unknown as CfEnv
+    const request = (): Request => new Request('https://miuagent.com/_quota/challenge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': IP_A },
+      body: '{}',
+    })
+    const first = await handleCloudflareRequest(request(), env)
+    expect(first.status).toBe(200)
+    const second = await handleCloudflareRequest(request(), env)
+    expect(second.status).toBe(200)
+    expect(idCalls).toBe(2)
+    expect(getCalls).toBe(2)
+  })
+
+  it('ships a generic safe wrangler template, ignored local prod config and deploy scripts', () => {
+    const wranglerText = readFileSync(resolve(process.cwd(), 'wrangler.jsonc'), 'utf8')
+    const wrangler = JSON.parse(wranglerText) as {
+      name?: string
+      workers_dev?: boolean
+      routes?: Array<{ pattern?: string; custom_domain?: boolean }>
+      vars?: Record<string, string>
+      observability?: { enabled?: boolean; traces?: { enabled?: boolean } }
+    }
+    expect(wrangler.name).toBe('miuagent')
+    expect(wrangler.workers_dev).toBe(false)
+    expect(wrangler.routes).toEqual([
+      { pattern: 'your-domain.example', custom_domain: true },
+      { pattern: 'www.your-domain.example', custom_domain: true },
+    ])
+    expect(wranglerText).not.toContain('miuagent.com')
+    expect(wrangler.vars).toMatchObject({
+      UPSTREAM_MODE: 'deepseek',
+      UPSTREAM_BASE_URL: 'https://api.deepseek.com',
+      FREE_ALLOWED_MODELS: 'deepseek-flash',
+      DAILY_FREE_BUDGET_USD: '1',
+      FREE_DAILY_IP_TOKENS: '500000',
+      FREE_DAILY_IP_REQUESTS: '50',
+      FREE_DAILY_IP_TOOL_REQUESTS: '10',
+      POW_BASE_DIFFICULTY: '16',
+      POW_INCREMENT_PER_CLAIM: '2',
+      POW_MAX_CLAIMS_PER_WINDOW: '8',
+      TRUST_PROXY_HOPS: '0',
+      FREE_MAX_CONCURRENCY: '2',
+      FREE_ALLOW_SPEECH: '1',
+    })
+    expect(wrangler.observability?.enabled).toBe(true)
+    expect(wrangler.observability?.traces?.enabled).toBe(true)
+
+    expect(readFileSync(resolve(process.cwd(), '.gitignore'), 'utf8')).toMatch(/^wrangler\.prod\.jsonc$/mu)
+    expect(readFileSync(resolve(process.cwd(), '.gitignore'), 'utf8')).toMatch(/^wrangler\.local\.jsonc$/mu)
+
+    const manifest = JSON.parse(readFileSync(resolve(process.cwd(), 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>
+      devDependencies?: Record<string, string>
+      dependencies?: Record<string, string>
+    }
+    expect(manifest.scripts?.['pack:extension']).toBe('node scripts/pack-extension.mjs')
+    expect(manifest.scripts?.['deploy:cf:dry']).toBe('wrangler deploy --dry-run')
+    expect(manifest.scripts?.['deploy:cf']).toBe('npm run pack:vfs && npm run pack:extension && npm run build && wrangler deploy')
+    expect(manifest.scripts?.['deploy:cf:prod']).toBe(
+      'npm run pack:vfs && npm run pack:extension && npm run build && wrangler deploy --config wrangler.prod.jsonc',
+    )
+    expect(manifest.devDependencies?.wrangler).toMatch(/^\d+\.\d+\.\d+$/u)
+    expect(manifest.dependencies?.wrangler).toBeUndefined()
+  })
+
+  it('keeps the in-memory BYOK rate limiter effective across per-request Cloudflare gateway instances', async () => {
+    let idCalls = 0
+    let getCalls = 0
+    const env = {
+      ...cfBase,
+      ASSETS: { fetch: async () => new Response('asset') },
+      QUOTA_DO: {
+        idFromName: (_name: string) => { idCalls += 1; return { id: idCalls } },
+        get: (_id: unknown) => { getCalls += 1; return { fetch: async () => Response.json({ result: 0 }) } },
+      },
+    } as unknown as CfEnv
+    const request = (): Request => new Request('https://miuagent.com/models', {
+      method: 'GET',
+      headers: {
+        'cf-connecting-ip': '203.0.113.200',
+        'x-api-key': 'test-byok-cf-limit',
+      },
+    })
+    for (let index = 0; index < 600; index += 1) {
+      const response = await handleCloudflareRequest(request(), env)
+      expect(response.status, `request ${String(index + 1)}`).toBe(200)
+    }
+    const limited = await handleCloudflareRequest(request(), env)
+    expect(limited.status).toBe(429)
+    const payload = await limited.json() as { error?: { code?: string } }
+    expect(payload.error?.code).toBe('byok_rate_limit')
+    expect(getCalls).toBe(601)
+    expect(idCalls).toBe(601)
+  })
+})
+
+describe('BYOK passthrough and header whitelist', () => {
+  it('passes the user key through, strips Cookie/Forwarded/custom headers, and filters response headers', async () => {
+    let seenHeaders: Headers | undefined
+    let seenBody = ''
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      seenHeaders = new Headers(init?.headers)
+      seenBody = typeof init?.body === 'string'
+        ? init.body
+        : new TextDecoder().decode(init?.body as Uint8Array)
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-internal-stack': 'secret-stack-trace',
+          'set-cookie': 'session=leak',
+          'x-request-id': 'req_123',
+        },
+      })
+    }
+    const { app } = makeApp({ UPSTREAM_MODE: 'deepseek' }, { fetchImpl })
+    const response = await app.request('http://localhost/anthropic/messages?beta=1', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': 'test-key-user-secret',
+        'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'prompt-caching',
+        accept: 'text/event-stream',
+        cookie: 'a=b',
+        forwarded: 'for=1.2.3.4',
+        'x-forwarded-for': '1.2.3.4',
+        'x-evil': 'nope',
+      },
+      body: messagesBody(),
+    }, envFor(IP_A))
+    expect(response.status).toBe(200)
+    expect(response.headers.get(HEADER_PROXY_MODE)).toBe('byok-passthrough')
+    expect(response.headers.get('x-internal-stack')).toBeNull()
+    expect(response.headers.get('set-cookie')).toBeNull()
+    expect(response.headers.get('x-request-id')).toBe('req_123')
+    expect(await response.json()).toEqual({ ok: true })
+
+    expect(seenHeaders?.get('x-api-key')).toBe('test-key-user-secret')
+    expect(seenHeaders?.get('authorization')).toBeNull()
+    expect(seenHeaders?.get('anthropic-version')).toBe('2023-06-01')
+    expect(seenHeaders?.get('anthropic-beta')).toBe('prompt-caching')
+    expect(seenHeaders?.get('cookie')).toBeNull()
+    expect(seenHeaders?.get('forwarded')).toBeNull()
+    expect(seenHeaders?.get('x-forwarded-for')).toBeNull()
+    expect(seenHeaders?.get('x-evil')).toBeNull()
+    expect(seenHeaders?.get('host')).toBeNull()
+    expect(JSON.parse(seenBody).model).toBe('deepseek-flash')
+  })
+
+  it('supports Bearer authorization credential replacement on the free pool', async () => {
+    let seenAuth: string | null = null
+    let seenApiKey: string | null = null
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers)
+      seenAuth = headers.get('authorization')
+      seenApiKey = headers.get('x-api-key')
+      return new Response('data: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const { app } = makeApp({ UPSTREAM_MODE: 'deepseek', DEEPSEEK_API_KEY: 'server-free-key' }, { fetchImpl })
+    const token = await getToken(app)
+    const response = await app.request('http://localhost/anthropic/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: messagesBody(),
+    }, envFor(IP_A))
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(seenAuth).toBe('Bearer server-free-key')
+    expect(seenApiKey).toBeNull()
+  })
+
+  it('rejects BYOK bodies over 6 MB with 413', async () => {
+    const { app } = makeApp({ UPSTREAM_MODE: 'mock' })
+    const response = await app.request('http://localhost/anthropic/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'test-key-test' },
+      body: 'x'.repeat(6 * 1024 * 1024 + 1),
+    }, envFor(IP_A))
+    expect(response.status).toBe(413)
+  })
+
+  it('returns a generic error without stack details for upstream 5xx', async () => {
+    const fetchImpl: typeof fetch = async () => new Response('internal stack at secret.ts', {
+      status: 500, headers: { 'content-type': 'text/plain' },
+    })
+    const { app } = makeApp({ UPSTREAM_MODE: 'deepseek' }, { fetchImpl })
+    const response = await app.request('http://localhost/anthropic/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'test-key-test' },
+      body: messagesBody(),
+    }, envFor(IP_A))
+    expect(response.status).toBe(502)
+    const text = await response.text()
+    expect(text).not.toContain('secret.ts')
+    expect(text).toContain('Upstream service unavailable')
+  })
+})

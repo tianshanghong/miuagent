@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>miuAgent — Browser Workspace</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="robots" content="noindex, follow" />
+    <link rel="canonical" href="https://miuagent.com/app" />
+    <meta name="description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta property="og:site_name" content="miuAgent" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://miuagent.com/app" />
+    <meta property="og:title" content="miuAgent — Run DeepSeek Harness Online in Your Browser" />
+    <meta property="og:description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta property="og:image" content="https://miuagent.com/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="miuAgent — Run DeepSeek Harness Online in Your Browser" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="miuAgent — Run DeepSeek Harness Online in Your Browser" />
+    <meta name="twitter:description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta name="twitter:image" content="https://miuagent.com/og-card.png" />
+    <style>
+      :root{color-scheme:light dark;--dsh-boot-bg:#FAF8F4;}
+      @media(prefers-color-scheme:dark){:root{--dsh-boot-bg:#151311;}}
+      html,body{margin:0;height:100%;background:var(--dsh-boot-bg);}
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      <p>miuAgent runs entirely in your browser and needs JavaScript enabled. Learn more on the <a href="/">home page</a> or <a href="/zh">中文介绍</a>.</p>
+    </noscript>
+    <script type="module" src="/src/web/main.ts"></script>
+  </body>
+</html>

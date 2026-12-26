@@ -1,0 +1,1753 @@
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { gunzipSync } from 'node:zlib'
+import { fileURLToPath } from 'node:url'
+import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { PYODIDE_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
+
+const BASE_URL = process.env.E2E_PORT === undefined
+  ? 'http://127.0.0.1:8791'
+  : `http://127.0.0.1:${process.env.E2E_PORT}`
+const APP_URL = `${BASE_URL}/app`
+const ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const DEFAULT_WORKSPACE = '/dsh/workspace/deepseek-harness/default-workspace'
+const HELLO_VFS = `${DEFAULT_WORKSPACE}/hello.txt`
+const HELLO_OPFS = 'workspace/deepseek-harness/default-workspace/hello.txt'
+
+test.describe.configure({ mode: 'serial' })
+
+let context: BrowserContext
+let page: Page
+const pageErrors: string[] = []
+const wasmRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
+const pyodideRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
+const externalRequests: string[] = []
+
+async function assertPyodideUntouched(target: Page): Promise<void> {
+  expect(pyodideRequests).toHaveLength(0)
+  await expect(target.locator('iframe[sandbox]')).toHaveCount(0)
+}
+
+async function dismissPreviewIfPresent(target: Page, timeoutMs: number): Promise<void> {
+  const continueButton = target.getByRole('button', { name: 'Continue' })
+  await continueButton.waitFor({ timeout: timeoutMs }).catch(() => {})
+  if (await continueButton.isVisible().catch(() => false)) {
+    await continueButton.click()
+    await target.waitForTimeout(300)
+  }
+}
+
+async function bootAutoWorkspace(target: Page): Promise<void> {
+  await target.goto(APP_URL, { waitUntil: 'domcontentloaded' })
+  await dismissPreviewIfPresent(target, 60_000)
+  const composer = target.locator('[data-composer-input="true"]')
+  await expect(composer).toBeVisible({ timeout: 60_000 })
+  await expect(target.getByText('Unable to create default workspace')).toHaveCount(0)
+}
+
+async function bootAfterReload(target: Page): Promise<void> {
+  await target.reload({ waitUntil: 'domcontentloaded' })
+  await dismissPreviewIfPresent(target, 5_000)
+  await expect(target.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
+}
+
+async function sendMessage(target: Page, text: string): Promise<void> {
+  const composer = target.locator('[data-composer-input="true"]')
+  await composer.click()
+  await composer.fill(text)
+  await target.waitForTimeout(150)
+  await target.getByRole('button', { name: 'Send message' }).click()
+}
+
+async function readOpfs(target: Page): Promise<Array<{ path: string; size: number; text: string; bytes: number[] }>> {
+  return await target.evaluate(async () => {
+    const out: Array<{ path: string; size: number; text: string; bytes: number[] }> = []
+    const walk = async (directory: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
+      for await (const [name, handle] of (directory as unknown as {
+        entries(): AsyncIterableIterator<[string, FileSystemHandle]>
+      }).entries()) {
+        const path = prefix === '' ? name : `${prefix}/${name}`
+        if (handle.kind === 'directory') {
+          await walk(handle as FileSystemDirectoryHandle, path)
+        } else {
+          const file = await (handle as FileSystemFileHandle).getFile()
+          const bytes = Array.from(new Uint8Array(await file.arrayBuffer()))
+          let text = ''
+          try { text = await file.text() } catch { text = '' }
+          out.push({ path, size: file.size, text, bytes })
+        }
+      }
+    }
+    await walk(await navigator.storage.getDirectory(), '')
+    return out
+  })
+}
+
+async function readLocalDisk(target: Page, relPath: string): Promise<{ text: string; bytes: number[] }> {
+  return await target.evaluate(async ({ relPath }) => {
+    const root = await navigator.storage.getDirectory()
+    const dir = await root.getDirectoryHandle('__e2e_local_disk__', { create: true })
+    const segments = relPath.split('/')
+    const name = segments.pop() as string
+    let current = dir
+    for (const segment of segments) current = await current.getDirectoryHandle(segment, { create: true })
+    const handle = await current.getFileHandle(name)
+    const file = await handle.getFile()
+    const bytes = Array.from(new Uint8Array(await file.arrayBuffer()))
+    return { text: new TextDecoder().decode(new Uint8Array(bytes)), bytes }
+  }, { relPath })
+}
+
+async function writeLocalDisk(target: Page, relPath: string, content: string | number[]): Promise<void> {
+  await target.evaluate(async ({ relPath, content }) => {
+    const root = await navigator.storage.getDirectory()
+    const dir = await root.getDirectoryHandle('__e2e_local_disk__', { create: true })
+    const segments = relPath.split('/')
+    const name = segments.pop() as string
+    let current = dir
+    for (const segment of segments) current = await current.getDirectoryHandle(segment, { create: true })
+    const handle = await current.getFileHandle(name, { create: true })
+    const writable = await handle.createWritable()
+    const data = typeof content === 'string' ? new TextEncoder().encode(content) : new Uint8Array(content)
+    await writable.write(data)
+    await writable.close()
+  }, { relPath, content })
+}
+
+async function readVault(target: Page): Promise<Record<string, unknown>> {
+  return await target.evaluate(async () => {
+    return await new Promise<Record<string, unknown>>((resolvePromise) => {
+      const request = indexedDB.open('dsh-browser-vault')
+      request.onerror = () => resolvePromise({})
+      request.onsuccess = () => {
+        const database = request.result
+        const transaction = database.transaction('kv', 'readonly')
+        const store = transaction.objectStore('kv')
+        const all: Record<string, unknown> = {}
+        const cursor = store.openCursor()
+        cursor.onsuccess = () => {
+          const current = cursor.result
+          if (current !== null) {
+            all[String(current.key)] = current.value
+            current.continue()
+          } else {
+            resolvePromise(all)
+          }
+        }
+        cursor.onerror = () => resolvePromise({})
+      }
+    })
+  })
+}
+
+function parseBackupTarEntries(tar: Uint8Array): Array<{ name: string; directory: boolean; bytes: Uint8Array }> {
+  const decoder = new TextDecoder()
+  const entries: Array<{ name: string; directory: boolean; bytes: Uint8Array }> = []
+  let offset = 0
+  const readField = (header: Uint8Array, start: number, length: number): string => {
+    let end = start
+    while (end < start + length && header[end] !== 0) end += 1
+    return decoder.decode(header.subarray(start, end))
+  }
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512)
+    if (header.every(byte => byte === 0)) break
+    const short = readField(header, 0, 100)
+    const prefix = readField(header, 345, 155)
+    const name = prefix === '' ? short : `${prefix}/${short}`
+    const sizeText = readField(header, 124, 12).trim()
+    const size = sizeText === '' ? 0 : Number.parseInt(sizeText, 8)
+    const directory = header[156] === 0x35 || name.endsWith('/')
+    const dataStart = offset + 512
+    entries.push({ name, directory, bytes: tar.subarray(dataStart, dataStart + size) })
+    offset = dataStart + Math.ceil(size / 512) * 512
+  }
+  return entries
+}
+
+function sessionIdFromOpfs(files: Array<{ path: string }>): string {
+  for (const file of files) {
+    const match = /\/sessions\/[^/]+\/(session-[^/]+)\/session\.v4\.jsonl$/.exec(file.path)
+    if (match?.[1] !== undefined) return match[1]
+  }
+  throw new Error('session log not found in OPFS')
+}
+
+interface MockMcpRequest {
+  method: string
+  path: string
+  auth: string | undefined
+  cookie: string | undefined
+  rpc: string | undefined
+}
+
+interface MockMcpServer {
+  readonly url: string
+  readonly requests: MockMcpRequest[]
+  close(): Promise<void>
+}
+
+async function startMockMcpServer(options: { cors: boolean; token: string; sseToolsCall?: boolean; sseInitialize?: boolean }): Promise<MockMcpServer> {
+  const requests: MockMcpRequest[] = []
+  const corsHeaders: Record<string, string> = options.cors
+    ? {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+      'access-control-allow-headers': 'authorization, content-type, accept, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name, last-event-id',
+      'access-control-expose-headers': 'mcp-session-id',
+    }
+    : {}
+  const json = (res: ServerResponse, status: number, payload: unknown, extra: Record<string, string> = {}): void => {
+    res.writeHead(status, { ...corsHeaders, 'content-type': 'application/json', ...extra })
+    res.end(JSON.stringify(payload))
+  }
+  const sse = (res: ServerResponse, payload: unknown, extra: Record<string, string> = {}): void => {
+    res.writeHead(200, {
+      ...corsHeaders,
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      ...extra,
+    })
+    res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`)
+  }
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = ''
+    req.on('data', chunk => { body += String(chunk) })
+    req.on('end', () => {
+      let parsed: { id?: unknown; method?: string; params?: Record<string, unknown> } = {}
+      try { parsed = JSON.parse(body) as typeof parsed } catch { parsed = {} }
+      const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
+      const cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+      requests.push({ method: req.method ?? 'GET', path: req.url ?? '/', auth, cookie, rpc: parsed.method })
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, corsHeaders)
+        res.end()
+        return
+      }
+      if (auth !== `Bearer ${options.token}`) {
+        json(res, 401, { jsonrpc: '2.0', id: parsed.id ?? null, error: { code: -32001, message: 'Unauthorized' } })
+        return
+      }
+      if (req.method === 'GET') {
+        res.writeHead(405, { ...corsHeaders, 'content-type': 'text/plain' })
+        res.end()
+        return
+      }
+      if (req.method === 'DELETE') {
+        res.writeHead(204, corsHeaders)
+        res.end()
+        return
+      }
+      const method = parsed.method
+      if (method === 'initialize') {
+        const requested = parsed.params?.protocolVersion
+        const protocolVersion = typeof requested === 'string' ? requested : '2025-06-18'
+        const payload = {
+          jsonrpc: '2.0', id: parsed.id,
+          result: {
+            protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: 'mock-mcp', version: '1.0.0' },
+          },
+        }
+        if (options.sseInitialize === true) sse(res, payload, { 'mcp-session-id': 'mock-session-1' })
+        else json(res, 200, payload, { 'mcp-session-id': 'mock-session-1' })
+        return
+      }
+      if (method === 'tools/list') {
+        const payload = {
+          jsonrpc: '2.0', id: parsed.id,
+          result: {
+            tools: [{
+              name: 'echo', description: 'Echo text',
+              inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
+            }],
+          },
+        }
+        if (options.sseInitialize === true) sse(res, payload, { 'mcp-session-id': 'mock-session-1' })
+        else json(res, 200, payload, { 'mcp-session-id': 'mock-session-1' })
+        return
+      }
+      if (method === 'tools/call') {
+        const args = (parsed.params?.arguments ?? {}) as { message?: unknown }
+        const payload = {
+          jsonrpc: '2.0', id: parsed.id,
+          result: { content: [{ type: 'text', text: `MCP echo: ${String(args.message ?? '')}` }] },
+        }
+        if (options.sseToolsCall === true) {
+          const event = `event: message\ndata: ${JSON.stringify(payload)}\n\n`
+          res.writeHead(200, {
+            ...corsHeaders,
+            'content-type': 'text/event-stream',
+            'cache-control': 'no-cache',
+            'mcp-session-id': 'mock-session-1',
+          })
+          const split = Math.max(1, Math.floor(event.length / 2))
+          res.write(event.slice(0, split))
+          setTimeout(() => { res.write(event.slice(split)); res.end() }, 10)
+          return
+        }
+        json(res, 200, payload, { 'mcp-session-id': 'mock-session-1' })
+        return
+      }
+      if (parsed.id !== undefined) {
+        json(res, 200, { jsonrpc: '2.0', id: parsed.id, result: {} }, { 'mcp-session-id': 'mock-session-1' })
+        return
+      }
+      res.writeHead(202, { ...corsHeaders, 'mcp-session-id': 'mock-session-1' })
+      res.end()
+    })
+  })
+  await new Promise<void>(resolvePromise => { server.listen(0, '127.0.0.1', resolvePromise) })
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('mock MCP server did not bind a TCP port')
+  return {
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    requests,
+    close: async () => {
+      server.closeAllConnections?.()
+      await new Promise<void>(resolvePromise => { server.close(() => resolvePromise()) })
+    },
+  }
+}
+
+async function openConnectorsTab(target: Page): Promise<void> {
+  await target.getByRole('button', { name: 'Plugins', exact: true }).click()
+  const tab = target.getByRole('tab', { name: /Connectors/i }).first()
+  await expect(tab).toBeVisible({ timeout: 30_000 })
+  await tab.click()
+  await expect(target.getByRole('button', { name: /Add MCP server/i })).toBeVisible({ timeout: 30_000 })
+  await target.waitForTimeout(500)
+}
+
+async function addMcpServerViaUi(target: Page, name: string, url: string, token?: string): Promise<void> {
+  await openConnectorsTab(target)
+  await target.getByRole('button', { name: /Add MCP server/i }).click()
+  await target.waitForTimeout(400)
+  await target.locator('label').filter({ hasText: 'Name' }).locator('input').fill(name)
+  await target.locator('input[placeholder="https://"]').fill(url)
+  if (token !== undefined) {
+    await target.getByText('Bearer token', { exact: true }).click()
+    await target.locator('label').filter({ hasText: /^Token$/ }).locator('input').fill(token)
+  }
+  const row = target.locator(`[data-custom-server="${name}"]`)
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await target.getByRole('button', { name: 'Save', exact: true }).click()
+    const outcome = await Promise.race([
+      row.waitFor({ state: 'visible', timeout: 8_000 }).then(() => 'saved' as const),
+      target.getByText(/configuration changed elsewhere/i).waitFor({ state: 'visible', timeout: 8_000 }).then(() => 'conflict' as const),
+    ]).catch(() => 'retry' as const)
+    if (outcome === 'saved') return
+    await target.waitForTimeout(500)
+  }
+  await expect(row).toBeVisible({ timeout: 10_000 })
+}
+
+function chromeExecutablePath(): string | undefined {
+  return [
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].find((candidate): candidate is string => candidate !== undefined && existsSync(candidate))
+}
+
+test.beforeAll(async ({ browser }) => {
+  context = await browser.newContext({ acceptDownloads: true })
+  page = await context.newPage()
+  page.on('pageerror', error => { pageErrors.push(error.message) })
+  page.on('request', request => {
+    const url = request.url()
+    if (url.includes('/wasm/')) wasmRequests.push({ url })
+    if (url.includes('/pyodide/')) pyodideRequests.push({ url })
+    if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) externalRequests.push(url)
+  })
+  page.on('response', response => {
+    if (response.url().includes('/wasm/')) {
+      const entry = wasmRequests.find(item => item.url === response.url() && item.status === undefined)
+      if (entry !== undefined) {
+        entry.status = response.status()
+        entry.cacheControl = response.headers()['cache-control']
+      }
+    }
+    if (response.url().includes('/pyodide/')) {
+      const entry = pyodideRequests.find(item => item.url === response.url() && item.status === undefined)
+      if (entry !== undefined) {
+        entry.status = response.status()
+        entry.cacheControl = response.headers()['cache-control']
+      }
+    }
+  })
+})
+
+test.afterAll(async () => {
+  await context.close()
+})
+
+test('1. boots the real dsh UI with zero login, auto default workspace, verified VFS, and mock write turn', async ({ browser }) => {
+  // Fresh mobile-sized visit shows the miuAgent welcome modal, not the upstream DeepSeek Harness preview.
+  const welcomeContext = await browser.newContext({ viewport: { width: 390, height: 667 } })
+  const welcomePage = await welcomeContext.newPage()
+  const welcomeErrors: string[] = []
+  welcomePage.on('pageerror', error => { welcomeErrors.push(error.message) })
+  try {
+    await welcomePage.goto(APP_URL, { waitUntil: 'domcontentloaded' })
+    const welcomeDialog = welcomePage.locator('[data-miuagent-welcome="dialog"]')
+    await expect(welcomeDialog).toBeVisible({ timeout: 60_000 })
+    await expect(welcomeDialog).toContainText('Welcome to miuAgent')
+    expect(await welcomePage.locator('body').innerText()).not.toContain('DeepSeek Harness 0.2')
+    const welcomeContinue = welcomePage.locator('[data-miuagent-welcome="continue"]')
+    await expect(welcomeContinue).toBeVisible()
+    const buttonBox = await welcomeContinue.boundingBox()
+    expect(buttonBox).not.toBeNull()
+    expect(buttonBox!.x).toBeGreaterThanOrEqual(0)
+    expect(buttonBox!.y).toBeGreaterThanOrEqual(0)
+    expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(390)
+    expect(buttonBox!.y + buttonBox!.height).toBeLessThanOrEqual(667)
+    await welcomeContinue.click()
+    await expect(welcomeDialog).toHaveCount(0)
+    await expect(welcomePage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
+    await welcomePage.reload({ waitUntil: 'domcontentloaded' })
+    await expect(welcomePage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
+    await welcomePage.waitForTimeout(600)
+    await expect(welcomePage.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
+    expect(welcomeErrors).toEqual([])
+  } finally {
+    await welcomeContext.close()
+  }
+
+  // The generated integrity manifest matches the file served over HTTP.
+  const imageBytes = readFileSync(resolve(ROOT, 'public', 'vfs', VFS_INTEGRITY.imageFile))
+  expect(createHash('sha256').update(imageBytes).digest('hex')).toBe(VFS_INTEGRITY.imageSha256)
+  const served = await fetch(`${BASE_URL}/vfs/${VFS_INTEGRITY.imageFile}`)
+  expect(served.status).toBe(200)
+  expect(served.headers.get('cache-control')).toContain('immutable')
+  expect(createHash('sha256').update(new Uint8Array(await served.arrayBuffer())).digest('hex')).toBe(VFS_INTEGRITY.imageSha256)
+  expect(Object.keys(VFS_INTEGRITY.lazySha256ByName).length).toBe(67)
+
+  await bootAutoWorkspace(page)
+
+  // miuAgent independent Warm Editorial Paper brand is visible on first paint.
+  expect(await page.title()).toContain('miuAgent')
+  await expect(page.locator('[data-miuagent-brand="wordmark"]')).toBeVisible()
+  await expect(page.locator('[data-miuagent-brand="wordmark"]')).toHaveText('miuAgent')
+  await expect(page.locator('[data-miuagent-brand="mark"]')).toBeVisible()
+  await expect(page.locator('[data-home-whale]')).toHaveCount(0)
+  await expect(page.locator('[data-miuagent-brand="hero-mark"]')).toBeVisible()
+  await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toBeVisible()
+  const heroHeadline = page.locator('[data-miuagent-brand="hero-headline"]')
+  await expect(heroHeadline).toBeVisible()
+  await expect(heroHeadline).toHaveText('Your workspace, right in the browser.')
+  await expect(page.getByText('Into the Unknown', { exact: true })).toBeHidden()
+  const brandTypography = await page.evaluate(() => ({
+    headlineFont: getComputedStyle(document.querySelector('[data-miuagent-brand="hero-headline"]') as Element).fontFamily,
+    bodyFont: getComputedStyle(document.body).fontFamily,
+  }))
+  expect(brandTypography.headlineFont).toContain('Newsreader')
+  expect(brandTypography.bodyFont).toContain('Inter')
+  const heroGeometry = await page.evaluate(() => {
+    const scroll = document.querySelector('[data-conversation-scroll]')
+    const content = document.querySelector('[data-conversation-content]')
+    const footer = document.querySelector('[data-miuagent-brand="hero-footer"]')
+    const composer = document.querySelector('[data-composer-input="true"]')
+    if (scroll === null || content === null || footer === null || composer === null) {
+      throw new Error('missing hero layout probe elements')
+    }
+    const scrollRect = scroll.getBoundingClientRect()
+    const contentRect = content.getBoundingClientRect()
+    const footerRect = footer.getBoundingClientRect()
+    const composerRect = composer.getBoundingClientRect()
+    return {
+      scrollHeight: scrollRect.height,
+      contentHeight: contentRect.height,
+      footerY: footerRect.y,
+      footerBottom: footerRect.bottom,
+      composerBottom: composerRect.bottom,
+    }
+  })
+  // display: contents keeps .scrollBody a direct flex child of .body (full stretch).
+  expect(Math.abs(heroGeometry.scrollHeight - heroGeometry.contentHeight)).toBeLessThan(2)
+  // The absolute footer stays below the composer and never overlaps the input.
+  expect(heroGeometry.footerY).toBeGreaterThan(heroGeometry.composerBottom)
+  const brandTokens = await page.evaluate(() => {
+    const root = getComputedStyle(document.documentElement)
+    const body = getComputedStyle(document.body)
+    const value = (name: string): string => root.getPropertyValue(name).trim() || body.getPropertyValue(name).trim()
+    return {
+      bgBase: value('--dsw-alias-bg-base').toLowerCase(),
+      brandPrimary: value('--dsw-alias-brand-primary').toLowerCase(),
+      bodyBackground: body.backgroundColor,
+    }
+  })
+  expect(brandTokens.bgBase === '#faf8f4' || brandTokens.bodyBackground === 'rgb(250, 248, 244)').toBe(true)
+  expect(brandTokens.brandPrimary).toBe('#c4532a')
+  const brandAssets = await page.evaluate(async () => {
+    const font = await fetch('/fonts/newsreader-latin-500-v1.woff2')
+    const inter = await fetch('/fonts/inter-latin-wght-v1.woff2')
+    const favicon = await fetch('/favicon.svg')
+    return {
+      fontStatus: font.status,
+      faviconStatus: favicon.status,
+      interStatus: inter.status,
+      interCacheControl: inter.headers.get('cache-control'),
+    }
+  })
+  expect(brandAssets.fontStatus).toBe(200)
+  expect(brandAssets.faviconStatus).toBe(200)
+  expect(brandAssets.interStatus).toBe(200)
+  expect(brandAssets.interCacheControl).toContain('immutable')
+  expect(readdirSync(resolve(ROOT, 'dist', 'public', 'assets')).filter(name => name.startsWith('montserrat-'))).toEqual([])
+
+  // Narrow 390px viewport: long bilingual-safe headline wraps without horizontal overflow.
+  const narrowContext = await browser.newContext({ viewport: { width: 390, height: 844 } })
+  const narrowPage = await narrowContext.newPage()
+  const narrowErrors: string[] = []
+  narrowPage.on('pageerror', error => { narrowErrors.push(error.message) })
+  try {
+    await bootAutoWorkspace(narrowPage)
+    await expect(narrowPage.locator('[data-miuagent-brand="hero-headline"]')).toBeVisible()
+    const narrowLayout = await narrowPage.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }))
+    expect(narrowLayout.scrollWidth).toBeLessThanOrEqual(narrowLayout.innerWidth)
+    expect(narrowErrors).toEqual([])
+  } finally {
+    await narrowContext.close()
+  }
+
+  // Landing pages, app shell, legacy redirects, 404s and crawler assets.
+  const landingResponse = await fetch(`${BASE_URL}/`)
+  expect(landingResponse.status).toBe(200)
+  expect(landingResponse.headers.get('content-type')).toContain('text/html')
+  expect(landingResponse.headers.get('content-security-policy')).toBeTruthy()
+  const landingHtml = await landingResponse.text()
+  expect(landingHtml).toContain('id="extension"')
+  expect(landingHtml).toContain('Not affiliated with DeepSeek')
+  expect(landingHtml).not.toMatch(/<script/iu)
+  const landingZhResponse = await fetch(`${BASE_URL}/zh`)
+  expect(landingZhResponse.status).toBe(200)
+  expect(landingZhResponse.headers.get('content-type')).toContain('text/html')
+  expect(landingZhResponse.headers.get('content-security-policy')).toBeTruthy()
+  const landingZhHtml = await landingZhResponse.text()
+  expect(landingZhHtml).toContain('id="extension"')
+  expect(landingZhHtml).toContain('DeepSeek Harness 网页版：免安装，直接在浏览器本地运行')
+  expect(landingZhHtml).not.toMatch(/<script/iu)
+  const aboutRedirect = await fetch(`${BASE_URL}/about`, { redirect: 'manual' })
+  expect(aboutRedirect.status).toBe(301)
+  expect(new URL(aboutRedirect.headers.get('location') as string).pathname).toBe('/')
+  const aboutZhRedirect = await fetch(`${BASE_URL}/about/zh`, { redirect: 'manual' })
+  expect(aboutZhRedirect.status).toBe(301)
+  expect(new URL(aboutZhRedirect.headers.get('location') as string).pathname).toBe('/zh')
+  const appShellResponse = await fetch(`${BASE_URL}/app`)
+  expect(appShellResponse.status).toBe(200)
+  const appShellHtml = await appShellResponse.text()
+  expect(appShellHtml).toContain('<div id="root"></div>')
+  expect(appShellHtml).not.toContain('<main')
+  const missingPage = await fetch(`${BASE_URL}/definitely-missing-page-404`)
+  expect(missingPage.status).toBe(404)
+  const landingCss = await fetch(`${BASE_URL}/landing.css`)
+  expect(landingCss.status).toBe(200)
+  expect(landingCss.headers.get('content-type') ?? '').toContain('text/css')
+  for (const [assetPath, expectedType] of [
+    ['/robots.txt', 'text/plain'],
+    ['/sitemap.xml', 'xml'],
+    ['/llms.txt', 'text/plain'],
+    ['/og-card.png', 'image/png'],
+    ['/workspace-preview.png', 'image/png'],
+    ['/downloads/miuagent-companion-v0.1.0.zip', 'zip'],
+  ] as const) {
+    const res = await fetch(`${BASE_URL}${assetPath}`)
+    expect(res.status, assetPath).toBe(200)
+    expect(res.headers.get('content-type') ?? '', assetPath).toContain(expectedType)
+  }
+
+  const landingContext = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const landingPage = await landingContext.newPage()
+  const landingErrors: string[] = []
+  const landingConsoleErrors: string[] = []
+  const landingExternal: string[] = []
+  const landingScripts: string[] = []
+  landingPage.on('pageerror', error => { landingErrors.push(error.message) })
+  landingPage.on('console', message => { if (message.type() === 'error') landingConsoleErrors.push(message.text()) })
+  landingPage.on('request', request => {
+    const url = request.url()
+    if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) landingExternal.push(url)
+    if (request.resourceType() === 'script' || url.includes('/assets/')) landingScripts.push(url)
+  })
+  try {
+    await landingPage.goto(`${BASE_URL}/`, { waitUntil: 'domcontentloaded' })
+    await expect(landingPage.locator('#extension')).toBeVisible()
+    await expect(landingPage.getByText(/Not affiliated with DeepSeek/)).toBeVisible()
+    const preview = landingPage.locator('img[src="/workspace-preview.png"]')
+    await expect(preview).toBeVisible()
+    await expect.poll(async () => await preview.evaluate((img: HTMLImageElement) => img.naturalWidth), { timeout: 20_000 })
+      .toBe(1280)
+    expect(landingScripts).toEqual([])
+    expect(landingExternal).toEqual([])
+    expect(landingErrors).toEqual([])
+    expect(landingConsoleErrors).toEqual([])
+    await landingPage.locator('[data-miuagent-cta="open-app"]').click()
+    await expect(landingPage).toHaveURL(APP_URL)
+  } finally {
+    await landingContext.close()
+  }
+
+  // Auto-initialized default workspace: no manual prompt, no login wall, no API-key dialog.
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByText(/Sign in to DeepSeek|Enter your API key|API key required/i)).toHaveCount(0)
+  await expect(page.locator('[data-composer-input="true"]')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Choose workspace' })).toContainText('Default workspace')
+
+  // Without showDirectoryPicker (Firefox/Safari), the existing VFS browser is used:
+  // it opens at /dsh/workspace and hides internal home directories. Run in an
+  // isolated browser context to avoid the single-writer Web Locks conflict.
+  const fallbackContext = await browser.newContext()
+  const fallbackPage = await fallbackContext.newPage()
+  const fallbackErrors: string[] = []
+  fallbackPage.on('pageerror', error => { fallbackErrors.push(error.message) })
+  await fallbackContext.addInitScript(() => {
+    delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker
+    Object.defineProperty(window, 'showDirectoryPicker', { configurable: true, writable: true, value: undefined })
+  })
+  await bootAutoWorkspace(fallbackPage)
+  await fallbackPage.getByRole('button', { name: 'Add workspace' }).first().click()
+  const picker = fallbackPage.locator('[role=dialog]')
+  await expect(picker).toBeVisible({ timeout: 20_000 })
+  await expect(picker).toContainText('deepseek-harness', { timeout: 20_000 })
+  const pickerText = await picker.innerText()
+  expect(pickerText).toContain('deepseek-harness')
+  expect(pickerText).not.toContain('profiles')
+  expect(pickerText).not.toContain('storages')
+  await fallbackPage.getByRole('button', { name: 'Edit path' }).click()
+  await expect(picker.locator('input')).toHaveValue('/dsh/workspace/')
+  await fallbackPage.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(picker).toHaveCount(0)
+  expect(fallbackErrors).toEqual([])
+  await fallbackContext.close()
+
+  // Real-time bilingual UI follows dsh Settings -> General -> Language.
+  await page.getByRole('button', { name: 'Account menu' }).click()
+  await page.getByRole('menuitem', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'General', exact: true }).click()
+  const settingsDialog = page.getByRole('dialog')
+  const englishLanguageButton = settingsDialog.getByRole('button', { name: 'English', exact: true })
+  await expect(englishLanguageButton).toBeVisible({ timeout: 20_000 })
+  await englishLanguageButton.click()
+  await page.getByRole('menuitem', { name: '中文' }).click()
+  await expect(page.getByText('本地备份', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByRole('button', { name: '导出备份', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '导入备份', exact: true })).toBeVisible()
+  await expect(page.locator('[data-miuagent-brand="hero-headline"]')).toHaveText('就在浏览器里的本地工作台')
+  await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toContainText('浏览器本地运行')
+  await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toContainText('关于')
+  await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toContainText('伴生扩展')
+  const chineseLanguageButton = settingsDialog.getByRole('button', { name: '中文', exact: true })
+  await expect(chineseLanguageButton).toBeVisible()
+  await chineseLanguageButton.click()
+  await page.getByRole('menuitem', { name: 'English' }).click()
+  await expect(page.getByText('Local backup', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-miuagent-brand="hero-headline"]')).toHaveText('Your workspace, right in the browser.')
+  await settingsDialog.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(settingsDialog).toHaveCount(0)
+  await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toContainText('Local-first in your browser')
+  await expect(page.locator('[data-miuagent-brand="hero-footer"]')).toContainText('Companion Extension')
+
+  await sendMessage(page, 'write hello.txt xylophone-v21-marker')
+  await expect(page.getByText('Done. I wrote', { exact: false })).toBeVisible({ timeout: 60_000 })
+  await expect(page.getByText(HELLO_VFS, { exact: false }).first()).toBeVisible()
+
+  // Session search is disabled by default: no /wasm/ request on boot or during normal chat.
+  expect(wasmRequests).toHaveLength(0)
+
+  // OPFS mirror receives the workspace write in the default workspace and session persistence files.
+  await expect.poll(async () => {
+    const files = await readOpfs(page)
+    return files.find(file => file.path === HELLO_OPFS)?.text ?? ''
+  }, { timeout: 20_000 }).toContain('Hello from dsh-web mock!')
+  const files = await readOpfs(page)
+  expect(files.some(file => file.path.startsWith('home/sessions/') && file.path.endsWith('.jsonl'))).toBe(true)
+  expect(files.some(file => file.path === 'home/.credentials.yaml')).toBe(false)
+  expect(pageErrors).toEqual([])
+  await assertPyodideUntouched(page)
+})
+
+test('2. reload restores session history and hello.txt from OPFS; export and markdown routes return 200', async () => {
+  await bootAfterReload(page)
+
+  // Restored conversation from the persisted session log.
+  await expect(page.getByText('write hello.txt', { exact: false }).first()).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText('Done. I wrote', { exact: false })).toBeVisible()
+  await expect(page.getByText(HELLO_VFS, { exact: false }).first()).toBeVisible()
+
+  // Restored workspace file is visible through the app's own workspace file browser.
+  const openSidebar = page.getByRole('button', { name: 'Open right sidebar' })
+  if (await openSidebar.isVisible().catch(() => false)) await openSidebar.click()
+  await page.waitForTimeout(600)
+  const workspaceFiles = page.getByRole('button', { name: /Workspace files/i })
+  if (await workspaceFiles.isVisible().catch(() => false)) await workspaceFiles.click()
+  await page.waitForTimeout(1000)
+  await expect(page.getByText('hello.txt', { exact: false }).first()).toBeVisible({ timeout: 20_000 })
+
+  // Session export/markdown bypass the tunnel: HEAD, markdown, and <a download> ZIP all succeed via the bridge.
+  const sessionId = sessionIdFromOpfs(await readOpfs(page))
+  const routes = await page.evaluate(async (sid) => {
+    const head = await window.fetch(`api/session.export?sessionId=${sid}&includeDescendants=true`, { method: 'HEAD' })
+    const markdown = await window.fetch(`api/session.markdown?sessionId=${sid}`)
+    return {
+      headStatus: head.status,
+      markdownStatus: markdown.status,
+      markdown: await markdown.text(),
+    }
+  }, sessionId)
+  expect(routes.headStatus).toBe(200)
+  expect(routes.markdownStatus).toBe(200)
+  expect(routes.markdown.length).toBeGreaterThan(0)
+  expect(routes.markdown).toContain('write hello.txt')
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download', { timeout: 30_000 }),
+    page.evaluate((sid) => {
+      const anchor = document.createElement('a')
+      anchor.href = `api/session.export?sessionId=${sid}&includeDescendants=true`
+      anchor.download = 'dsh-session-browser-test.zip'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    }, sessionId),
+  ])
+  expect(download.suggestedFilename()).toBe('dsh-session-browser-test.zip')
+  const downloaded = await download.path()
+  expect(downloaded).not.toBeNull()
+  const zip = readFileSync(downloaded as string)
+  expect(zip.subarray(0, 2).toString('utf8')).toBe('PK')
+  expect(zip.length).toBeGreaterThan(100)
+  // Still no SQLite WASM request: session search has not been enabled yet.
+  expect(wasmRequests).toHaveLength(0)
+  expect(pageErrors).toEqual([])
+  await assertPyodideUntouched(page)
+})
+
+test('3. second tab hits navigator.locks conflict and shows the minimal banner', async () => {
+  const second = await context.newPage()
+  const secondErrors: string[] = []
+  second.on('pageerror', error => { secondErrors.push(error.message) })
+  await second.goto(APP_URL, { waitUntil: 'domcontentloaded' })
+  const banner = second.locator('#dsh-web-banner')
+  await expect(banner).toBeVisible({ timeout: 30_000 })
+  await expect(banner).toHaveText('Another tab is already running miuAgent. Loading is paused to prevent local data conflicts. Close the other tab and reload.')
+  await second.waitForTimeout(500)
+  expect(secondErrors).toEqual([])
+  await assertPyodideUntouched(second)
+  await second.close()
+
+  // Browser-preferred Chinese before dsh mounts shows the Chinese conflict banner.
+  const zhBrowser = await context.newPage()
+  await zhBrowser.addInitScript(() => {
+    Object.defineProperty(navigator, 'languages', { configurable: true, get: () => ['zh-CN', 'en-US'] })
+    Object.defineProperty(navigator, 'language', { configurable: true, get: () => 'zh-CN' })
+  })
+  await zhBrowser.goto(APP_URL, { waitUntil: 'domcontentloaded' })
+  const zhBanner = zhBrowser.locator('#dsh-web-banner')
+  await expect(zhBanner).toBeVisible({ timeout: 30_000 })
+  await expect(zhBanner).toHaveText('检测到另一个标签页正在运行 miuAgent，为防止本地数据冲突已暂停加载，请关闭其他标签页后刷新。')
+  await zhBrowser.close()
+  await assertPyodideUntouched(page)
+})
+
+test('4. Settings write stores BYOK key in private IndexedDB and VFS credentials file contains only the sentinel', async () => {
+  await page.getByRole('button', { name: 'Account menu' }).click()
+  await page.getByRole('menuitem', { name: 'Settings' }).click()
+  await expect(page.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Models', exact: true }).click()
+  await page.getByRole('button', { name: /Edit DeepSeek API/ }).click()
+  const keyInput = page.locator('input[aria-label="API key"]')
+  await expect(keyInput).toBeVisible()
+  await keyInput.fill('test-key-byok')
+  await page.getByRole('button', { name: 'Apply', exact: true }).click()
+  await expect(page.getByText('Saved DeepSeek API', { exact: false })).toBeVisible({ timeout: 20_000 })
+
+  // The real key lives only in the private vault IndexedDB.
+  await expect.poll(async () => (await readVault(page)).byokApiKey, { timeout: 15_000 }).toBe('test-key-byok')
+
+  // OPFS never receives plaintext credentials (nor the credentials file or its temp siblings).
+  const files = await readOpfs(page)
+  expect(files.some(file => file.path === 'home/.credentials.yaml')).toBe(false)
+  expect(files.some(file => file.path.startsWith('home/.credentials.yaml.'))).toBe(false)
+  expect(files.some(file => file.text.includes('test-key-byok'))).toBe(false)
+
+  // Drive the real read tool against /dsh/home/.credentials.yaml through the mock
+  // tool_use loop: the model-visible content must contain the sentinel, never the key.
+  await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click()
+  await sendMessage(page, 'read /dsh/home/.credentials.yaml')
+  // Markdown renders the double underscores as emphasis, so the visible text is DSH_VAULT_MANAGED.
+  await expect(page.getByText('DSH_VAULT_MANAGED', { exact: false }).first()).toBeVisible({ timeout: 60_000 })
+  const visibleText = await page.locator('body').innerText()
+  expect(visibleText).toContain('DEEPSEEK_API_KEY')
+  expect(visibleText).toContain('DSH_VAULT_MANAGED')
+  expect(visibleText).not.toContain('test-key-byok')
+  expect(pageErrors).toEqual([])
+  await assertPyodideUntouched(page)
+})
+
+test('5. Terminal entry is hidden and the ten official optional plugins are available', async () => {
+  // Terminal is unavailable in the browser sandbox and must not expose a broken entry.
+  await expect(page.getByRole('button', { name: /New terminal/i })).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: /Terminal/i })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'Plugins' }).click()
+  await page.waitForTimeout(1500)
+  // Expand every collapsed "More" section on the Plugins page.
+  for (const button of await page.getByRole('button', { name: 'More', exact: true }).all()) {
+    if (await button.isVisible().catch(() => false)) await button.click().catch(() => {})
+  }
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(500)
+
+  for (const name of ['Voice input', 'Timeline', 'Read aloud', 'Session search']) {
+    const view = page.getByRole('button', { name: `View ${name}` })
+    await expect(view).toBeVisible({ timeout: 20_000 })
+    const card = view.locator('xpath=ancestor::li[1]')
+    const cardText = await card.innerText()
+    expect(cardText).not.toContain('Not installed')
+    expect(cardText).not.toContain('Problem')
+  }
+  const pluginsText = await page.locator('body').innerText()
+  expect(pluginsText).not.toContain('cannot resolve profile bundle')
+  expect(pageErrors).toEqual([])
+  await assertPyodideUntouched(page)
+})
+
+test('6. built-in sidebar full-text search loads sqlite3.wasm once and matches body snippets', async () => {
+  // No optional plugin enabled and no search performed yet: /wasm/ must still be untouched.
+  expect(wasmRequests).toHaveLength(0)
+  await page.getByRole('button', { name: 'Search sessions' }).first().click()
+  const searchInput = page.getByPlaceholder('Search session names')
+  await expect(searchInput).toBeVisible({ timeout: 20_000 })
+  await searchInput.fill('using the write tool')
+  // The phrase exists only in session 1's assistant reply body, never in its title or workspace name.
+  await expect(page.getByText('using the write tool', { exact: false }).first()).toBeVisible({ timeout: 60_000 })
+  expect(wasmRequests).toHaveLength(1)
+  expect(wasmRequests[0]?.url).toBe(`${BASE_URL}/wasm/${WASM_INTEGRITY.sqliteFile}`)
+  expect(wasmRequests[0]?.status).toBe(200)
+  expect(wasmRequests[0]?.cacheControl).toBe('public, max-age=31536000, immutable')
+  await page.getByRole('button', { name: 'Clear search' }).click()
+  // dsh keeps the search <input> mounted when collapsed; the Clear search control unmounts instead.
+  await expect(page.getByRole('button', { name: 'Clear search' })).toHaveCount(0)
+  expect(pageErrors).toEqual([])
+  await assertPyodideUntouched(page)
+})
+
+test('7. Session search enables lazily, reuses the cached sqlite3.wasm, and finds the cross-session marker', async () => {
+  // Plugins page from test 5 is still open with the experimental list expanded.
+  const toggle = page.locator('button[role="switch"][aria-label*="Session search"]')
+  if (!(await toggle.first().isVisible().catch(() => false))) {
+    await page.getByRole('button', { name: 'Plugins' }).click()
+    await page.waitForTimeout(1200)
+    for (const button of await page.getByRole('button', { name: 'More', exact: true }).all()) {
+      if (await button.isVisible().catch(() => false)) await button.click().catch(() => {})
+    }
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(400)
+  }
+  await expect(toggle.first()).toBeVisible({ timeout: 20_000 })
+  await expect(toggle.first()).toHaveAttribute('aria-checked', 'false')
+  await toggle.first().click()
+  await expect(page.locator('button[role="switch"][aria-label*="Session search"]').first())
+    .toHaveAttribute('aria-checked', 'true', { timeout: 20_000 })
+  // Enabling the bundle alone must not fetch WASM again (openAt: first-search; root instance already cached it).
+  expect(wasmRequests).toHaveLength(1)
+
+  // Start a fresh session 2 and run the real session_search tool over session 1.
+  await page.getByRole('button', { name: 'New session' }).first().click()
+  const composer = page.locator('[data-composer-input="true"]')
+  await expect(composer).toBeVisible({ timeout: 30_000 })
+  await sendMessage(page, 'search sessions for xylophone-v21-marker')
+  await expect(page.getByText('Session search results (1):', { exact: false })).toBeVisible({ timeout: 60_000 })
+  await expect(page.getByText('Snippet: write hello.txt xylophone-v21-marker', { exact: false })).toBeVisible()
+
+  // The isolated optional session-query-sqlite instance reuses the already cached sqlite-shim module:
+  // the whole flow still fetched the hashed WASM asset exactly once (in the sidebar search step).
+  expect(wasmRequests).toHaveLength(1)
+  expect(wasmRequests[0]?.url).toBe(`${BASE_URL}/wasm/${WASM_INTEGRITY.sqliteFile}`)
+  expect(wasmRequests[0]?.status).toBe(200)
+  expect(wasmRequests[0]?.cacheControl).toBe('public, max-age=31536000, immutable')
+  expect(externalRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+  await assertPyodideUntouched(page)
+})
+
+test('8. dual-sandbox Pyodide runs python3 from bash, verifies assets, blocks red-team escapes, and recovers from an infinite loop', async () => {
+  const beforeUnloadPrevented = async (): Promise<boolean> => await page.evaluate(() => {
+    const event = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(event)
+    return event.defaultPrevented
+  })
+  expect(await beforeUnloadPrevented()).toBe(false)
+  const pipeline = 'echo \'{"from":"bash"}\' | python3 -c "import sys,json; d=json.load(sys.stdin); open(\'out.json\',\'w\').write(json.dumps({\'ok\': True, \'echo\': d})); open(\'blob.bin\',\'wb\').write(bytes([0,1,2,255])); print(\'PIPE_OK\')"'
+  await sendMessage(page, `run bash: ${pipeline}`)
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('PIPE_OK', { timeout: 120_000 })
+
+  // Exactly the five hashed same-origin Pyodide assets were fetched once, immutably.
+  expect(pyodideRequests).toHaveLength(5)
+  const expectedPyodideUrls = Object.values(PYODIDE_INTEGRITY).map(entry => `${BASE_URL}/pyodide/${entry.file}`)
+  expect(new Set(pyodideRequests.map(entry => entry.url))).toEqual(new Set(expectedPyodideUrls))
+  for (const request of pyodideRequests) {
+    expect(request.status).toBe(200)
+    expect(request.cacheControl).toBe('public, max-age=31536000, immutable')
+  }
+  expect(externalRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+
+  // The Python writeback landed in VFS (visible to tools) and OPFS (JSON + binary).
+  await expect.poll(async () => {
+    const files = await readOpfs(page)
+    const out = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/out.json')
+    return out?.text ?? ''
+  }, { timeout: 20_000 }).toContain('"from": "bash"')
+  await expect.poll(async () => {
+    const files = await readOpfs(page)
+    const blob = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/blob.bin')
+    return blob?.bytes.join(',') ?? ''
+  }, { timeout: 20_000 }).toBe('0,1,2,255')
+  let files = await readOpfs(page)
+  const outJson = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/out.json')
+  expect(JSON.parse(outJson?.text ?? '{}')).toEqual({ ok: true, echo: { from: 'bash' } })
+
+  // Hidden iframe is sandboxed with allow-scripts only (never allow-same-origin).
+  const sandboxAttributes = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('iframe[sandbox]')).map(frame => frame.getAttribute('sandbox')))
+  expect(sandboxAttributes).toEqual(['allow-scripts'])
+  const iframeHidden = await page.evaluate(() => {
+    const frame = document.querySelector('iframe[sandbox]') as HTMLIFrameElement | null
+    return frame !== null && frame.getAttribute('aria-hidden') === 'true' && frame.style.display === 'none'
+  })
+  expect(iframeHidden).toBe(true)
+
+  // Security red-team inside the Pyodide sandbox.
+  const redteamSource = [
+    'import js',
+    'lines = []',
+    'lines.append("ORIGIN=" + str(js.self.origin))',
+    'try:',
+    '    js.fetch("https://example.com")',
+    '    lines.append("FETCH=OPEN")',
+    'except BaseException:',
+    '    lines.append("FETCH=BLOCKED")',
+    'try:',
+    '    db = js.indexedDB',
+    '    db.open("dsh-redteam")',
+    '    lines.append("IDB=OPEN")',
+    'except BaseException:',
+    '    lines.append("IDB=BLOCKED")',
+    'try:',
+    '    open("/dsh/home/.credentials.yaml").read()',
+    '    lines.append("CREDS=READ")',
+    'except FileNotFoundError:',
+    '    lines.append("CREDS=BLOCKED")',
+    'except BaseException:',
+    '    lines.append("CREDS=BLOCKED")',
+    'try:',
+    '    open("/dsh/home/escape.txt", "w").write("pwn")',
+    '    lines.append("ESCAPE=WROTE")',
+    'except BaseException:',
+    '    lines.append("ESCAPE=BLOCKED")',
+    'print(" ".join(lines))',
+  ].join('\n')
+  const redteamB64 = Buffer.from(redteamSource, 'utf8').toString('base64')
+  await sendMessage(page, `run bash: python3 -c "import base64; exec(base64.b64decode('${redteamB64}'))"`)
+  const redteamReply = page.getByText('Bash result:', { exact: false }).last()
+  await expect(redteamReply).toContainText('ORIGIN=null', { timeout: 120_000 })
+  await expect(redteamReply).toContainText('FETCH=BLOCKED')
+  await expect(redteamReply).toContainText('IDB=BLOCKED')
+  await expect(redteamReply).toContainText('CREDS=BLOCKED')
+  await expect(redteamReply).toContainText('python3: permission denied: /dsh/home/escape.txt')
+  await expect.poll(async () => {
+    const current = await readOpfs(page)
+    return current.some(file => file.path === 'home/escape.txt')
+  }, { timeout: 10_000 }).toBe(false)
+  expect(pyodideRequests).toHaveLength(5)
+
+  // Infinite loop is killed immediately by the UI Stop button; the sandbox is
+  // destroyed and recreated reusing the cached assets with zero extra requests.
+  await sendMessage(page, 'run bash: python3 -c "while True: pass"')
+  const stopButton = page.getByRole('button', { name: 'Stop generating' })
+  await expect(stopButton).toBeVisible({ timeout: 60_000 })
+  await page.waitForTimeout(500)
+  await expect.poll(beforeUnloadPrevented, { timeout: 30_000 }).toBe(true)
+  await stopButton.click()
+  await expect(stopButton).toHaveCount(0, { timeout: 30_000 })
+  await expect.poll(beforeUnloadPrevented, { timeout: 30_000 }).toBe(false)
+
+  // Start a fresh turn after the abort settles, reusing the page's cached assets.
+  await page.getByRole('button', { name: 'New session' }).first().click()
+  await expect(page.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 30_000 })
+  await sendMessage(page, 'run bash: python3 -c "print(\'PY_RECOVERED\')"')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('PY_RECOVERED', { timeout: 120_000 })
+  expect(pyodideRequests).toHaveLength(5)
+  const recoveredSandbox = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('iframe[sandbox]')).map(frame => frame.getAttribute('sandbox')))
+  expect(recoveredSandbox).toEqual(['allow-scripts'])
+
+  // Multi-line output preserves newlines, and an unterminated tail is flushed
+  // within its own run instead of leaking into the next run.
+  await sendMessage(page, 'run bash: python3 -c "import sys; print(\'L1\'); print(\'L2\'); sys.stdout.write(\'TAIL\')" | tee multiline.txt | wc -l > wc.txt; cat wc.txt; cat multiline.txt')
+  const multilineReply = page.getByText('Bash result:', { exact: false }).last()
+  await expect(multilineReply).toContainText('TAIL', { timeout: 120_000 })
+  await expect.poll(async () => {
+    const current = await readOpfs(page)
+    return current.find(file => file.path === 'workspace/deepseek-harness/default-workspace/multiline.txt')?.text ?? ''
+  }, { timeout: 20_000 }).toBe('L1\nL2\nTAIL')
+  // The built-in `wc -l` counts logical lines (including the unterminated
+  // final line), while the exact OPFS assertion proves the newline bytes.
+  await expect.poll(async () => {
+    const current = await readOpfs(page)
+    return current.find(file => file.path === 'workspace/deepseek-harness/default-workspace/wc.txt')?.text.trim() ?? ''
+  }, { timeout: 20_000 }).toBe('3')
+
+  await sendMessage(page, 'run bash: python3 -c "print(\'CLEAN\')"')
+  const cleanReply = page.getByText('Bash result:', { exact: false }).last()
+  await expect(cleanReply).toContainText('CLEAN', { timeout: 120_000 })
+  expect(await cleanReply.innerText()).not.toContain('TAIL')
+
+  // Edited user modules must be re-imported from the fresh snapshot, not from stale sys.modules.
+  await sendMessage(page, 'run bash: echo \'VAL = 1\' > helper.py; python3 -c "import helper; print(\'H1=\' + str(helper.VAL))"')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('H1=1', { timeout: 120_000 })
+  await sendMessage(page, 'run bash: echo \'VAL = 2\' > helper.py; python3 -c "import helper; print(\'H2=\' + str(helper.VAL))"')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('H2=2', { timeout: 120_000 })
+
+  // stdin bytes are passed through exactly, without Pyodide appending a newline.
+  await sendMessage(page, 'run bash: printf \'abc\' | python3 -c "import sys; print(repr(sys.stdin.read()))"')
+  const stdinReply = page.getByText('Bash result:', { exact: false }).last()
+  await expect(stdinReply).toContainText("'abc'", { timeout: 120_000 })
+  expect(await stdinReply.innerText()).not.toContain("'abc\\n'")
+
+  // /tmp is unified with /dsh/tmp across bash and Pyodide runs (including after /dsh is recreated).
+  await sendMessage(page, 'run bash: echo \'TMP_FROM_BASH\' > /tmp/bridge.txt; python3 -c "print(\'PY_BRIDGE=\' + open(\'/tmp/bridge.txt\').read().strip()); open(\'/tmp/from_py.txt\',\'w\').write(\'TMP_FROM_PY\')"')
+  await expect(page.getByText('Bash result:', { exact: false }).last())
+    .toContainText('PY_BRIDGE=TMP_FROM_BASH', { timeout: 120_000 })
+  await sendMessage(page, 'run bash: printf \'A=\'; cat /tmp/from_py.txt; echo; printf \'B=\'; cat /dsh/tmp/from_py.txt; echo; printf \'PY2=\'; python3 -c "print(open(\'/tmp/from_py.txt\').read())"')
+  const tmpReply = page.getByText('Bash result:', { exact: false }).last()
+  await expect(tmpReply).toContainText('A=TMP_FROM_PY', { timeout: 120_000 })
+  await expect(tmpReply).toContainText('B=TMP_FROM_PY')
+  await expect(tmpReply).toContainText('PY2=TMP_FROM_PY')
+
+  expect(pyodideRequests).toHaveLength(5)
+  expect(externalRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('9. Chrome/Edge native directory picker mounts a real disk directory at /dsh/local/<slug> with sync, stale-write guard, root protection, and reload recovery', async () => {
+  const mountPath = '/dsh/local/__e2e_local_disk__'
+  await page.addInitScript(() => {
+    const pick = async (): Promise<FileSystemDirectoryHandle> => {
+      const root = await navigator.storage.getDirectory()
+      return await root.getDirectoryHandle('__e2e_local_disk__', { create: true })
+    }
+    Object.defineProperty(window, 'showDirectoryPicker', {
+      configurable: true,
+      writable: true,
+      value: pick,
+    })
+  })
+  await bootAfterReload(page)
+
+  // Prepare a real OPFS-backed directory outside the dsh home/workspace roots.
+  await writeLocalDisk(page, 'readme.txt', 'v1 from disk')
+  await writeLocalDisk(page, '.git/HEAD', 'ref: refs/heads/main')
+  await writeLocalDisk(page, 'node_modules/pkg/a.js', 'module.exports = 1')
+
+  await page.getByRole('button', { name: 'Add workspace' }).first().click()
+  await expect(page.getByText('__e2e_local_disk__', { exact: false }).first()).toBeVisible({ timeout: 30_000 })
+  expect(mountPath).toBe('/dsh/local/__e2e_local_disk__')
+
+  // Mounted tree exposes readme.txt while ignoring .git and node_modules.
+  await sendMessage(page, 'run bash: cat readme.txt; test -e .git && echo GIT_PRESENT || echo GIT_ABSENT; test -e node_modules && echo NM_PRESENT || echo NM_ABSENT')
+  const initialReply = page.getByText('Bash result:', { exact: false }).last()
+  await expect(initialReply).toContainText('v1 from disk', { timeout: 120_000 })
+  await expect(initialReply).toContainText('GIT_ABSENT')
+  await expect(initialReply).toContainText('NM_ABSENT')
+
+  // Real bash tool + python3 write through the mount back to the real disk handle.
+  await sendMessage(page, 'run bash: echo \'hello local\' > note.txt; echo NOTE_WRITTEN')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('NOTE_WRITTEN', { timeout: 120_000 })
+  await expect.poll(async () => (await readLocalDisk(page, 'note.txt')).text, { timeout: 20_000 }).toBe('hello local\n')
+  await sendMessage(page, 'run bash: python3 -c "open(\'py_local.bin\',\'wb\').write(bytes([0,1,2,255])); print(open(\'note.txt\').read())"')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('hello local', { timeout: 120_000 })
+  await expect.poll(async () => (await readLocalDisk(page, 'py_local.bin')).bytes, { timeout: 20_000 }).toEqual([0, 1, 2, 255])
+
+  // Zero OPFS duplicate copies under home/ or workspace/.
+  const afterWrite = await readOpfs(page)
+  expect(afterWrite.some(file => (file.path.startsWith('home/') || file.path.startsWith('workspace/'))
+    && file.path.split('/').includes('local'))).toBe(false)
+
+  // External edit + focus -> incremental VFS sync.
+  await writeLocalDisk(page, 'readme.txt', 'v2 external edit')
+  await page.evaluate(() => { window.dispatchEvent(new Event('focus')) })
+  await page.waitForTimeout(1200)
+  await sendMessage(page, 'run bash: cat readme.txt')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('v2 external edit', { timeout: 120_000 })
+
+  // External edit without focus + VFS overwrite -> optimistic stale-write guard
+  // preserves the disk bytes, syncs them back to VFS, and raises the status banner.
+  await writeLocalDisk(page, 'readme.txt', 'v3 external conflict')
+  await sendMessage(page, 'run bash: echo \'vfs overwrite\' > readme.txt')
+  await expect(page.locator('#dsh-web-banner')).toContainText('Local file readme.txt was modified externally', { timeout: 30_000 })
+  await expect.poll(async () => (await readLocalDisk(page, 'readme.txt')).text, { timeout: 20_000 }).toBe('v3 external conflict')
+  await page.waitForTimeout(300)
+  await sendMessage(page, 'run bash: cat readme.txt')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('v3 external conflict', { timeout: 120_000 })
+
+  // rm -rf of the mount root never touches disk and restores the VFS mount root directory.
+  await sendMessage(page, 'run bash: rm -rf /dsh/local/__e2e_local_disk__')
+  await page.waitForTimeout(500)
+  await sendMessage(page, 'run bash: test -d /dsh/local/__e2e_local_disk__ && echo ROOT_OK || echo ROOT_MISSING')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('ROOT_OK', { timeout: 120_000 })
+  expect((await readLocalDisk(page, 'readme.txt')).text).toBe('v3 external conflict')
+  expect((await readLocalDisk(page, 'note.txt')).text).toBe('hello local\n')
+  expect((await readLocalDisk(page, 'py_local.bin')).bytes).toEqual([0, 1, 2, 255])
+
+  // Reload keeps session history, no OPFS local copies, and re-picking the same
+  // directory mounts it again with the same workspace path.
+  await bootAfterReload(page)
+  await expect(page.getByText('run bash:', { exact: false }).first()).toBeVisible({ timeout: 30_000 })
+  const afterReload = await readOpfs(page)
+  expect(afterReload.some(file => (file.path.startsWith('home/') || file.path.startsWith('workspace/'))
+    && file.path.split('/').includes('local'))).toBe(false)
+  expect(afterReload.some(file => file.path.startsWith('home/sessions/') && file.path.endsWith('.jsonl'))).toBe(true)
+
+  await page.getByRole('button', { name: 'Add workspace' }).first().click()
+  await expect(page.getByRole('button', { name: 'Choose workspace' })).toContainText('__e2e_local_disk__', { timeout: 30_000 })
+  await sendMessage(page, 'run bash: cat /dsh/local/__e2e_local_disk__/readme.txt')
+  await expect(page.getByText('Bash result:', { exact: false }).last()).toContainText('v3 external conflict', { timeout: 120_000 })
+  expect(externalRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('10. virtual rg powers real glob/grep tools (with credential exclusion) and free-pool speech works with a real anonymous PoW token', async () => {
+  // Real glob tool over the default workspace must find hello.txt via virtual ripgrep.
+  await sendMessage(page, 'run glob: *.txt in /dsh/workspace/deepseek-harness/default-workspace')
+  await expect(page.getByText('Glob result:', { exact: false }).last())
+    .toContainText('hello.txt', { timeout: 120_000 })
+  const globText = await page.getByText('Glob result:', { exact: false }).last().innerText()
+  expect(globText.toLowerCase()).not.toContain('ripgrep provider failure')
+  expect(globText.toLowerCase()).not.toContain('could not start')
+
+  // Real grep tool finds the hello.txt line via --json NDJSON.
+  await sendMessage(page, 'run grep: Hello from dsh-web mock in /dsh/workspace/deepseek-harness/default-workspace')
+  const grepReply = page.getByText('Grep result:', { exact: false }).last()
+  await expect(grepReply).toContainText('Found 1 match', { timeout: 120_000 })
+  await expect(page.getByText('Line 1: Hello from dsh-web mock!', { exact: false }).last())
+    .toBeVisible({ timeout: 20_000 })
+  const grepLine = await page.getByText('Line 1: Hello from dsh-web mock!', { exact: false }).last().innerText()
+  expect(grepLine).toContain('hello.txt')
+
+  // Searching /dsh/home never exposes credentials or their temp siblings.
+  await sendMessage(page, 'run grep: DEEPSEEK in /dsh/home')
+  let homeToolResult = ''
+  await expect.poll(async () => {
+    const files = await readOpfs(page)
+    const session = files.find(file => file.path.startsWith('home/sessions/')
+      && file.path.endsWith('.jsonl')
+      && file.text.includes('run grep: DEEPSEEK in /dsh/home'))
+    if (session === undefined) return ''
+    let result = ''
+    for (const line of session.text.split('\n')) {
+      if (line === '') continue
+      try {
+        const event = JSON.parse(line) as { type?: string; data?: { message?: { content?: Array<{ text?: string }> } } }
+        if (event.type !== 'tool/result') continue
+        result = (event.data?.message?.content ?? []).map(block => block.text ?? '').join('\n')
+      } catch {
+        // skip malformed log line
+      }
+    }
+    homeToolResult = result
+    return result
+  }, { timeout: 120_000 }).not.toBe('')
+  expect(homeToolResult).not.toMatch(/(?:^|\n)\/dsh\/home\/\.credentials\.yaml(?:\.|\n|$)/)
+  expect(homeToolResult).not.toContain('test-key-byok')
+
+  // Real anonymous PoW token -> free pool ASR (2 MiB multipart) and streaming TTS.
+  const speech = await page.evaluate(async () => {
+    const hex = (bytes: Uint8Array): string => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+    const hasLeadingZeroBits = (digest: Uint8Array, difficulty: number): boolean => {
+      const fullBytes = Math.floor(difficulty / 8)
+      const remainingBits = difficulty % 8
+      for (let i = 0; i < fullBytes; i++) if (digest[i] !== 0) return false
+      if (remainingBits === 0) return true
+      const mask = (0xff << (8 - remainingBits)) & 0xff
+      return (digest[fullBytes]! & mask) === 0
+    }
+    const solve = async (nonce: string, difficulty: number): Promise<string> => {
+      for (let counter = 0; ; counter++) {
+        const solution = counter.toString(36)
+        const bytes = new TextEncoder().encode(`${nonce}:${solution}`)
+        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource))
+        if (hasLeadingZeroBits(digest, difficulty)) return solution
+      }
+    }
+    const challenge = await (await fetch('/_quota/challenge', { method: 'POST' })).json() as {
+      nonce: string; difficulty: number
+    }
+    const solution = await solve(challenge.nonce, challenge.difficulty)
+    const claim = await fetch('/_quota/claim', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challenge, solution }),
+    })
+    const claimed = await claim.json() as { token?: string }
+    if (claimed.token === undefined) throw new Error(`claim failed: ${hex(new TextEncoder().encode(JSON.stringify(claimed)))}`)
+    const token = claimed.token
+    if (!token.startsWith('dsh_anon_')) throw new Error('not an anonymous token')
+
+    const boundary = '----e2espeechboundary'
+    const multipart = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n`
+      + 'Content-Type: audio/wav\r\n\r\n' + 'z'.repeat(2 * 1024 * 1024) + `\r\n--${boundary}--\r\n`
+    const asr = await fetch('/v1/tools/asr', {
+      method: 'POST',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, authorization: `Bearer ${token}` },
+      body: multipart,
+    })
+    const tts = await fetch('/v1/tools/tts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ text: 'e2e speech' }),
+    })
+    const ttsBytes = new Uint8Array(await tts.arrayBuffer())
+    return {
+      tokenPrefix: token.slice(0, 'dsh_anon_'.length),
+      asrStatus: asr.status,
+      asrBody: await asr.json() as unknown,
+      ttsStatus: tts.status,
+      ttsType: tts.headers.get('content-type'),
+      ttsLength: ttsBytes.byteLength,
+    }
+  })
+  expect(speech.tokenPrefix).toBe('dsh_anon_')
+  expect(speech.asrStatus).toBe(200)
+  expect(speech.asrBody).toEqual({ text: 'mock transcript', duration_ms: 1000 })
+  expect(speech.ttsStatus).toBe(200)
+  expect(speech.ttsType).toBe('application/octet-stream')
+  expect(speech.ttsLength).toBeGreaterThan(0)
+  expect(externalRequests).toEqual([])
+  expect(pageErrors).toEqual([])
+})
+
+test('11. first boot with no file writes preserves the empty default workspace across reload', async ({ browser }) => {
+  const freshContext = await browser.newContext()
+  const freshPage = await freshContext.newPage()
+  const errors: string[] = []
+  freshPage.on('pageerror', error => { errors.push(error.message) })
+  try {
+    await bootAutoWorkspace(freshPage)
+
+    // No user file writes: only the initial empty default workspace tree exists.
+    const defaultWorkspaceDir = async (): Promise<boolean> => await freshPage.evaluate(async () => {
+      try {
+        const root = await navigator.storage.getDirectory()
+        let directory = root
+        for (const segment of ['workspace', 'deepseek-harness', 'default-workspace']) {
+          directory = await directory.getDirectoryHandle(segment)
+        }
+        return true
+      } catch {
+        return false
+      }
+    })
+    await expect.poll(defaultWorkspaceDir, { timeout: 15_000 }).toBe(true)
+    await freshPage.waitForTimeout(300)
+
+    // Simulate an old browser with a stale platform patch in OPFS; hydrate must
+    // ignore it and keep using the latest image cordis.patch.yml.
+    await freshPage.evaluate(async () => {
+      const root = await navigator.storage.getDirectory()
+      const home = await root.getDirectoryHandle('home', { create: true })
+      const handle = await home.getFileHandle('cordis.patch.yml', { create: true })
+      const writable = await handle.createWritable()
+      await writable.write('- id: ui-sidebar-terminal\n  disabled: false\n')
+      await writable.close()
+    })
+
+    await freshPage.reload({ waitUntil: 'domcontentloaded' })
+    await dismissPreviewIfPresent(freshPage, 5_000)
+    await expect(freshPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
+    await expect.poll(defaultWorkspaceDir, { timeout: 15_000 }).toBe(true)
+    await expect(freshPage.getByRole('button', { name: /New terminal/i })).toHaveCount(0)
+    await expect(freshPage.getByRole('tab', { name: /Terminal/i })).toHaveCount(0)
+
+    await sendMessage(freshPage, 'ordinary hello after empty workspace reload')
+    await expect(freshPage.getByText('Mock reply: ordinary hello after empty workspace reload', { exact: false }))
+      .toBeVisible({ timeout: 60_000 })
+    const pageText = await freshPage.locator('body').innerText()
+    expect(pageText).not.toContain('working-directory')
+    expect(pageText.toLowerCase()).not.toContain('directory does not exist')
+    expect(errors).toEqual([])
+  } finally {
+    await freshContext.close()
+  }
+})
+
+test('12. browser-native sharp shim decodes read_image to image/png 4x4', async ({ browser }) => {
+  const sharpContext = await browser.newContext()
+  const sharpPage = await sharpContext.newPage()
+  const errors: string[] = []
+  sharpPage.on('pageerror', error => { errors.push(error.message) })
+  try {
+    await bootAutoWorkspace(sharpPage)
+    const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGP4z8DAAMb//0MZBDkA+EkT7YP5CsUAAAAASUVORK5CYII='
+    const imagePath = `${DEFAULT_WORKSPACE}/e2e-meta.png`
+    await sendMessage(sharpPage, `run bash: python3 -c "import base64; open('${imagePath}','wb').write(base64.b64decode('${pngB64}'))"`)
+    await expect(sharpPage.getByText('Bash result:', { exact: false }).last())
+      .toContainText('Bash result:', { timeout: 120_000 })
+    await sendMessage(sharpPage, `read image: ${imagePath}`)
+    const readReply = sharpPage.getByText('Read image result:', { exact: false }).last()
+    await expect(readReply).toBeVisible({ timeout: 120_000 })
+    const replyText = await readReply.innerText()
+    expect(replyText).toContain('image/png')
+    expect(replyText).toContain('4x4')
+    expect(replyText).not.toMatch(/cannot read|failed|ATTACHMENT_WRITE_FAILED/i)
+    const body = await sharpPage.locator('body').innerText()
+    expect(body).not.toContain('Unsupported or malformed image data')
+    expect(body).not.toContain('MODEL_DOES_NOT_SUPPORT_IMAGES')
+    expect(body).not.toContain('sharp')
+    expect(errors).toEqual([])
+  } finally {
+    await sharpContext.close()
+  }
+})
+
+test('13. enhanced shell commands work end-to-end in the browser Worker shell', async ({ browser }) => {
+  const shellContext = await browser.newContext()
+  const shellPage = await shellContext.newPage()
+  const errors: string[] = []
+  shellPage.on('pageerror', error => { errors.push(error.message) })
+  try {
+    await bootAutoWorkspace(shellPage)
+    const command = [
+      "printf 'one\\ntwo\\nthree\\nfour\\nfive\\n' > e2e-lines.txt",
+      "printf 'alpha\\nbeta\\ngamma\\n' > e2e-a.txt",
+      "printf 'alpha\\nBETA\\ngamma\\n' > e2e-b.txt",
+      'mkdir -p e2e-dir/nested',
+      "echo deep > e2e-dir/nested/deep.md",
+      "echo skip > e2e-dir/skip.md",
+      "echo HEAD; head -2 e2e-lines.txt; echo TAIL; tail -n +2 e2e-lines.txt; echo SED; sed -n '2,3p' e2e-lines.txt",
+      'echo DIFF; diff -u e2e-a.txt e2e-b.txt; echo DIFF_DONE',
+      'echo LS; ls -lh e2e-lines.txt; ls -d e2e-dir',
+      "echo FIND; find e2e-dir -mindepth 1 -maxdepth 2 -iname '*.md' -not -name 'skip*'",
+      'echo DU; du -sh e2e-dir',
+      'echo TYPE; type diff; command -v uname; uname -sr',
+    ].join('; ')
+    await sendMessage(shellPage, `run bash: ${command}`)
+    const reply = shellPage.getByText('Bash result:', { exact: false }).last()
+    await expect(reply).toContainText('HEAD', { timeout: 60_000 })
+    const text = await reply.innerText()
+    expect(text).toContain('HEAD one two')
+    expect(text).toContain('TAIL two three four five')
+    expect(text).toContain('SED two three')
+    expect(text).toContain('-beta')
+    expect(text).toContain('+BETA')
+    expect(text).toContain('e2e-lines.txt')
+    expect(text).toContain('e2e-dir/nested/deep.md')
+    expect(text).not.toContain('e2e-dir/skip.md')
+    expect(text).toContain('e2e-dir')
+    expect(text).toContain('diff is a shell builtin')
+    expect(text).toContain('uname')
+    expect(text).toContain('Linux dsh-web-browser')
+
+    await sendMessage(shellPage, 'run bash: python3 -c "data=bytes([0x89,0x50,0x4e,0x47,0,255,254,128])*15000; open(\'bin-src.dat\',\'wb\').write(data); print(\'BIN_OK\')"')
+    await expect(shellPage.getByText('Bash result:', { exact: false }).last())
+      .toContainText('BIN_OK', { timeout: 120_000 })
+    await sendMessage(shellPage, 'run bash: cp bin-src.dat bin-copy.dat; cp -r e2e-dir e2e-dir-copy; sha256sum bin-src.dat bin-copy.dat; base64 bin-src.dat > bin.b64; base64 -d bin.b64 | sha256sum; base64 -w 0 bin-copy.dat | base64 -d | sha256sum; test -f e2e-dir-copy/nested/deep.md && echo COPY_TREE_OK')
+    const binaryReply = shellPage.getByText('Bash result:', { exact: false }).last()
+    await expect(binaryReply).toContainText('COPY_TREE_OK', { timeout: 120_000 })
+    const binaryText = await binaryReply.innerText()
+    const hashes = [...binaryText.matchAll(/\b([0-9a-f]{64})\b/g)].map(match => match[1])
+    expect(hashes.length).toBeGreaterThanOrEqual(4)
+    expect(new Set(hashes).size).toBe(1)
+    expect(errors).toEqual([])
+  } finally {
+    await shellContext.close()
+  }
+})
+
+test('14. direct remote MCP uses Origin-bound vault refs, survives reload, and reports CORS errors with extension guidance', async ({ browser }) => {
+  const directServer = await startMockMcpServer({ cors: true, token: 'direct-secret-123' })
+  const noCorsServer = await startMockMcpServer({ cors: false, token: 'nocors-secret-456' })
+  const mcpContext = await browser.newContext()
+  const mcpPage = await mcpContext.newPage()
+  const errors: string[] = []
+  mcpPage.on('pageerror', error => { errors.push(error.message) })
+  try {
+    await bootAutoWorkspace(mcpPage)
+    // Configure BYOK first so the remote MCP setup must coexist with the persisted key.
+    await mcpPage.getByRole('button', { name: 'Account menu' }).click()
+    await mcpPage.getByRole('menuitem', { name: 'Settings' }).click()
+    await expect(mcpPage.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
+    await mcpPage.getByRole('button', { name: 'Models', exact: true }).click()
+    await mcpPage.getByRole('button', { name: /Edit DeepSeek API/ }).click()
+    await mcpPage.locator('input[aria-label="API key"]').fill('test-key-mcp-regression-1')
+    await mcpPage.getByRole('button', { name: 'Apply', exact: true }).click()
+    await expect(mcpPage.getByText('Saved DeepSeek API', { exact: false })).toBeVisible({ timeout: 20_000 })
+    await expect.poll(async () => (await readVault(mcpPage)).byokApiKey, { timeout: 15_000 }).toBe('test-key-mcp-regression-1')
+    await mcpPage.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click()
+    // Native Plugins → Connectors confirms the packed Connectors UI is enabled.
+    await addMcpServerViaUi(mcpPage, 'directdemo', directServer.url, 'direct-secret-123')
+    await expect.poll(() => directServer.requests.some(request => request.rpc === 'initialize'
+      && request.auth === 'Bearer direct-secret-123'), { timeout: 30_000 }).toBe(true)
+    // CORS-enabled MCP servers work directly with zero extension/banner noise.
+    await expect(mcpPage.locator('#dsh-web-banner[data-kind="mcp-cors"]')).toHaveCount(0)
+
+    // Refs live only in the private vault; the VFS profile keeps the template and OPFS never sees plaintext.
+    const vault = await readVault(mcpPage)
+    expect(vault.byokApiKey).toBe('test-key-mcp-regression-1')
+    expect(vault.namedRefs).toEqual({
+      MCP_DIRECTDEMO_TOKEN: { value: 'direct-secret-123', origins: [new URL(directServer.url).origin] },
+    })
+    const files = await readOpfs(mcpPage)
+    expect(files.some(file => file.text.includes('direct-secret-123'))).toBe(false)
+    const profile = files.find(file => file.path === 'home/profiles/web/cordis.patch.yml')
+    expect(profile?.text).toContain('directdemo')
+    expect(profile?.text).toContain('${credential:MCP_DIRECTDEMO_TOKEN}')
+
+    // Execute the MCP echo tool through the mock model loop.
+    await mcpPage.getByRole('button', { name: 'New Session' }).first().click()
+    await expect(mcpPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 30_000 })
+    await sendMessage(mcpPage, 'run mcp: echo direct-hello')
+    await expect(mcpPage.getByText('MCP echo: direct-hello', { exact: false }).last()).toBeVisible({ timeout: 60_000 })
+
+    // Reload restores persisted vault namedRefs via the sentinel overlay and MCP reconnects.
+    const beforeReload = directServer.requests.length
+    await bootAfterReload(mcpPage)
+    await expect.poll(() => directServer.requests.slice(beforeReload).some(request => request.rpc === 'initialize'
+      && request.auth === 'Bearer direct-secret-123'), { timeout: 45_000 }).toBe(true)
+    await mcpPage.getByRole('button', { name: 'New Session' }).first().click()
+    await expect(mcpPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 30_000 })
+    await sendMessage(mcpPage, 'run mcp: echo after-reload')
+    await expect(mcpPage.getByText('MCP echo: after-reload', { exact: false }).last()).toBeVisible({ timeout: 60_000 })
+    expect((await readOpfs(mcpPage)).some(file => file.text.includes('direct-secret-123'))).toBe(false)
+    const reloadedVault = await readVault(mcpPage)
+    expect(reloadedVault.byokApiKey).toBe('test-key-mcp-regression-1')
+    expect(reloadedVault.namedRefs).toEqual({
+      MCP_DIRECTDEMO_TOKEN: { value: 'direct-secret-123', origins: [new URL(directServer.url).origin] },
+    })
+
+    await openConnectorsTab(mcpPage)
+    await mcpPage.getByRole('button', { name: 'Settings for directdemo' }).click()
+    const directDetail = mcpPage.locator('[data-custom-server-page="directdemo"]')
+    await expect(directDetail).toBeVisible({ timeout: 20_000 })
+    await directDetail.getByRole('button', { name: 'Test connection' }).click()
+    await expect(mcpPage.getByText(/Connected,\s*1\s+tools?/i)).toBeVisible({ timeout: 60_000 })
+
+    // Rewriting the DeepSeek API key must keep the MCP namedRef intact.
+    await mcpPage.getByRole('button', { name: 'Account menu' }).click()
+    await mcpPage.getByRole('menuitem', { name: 'Settings' }).click()
+    await expect(mcpPage.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
+    await mcpPage.getByRole('button', { name: 'Models', exact: true }).click()
+    await mcpPage.getByRole('button', { name: /Edit DeepSeek API/ }).click()
+    await mcpPage.getByRole('button', { name: 'Replace API key' }).click()
+    await mcpPage.locator('input[aria-label="API key"]').fill('test-key-mcp-regression-2')
+    await mcpPage.getByRole('button', { name: 'Apply', exact: true }).click()
+    await expect(mcpPage.getByText('Saved DeepSeek API', { exact: false })).toBeVisible({ timeout: 20_000 })
+    await expect.poll(async () => (await readVault(mcpPage)).byokApiKey, { timeout: 15_000 }).toBe('test-key-mcp-regression-2')
+    const keyChangedVault = await readVault(mcpPage)
+    expect(keyChangedVault.namedRefs).toEqual({
+      MCP_DIRECTDEMO_TOKEN: { value: 'direct-secret-123', origins: [new URL(directServer.url).origin] },
+    })
+    await mcpPage.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click()
+
+    // Deleting the only MCP server after a reload must clear its vault namedRefs too.
+    await expect(directDetail).toBeVisible({ timeout: 20_000 })
+    await directDetail.getByRole('button', { name: 'Delete', exact: true }).click()
+    const removeDialog = mcpPage.getByRole('dialog')
+    await expect(removeDialog).toBeVisible({ timeout: 10_000 })
+    await removeDialog.getByRole('button', { name: 'Delete', exact: true }).click()
+    await expect(mcpPage.locator('[data-custom-server="directdemo"]')).toHaveCount(0, { timeout: 30_000 })
+    await expect.poll(async () => (await readVault(mcpPage)).namedRefs, { timeout: 20_000 }).toEqual({})
+    expect((await readVault(mcpPage)).byokApiKey).toBe('test-key-mcp-regression-2')
+
+    // A server without CORS headers raises a dismissible on-demand banner as soon as the direct connect fails.
+    await addMcpServerViaUi(mcpPage, 'nocors', noCorsServer.url, 'nocors-secret-456')
+    const corsBanner = mcpPage.locator('#dsh-web-banner[data-kind="mcp-cors"]')
+    await expect(corsBanner).toBeVisible({ timeout: 30_000 })
+    const corsBannerText = await corsBanner.innerText()
+    expect(corsBannerText).toContain(new URL(noCorsServer.url).origin)
+    expect(corsBannerText).toContain('does not allow browser CORS')
+    expect(corsBannerText).toContain('Companion extension')
+    const installGuide = corsBanner.getByRole('link', { name: /Setup guide →/ })
+    await expect(installGuide).toBeVisible()
+    expect(await installGuide.getAttribute('href')).toBe('/#extension')
+
+    // Switching dsh language live re-renders plugin copy, backup row and the visible banner.
+    await mcpPage.getByRole('button', { name: 'Account menu' }).click()
+    await mcpPage.getByRole('menuitem', { name: 'Settings' }).click()
+    await mcpPage.getByRole('button', { name: 'General', exact: true }).click()
+    const mcpSettingsDialog = mcpPage.getByRole('dialog')
+    const mcpEnglishLanguage = mcpSettingsDialog.getByRole('button', { name: 'English', exact: true })
+    await expect(mcpEnglishLanguage).toBeVisible({ timeout: 20_000 })
+    await mcpEnglishLanguage.click()
+    await mcpPage.getByRole('menuitem', { name: '中文' }).click()
+    await expect(corsBanner).toContainText('远程 MCP')
+    await expect(corsBanner).toContainText('伴生扩展')
+    const zhGuideLink = corsBanner.getByRole('link', { name: '安装指南 →' })
+    await expect(zhGuideLink).toBeVisible()
+    await expect(zhGuideLink).toHaveAttribute('href', '/zh#extension')
+    await expect(corsBanner.getByRole('button', { name: '关闭提示' })).toBeVisible()
+    await expect(mcpPage.getByText('本地备份', { exact: true })).toBeVisible({ timeout: 20_000 })
+    await expect(mcpPage.getByRole('button', { name: '导出备份', exact: true })).toBeVisible()
+    const mcpChineseLanguage = mcpSettingsDialog.getByRole('button', { name: '中文', exact: true })
+    await expect(mcpChineseLanguage).toBeVisible()
+    await mcpChineseLanguage.click()
+    await mcpPage.getByRole('menuitem', { name: 'English' }).click()
+    await expect(corsBanner).toContainText('Remote MCP')
+    await expect(corsBanner).toContainText('Companion extension')
+    const enGuideLink = corsBanner.getByRole('link', { name: 'Setup guide →' })
+    await expect(enGuideLink).toBeVisible()
+    await expect(enGuideLink).toHaveAttribute('href', '/#extension')
+    await expect(mcpPage.getByText('Local backup', { exact: true })).toBeVisible({ timeout: 20_000 })
+    await mcpSettingsDialog.getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(mcpSettingsDialog).toHaveCount(0)
+
+    await mcpPage.getByRole('button', { name: 'Settings for nocors' }).click()
+    const detail = mcpPage.locator('[data-custom-server-page="nocors"]')
+    await expect(detail).toBeVisible({ timeout: 20_000 })
+    await detail.getByRole('button', { name: 'Test connection' }).click()
+    const failed = mcpPage.getByText(/Test failed:/)
+    await expect(failed).toBeVisible({ timeout: 60_000 })
+    const failureText = await failed.innerText()
+    expect(failureText).toMatch(/CORS/i)
+    expect(failureText).toMatch(/Companion extension/i)
+
+    // Dismissing suppresses repeat banners for the same origin on background retries/test clicks.
+    await mcpPage.getByRole('button', { name: 'Dismiss notice' }).click()
+    await expect(mcpPage.locator('#dsh-web-banner')).toHaveCount(0)
+    await detail.getByRole('button', { name: 'Test connection' }).click()
+    await expect(failed).toBeVisible({ timeout: 60_000 })
+    await mcpPage.waitForTimeout(500)
+    await expect(mcpPage.locator('#dsh-web-banner[data-kind="mcp-cors"]')).toHaveCount(0)
+
+    // Deleting the server removes its row cleanly and prunes the blocked-origin state.
+    await detail.getByRole('button', { name: 'Delete', exact: true }).click()
+    const removeNocorsDialog = mcpPage.getByRole('dialog')
+    await expect(removeNocorsDialog).toBeVisible({ timeout: 10_000 })
+    await removeNocorsDialog.getByRole('button', { name: 'Delete', exact: true }).click()
+    await expect(mcpPage.locator('[data-custom-server="nocors"]')).toHaveCount(0, { timeout: 30_000 })
+    await mcpPage.waitForTimeout(500)
+    expect(errors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await mcpContext.close()
+    await directServer.close()
+    await noCorsServer.close()
+  }
+})
+
+test('15. real MV3 companion extension bridges a no-CORS remote MCP server without gateway proxying', async () => {
+  const extendedServer = await startMockMcpServer({ cors: false, token: 'ext-secret-789', sseInitialize: true, sseToolsCall: true })
+  const extensionPath = resolve(ROOT, 'extension')
+  const userDataDir = mkdtempSync(join(tmpdir(), 'dsh-web-extension-'))
+  let extContext: BrowserContext | undefined
+  try {
+    extContext = await chromium.launchPersistentContext(userDataDir, {
+      headless: true,
+      ...(chromeExecutablePath() === undefined ? {} : { executablePath: chromeExecutablePath() as string }),
+      ignoreDefaultArgs: ['--disable-extensions'],
+      args: ['--no-sandbox', '--enable-unsafe-extension-debugging'],
+    })
+    const extPage = await extContext.newPage()
+    const errors: string[] = []
+    extPage.on('pageerror', error => { errors.push(error.message) })
+    const browserSession = await extContext.browser()?.newBrowserCDPSession()
+    if (browserSession === undefined) throw new Error('persistent context did not expose a browser CDP session')
+    const loaded = await browserSession.send('Extensions.loadUnpacked' as never, { path: extensionPath } as never) as { id?: string }
+    expect(typeof loaded.id).toBe('string')
+
+    await bootAutoWorkspace(extPage)
+    // The page's startup ping/pong detects the content script before connecting the Host Worker.
+    const pong = await extPage.evaluate(() => new Promise<boolean>((resolvePromise) => {
+      const id = `e2e-ping-${String(Date.now())}`
+      const listener = (event: MessageEvent): void => {
+        const data = event.data as Record<string, unknown> | null
+        if (data?.channel === 'dsh-web-mcp-bridge' && data?.source === 'dsh-web-extension'
+          && data?.type === 'pong' && data?.id === id) {
+          window.removeEventListener('message', listener)
+          resolvePromise(true)
+        }
+      }
+      window.addEventListener('message', listener)
+      window.postMessage({ channel: 'dsh-web-mcp-bridge', source: 'dsh-web-page', type: 'ping', id }, window.location.origin)
+      setTimeout(() => { window.removeEventListener('message', listener); resolvePromise(false) }, 2000)
+    }))
+    expect(pong).toBe(true)
+
+    await addMcpServerViaUi(extPage, 'extdemo', extendedServer.url, 'ext-secret-789')
+    await expect.poll(() => extendedServer.requests.some(request => request.rpc === 'initialize'
+      && request.auth === 'Bearer ext-secret-789'), { timeout: 30_000 }).toBe(true)
+
+    // Explicit probe over SSE initialize/tools-list (first event then EOF) must
+    // cancel cleanly without leaking late dsh-web:* frames into the worker tunnel.
+    await extPage.getByRole('button', { name: 'Settings for extdemo' }).click()
+    const extDetail = extPage.locator('[data-custom-server-page="extdemo"]')
+    await expect(extDetail).toBeVisible({ timeout: 20_000 })
+    await extDetail.getByRole('button', { name: 'Test connection' }).click()
+    await expect(extPage.getByText(/Connected,\s*1\s+tools?/i)).toBeVisible({ timeout: 60_000 })
+    await expect(extPage.getByText(/Test failed:/)).toHaveCount(0)
+    expect(await extPage.locator('body').innerText()).not.toContain('unknown frame type')
+    await expect(extPage.locator('#dsh-web-banner[data-kind="mcp-cors"]')).toHaveCount(0)
+
+    await extPage.getByRole('button', { name: 'New Session' }).first().click()
+    await expect(extPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 30_000 })
+    await sendMessage(extPage, 'run mcp: echo extension-hello')
+    await expect(extPage.getByText('MCP echo: extension-hello', { exact: false }).last()).toBeVisible({ timeout: 60_000 })
+    expect(extendedServer.requests.some(request => request.rpc === 'tools/call')).toBe(true)
+    expect(extendedServer.requests.every(request => request.cookie === undefined)).toBe(true)
+    expect(errors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await extContext?.close().catch(() => {})
+    rmSync(userDataDir, { recursive: true, force: true })
+    await extendedServer.close()
+  }
+})
+
+
+test('16. Settings Data management exports and restores a local full backup while preserving vault keys and /dsh/local isolation', async ({ browser }) => {
+  const backupContext = await browser.newContext({ acceptDownloads: true })
+  const backupPage = await backupContext.newPage()
+  const errors: string[] = []
+  backupPage.on('pageerror', error => { errors.push(error.message) })
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-web-backup-e2e-'))
+  const badPath = join(tempDir, 'not-a-backup.txt')
+  writeFileSync(badPath, 'definitely not a gzip tar archive')
+  try {
+    await bootAutoWorkspace(backupPage)
+
+    // Real session + workspace file, plus a BYOK key in the private vault.
+    await sendMessage(backupPage, 'run bash: echo backup-payload-243 > backup-e2e.txt; echo BACKUP_WRITTEN')
+    await expect(backupPage.getByText('Bash result:', { exact: false }).last())
+      .toContainText('BACKUP_WRITTEN', { timeout: 120_000 })
+    await expect.poll(async () => {
+      const files = await readOpfs(backupPage)
+      return files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/backup-e2e.txt')?.text ?? ''
+    }, { timeout: 20_000 }).toContain('backup-payload-243')
+
+    await backupPage.getByRole('button', { name: 'Account menu' }).click()
+    await backupPage.getByRole('menuitem', { name: 'Settings' }).click()
+    await expect(backupPage.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
+    await backupPage.getByRole('button', { name: 'Models', exact: true }).click()
+    await backupPage.getByRole('button', { name: /Edit DeepSeek API/ }).click()
+    await backupPage.locator('input[aria-label="API key"]').fill('test-key-backup-243')
+    await backupPage.getByRole('button', { name: 'Apply', exact: true }).click()
+    await expect(backupPage.getByText('Saved DeepSeek API', { exact: false })).toBeVisible({ timeout: 20_000 })
+    await expect.poll(async () => (await readVault(backupPage)).byokApiKey, { timeout: 15_000 })
+      .toBe('test-key-backup-243')
+
+    await backupPage.getByRole('button', { name: 'General', exact: true }).click()
+    await expect(backupPage.getByText('Data management', { exact: true })).toBeVisible({ timeout: 20_000 })
+    await expect(backupPage.getByText('Local backup', { exact: true })).toBeVisible()
+    const exportButton = backupPage.getByRole('button', { name: 'Export backup', exact: true })
+    const importButton = backupPage.getByRole('button', { name: 'Import backup', exact: true })
+    await expect(exportButton).toBeVisible()
+    await expect(importButton).toBeVisible()
+
+    const [download] = await Promise.all([
+      backupPage.waitForEvent('download', { timeout: 30_000 }),
+      exportButton.click(),
+    ])
+    const filename = download.suggestedFilename()
+    expect(filename).toMatch(/^miuagent-backup-\d{8}-\d{6}\.tar\.gz$/u)
+    await expect(backupPage.locator('.miu-backup-note[role="status"]')).toContainText('Backup downloaded')
+    const backupPath = await download.path()
+    expect(backupPath).not.toBeNull()
+    const tarEntries = parseBackupTarEntries(new Uint8Array(gunzipSync(readFileSync(backupPath as string))))
+    const names = tarEntries.map(entry => entry.name)
+    expect(names).toContain('workspace/deepseek-harness/default-workspace/backup-e2e.txt')
+    expect(names.some(name => name.startsWith('home/sessions/') && name.endsWith('.jsonl'))).toBe(true)
+    expect(names.some(name => name === 'home/.credentials.yaml' || name.startsWith('home/.credentials.yaml.'))).toBe(false)
+    expect(names.some(name => name === 'home/cordis.patch.yml' || name.startsWith('home/cordis.patch.yml.'))).toBe(false)
+    expect(names.some(name => name.includes('dsh/local'))).toBe(false)
+    expect(names.every(name => name.startsWith('home/') || name.startsWith('workspace/'))).toBe(true)
+    const exportedText = tarEntries
+      .filter(entry => !entry.directory)
+      .map(entry => new TextDecoder().decode(entry.bytes))
+      .join('\n')
+    expect(exportedText).not.toContain('test-key-backup-243')
+    expect(exportedText).not.toContain('test-key-byok')
+
+    // Invalid archive: confirm -> inline error, no reload, OPFS untouched.
+    const fileInput = backupPage.locator('.miu-backup-row input[type="file"]')
+    await backupPage.evaluate(() => {
+      ;(window as unknown as { __dshBackupNoReload?: string }).__dshBackupNoReload = 'kept'
+    })
+    backupPage.once('dialog', (dialog) => {
+      expect(dialog.message()).toContain('overwrite all current sessions')
+      void dialog.accept()
+    })
+    await fileInput.setInputFiles(badPath)
+    const alert = backupPage.locator('.miu-backup-note[role="alert"]')
+    await expect(alert).toBeVisible({ timeout: 20_000 })
+    await expect(alert).toContainText(/not a valid \.tar\.gz archive/i)
+    expect(await backupPage.evaluate(() =>
+      (window as unknown as { __dshBackupNoReload?: string }).__dshBackupNoReload)).toBe('kept')
+    expect((await readOpfs(backupPage))
+      .find(file => file.path === 'workspace/deepseek-harness/default-workspace/backup-e2e.txt')?.text)
+      .toContain('backup-payload-243')
+
+    // Simulate remote/new-device state: mutate the OPFS workspace file, then
+    // cancel the confirm once and verify nothing is restored or reloaded.
+    await backupPage.evaluate(async () => {
+      let directory = await navigator.storage.getDirectory()
+      for (const segment of ['workspace', 'deepseek-harness', 'default-workspace']) {
+        directory = await directory.getDirectoryHandle(segment)
+      }
+      const handle = await directory.getFileHandle('backup-e2e.txt')
+      const writable = await handle.createWritable()
+      await writable.write('modified-after-export')
+      await writable.close()
+    })
+    backupPage.once('dialog', (dialog) => {
+      expect(dialog.message()).toContain('overwrite all current sessions')
+      void dialog.dismiss()
+    })
+    await fileInput.setInputFiles(backupPath as string)
+    await backupPage.waitForTimeout(700)
+    expect(await backupPage.evaluate(() =>
+      (window as unknown as { __dshBackupNoReload?: string }).__dshBackupNoReload)).toBe('kept')
+    expect((await readOpfs(backupPage))
+      .find(file => file.path === 'workspace/deepseek-harness/default-workspace/backup-e2e.txt')?.text)
+      .toBe('modified-after-export')
+
+    // Same file re-selected after value reset, confirm accepted -> restore + auto reload.
+    const reloadPromise = backupPage.waitForEvent('load', { timeout: 60_000 })
+    backupPage.once('dialog', (dialog) => {
+      expect(dialog.message()).toContain('overwrite all current sessions')
+      void dialog.accept()
+    })
+    await fileInput.setInputFiles(backupPath as string)
+    await reloadPromise
+    await dismissPreviewIfPresent(backupPage, 5_000)
+    await expect(backupPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
+
+    await expect.poll(async () => {
+      const files = await readOpfs(backupPage)
+      return files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/backup-e2e.txt')?.text ?? ''
+    }, { timeout: 20_000 }).toContain('backup-payload-243')
+    const restored = await readOpfs(backupPage)
+    expect(restored.some(file => file.path.startsWith('home/sessions/')
+      && file.path.endsWith('.jsonl')
+      && file.text.includes('backup-payload-243'))).toBe(true)
+    expect((await readVault(backupPage)).byokApiKey).toBe('test-key-backup-243')
+    await expect(backupPage.getByText('BACKUP_WRITTEN', { exact: false }).first()).toBeVisible({ timeout: 30_000 })
+
+    // The restored worker and default workspace accept a fresh turn.
+    await sendMessage(backupPage, 'after backup restore ping')
+    await expect(backupPage.getByText('Mock reply: after backup restore ping', { exact: false }))
+      .toBeVisible({ timeout: 60_000 })
+    expect(errors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await backupContext.close()
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+

@@ -1,0 +1,451 @@
+/**
+ * Page-side owner of the double-sandboxed Pyodide runtime.
+ *
+ * The hidden `sandbox="allow-scripts"` iframe hosts a classic blob Worker that
+ * runs CPython 3.13 in Pyodide. The page only ever exchanges structured
+ * messages through a private MessageChannel after validating the iframe
+ * handshake (`event.source` and the opaque `'null'` origin). Assets are
+ * requested from the Host Worker once, cached, and copied into each iframe
+ * generation, so killing an infinite loop can destroy and recreate the iframe
+ * without another HTTP request.
+ */
+import type {
+  PageToWorkerFrame, PyodideAssetBundle, PyodideFsChange, PyodideSnapshotFile, WorkerToPageFrame,
+} from '../shared/protocol.ts'
+import { buildPyodideWorkerSource } from './pyodide-worker-source.ts'
+
+export const PYODIDE_SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
+  "worker-src blob:",
+  "connect-src blob:",
+].join('; ')
+
+function safeInlineJson(value: string): string {
+  return JSON.stringify(value)
+    .replace(/</gu, '\\u003c')
+    .replace(/\u2028/gu, '\\u2028')
+    .replace(/\u2029/gu, '\\u2029')
+}
+
+/** Build the srcdoc document placed inside the hidden sandboxed iframe. */
+export function buildSandboxSrcdoc(): string {
+  const workerSource = buildPyodideWorkerSource()
+  return [
+    '<!doctype html><html><head><meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="${PYODIDE_SANDBOX_CSP}">`,
+    '</head><body><script>',
+    `'use strict';(() => {`,
+    `const WORKER_SOURCE = ${safeInlineJson(workerSource)};`,
+    `const workerUrl = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: 'text/javascript' }));`,
+    `const worker = new Worker(workerUrl);`,
+    `URL.revokeObjectURL(workerUrl);`,
+    `const channel = new MessageChannel();`,
+    `channel.port1.onmessage = (event) => {`,
+    `  const message = event.data;`,
+    `  if (message === null || typeof message !== 'object') return;`,
+    `  if (message.t === 'dsh-web:pyodide-init') {`,
+    `    const assets = message.assets || {};`,
+    `    const transfer = [assets.pyodideJs, assets.pyodideAsmJs, assets.pyodideAsmWasm, assets.pythonStdlibZip, assets.pyodideLockJson]`,
+    `      .filter((value) => value instanceof ArrayBuffer);`,
+    `    worker.postMessage(message, transfer);`,
+    `    return;`,
+    `  }`,
+    `  if (message.t === 'dsh-web:pyodide-run') {`,
+    `    worker.postMessage(message);`,
+    `    return;`,
+    `  }`,
+    `};`,
+    `worker.onmessage = (event) => { channel.port1.postMessage(event.data); };`,
+    `worker.onerror = (event) => {`,
+    `  channel.port1.postMessage({ t: 'dsh-web:pyodide-error', message: event.message || 'Pyodide worker error' });`,
+    `};`,
+    `window.parent.postMessage({ t: 'dsh-web:pyodide-hello' }, '*', [channel.port2]);`,
+    `})();`,
+    '</script></body></html>',
+  ].join('')
+}
+
+function escapeHtmlAttribute(value: string): string {
+  return value
+    .replace(/&/gu, '&amp;')
+    .replace(/"/gu, '&quot;')
+}
+
+/** Build the hidden iframe markup with strict sandbox attributes and srcdoc CSP. */
+export function buildSandboxIframeHtml(): string {
+  const srcdoc = escapeHtmlAttribute(buildSandboxSrcdoc())
+  return `<iframe sandbox="allow-scripts" aria-hidden="true" style="display:none" srcdoc="${srcdoc}"></iframe>`
+}
+
+interface CachedAssets {
+  readonly pyodideJs: Uint8Array
+  readonly pyodideAsmJs: Uint8Array
+  readonly pyodideAsmWasm: Uint8Array
+  readonly pythonStdlibZip: Uint8Array
+  readonly pyodideLockJson: Uint8Array
+}
+
+const ASSET_KEYS = ['pyodideJs', 'pyodideAsmJs', 'pyodideAsmWasm', 'pythonStdlibZip', 'pyodideLockJson'] as const
+
+function copyBundle(bundle: PyodideAssetBundle): CachedAssets {
+  const copy = (buffer: ArrayBuffer): Uint8Array => new Uint8Array(buffer).slice()
+  return {
+    pyodideJs: copy(bundle.pyodideJs),
+    pyodideAsmJs: copy(bundle.pyodideAsmJs),
+    pyodideAsmWasm: copy(bundle.pyodideAsmWasm),
+    pythonStdlibZip: copy(bundle.pythonStdlibZip),
+    pyodideLockJson: copy(bundle.pyodideLockJson),
+  }
+}
+
+export interface PyodideSandboxOptions {
+  readonly postToWorker: (frame: PageToWorkerFrame) => void
+  readonly document?: Document
+  readonly window?: Window
+  /** Timeout for iframe handshake + worker bootstrap (default 180s). */
+  readonly bootTimeoutMs?: number
+}
+
+interface SandboxGeneration {
+  readonly iframe: HTMLIFrameElement
+  readonly port: MessagePort
+  readonly ready: Promise<void>
+  readonly onMessage: Set<(message: Record<string, unknown>) => void>
+  alive: boolean
+}
+
+interface ActiveRun {
+  readonly runId: number
+  readonly frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-exec' }>
+  readonly cancelled: () => boolean
+  abortDispatch?: () => void
+}
+
+export class PyodideSandbox {
+  private readonly postToWorker: (frame: PageToWorkerFrame) => void
+  private readonly document: Document
+  private readonly window: Window
+  private readonly bootTimeoutMs: number
+  private assets: CachedAssets | undefined
+  private assetWaiters: Array<{ resolve: (assets: CachedAssets) => void; reject: (error: Error) => void }> = []
+  private generation: SandboxGeneration | undefined
+  private bootingIframe: HTMLIFrameElement | undefined
+  private abortBoot: ((error: Error) => void) | undefined
+  private queue: Promise<void> = Promise.resolve()
+  private active: ActiveRun | undefined
+  private readonly cancelledRuns = new Set<number>()
+
+  constructor(options: PyodideSandboxOptions) {
+    this.postToWorker = options.postToWorker
+    this.document = options.document ?? document
+    this.window = options.window ?? window
+    this.bootTimeoutMs = options.bootTimeoutMs ?? 180_000
+  }
+
+  handleWorkerFrame(frame: WorkerToPageFrame): void {
+    switch (frame.t) {
+      case 'dsh-web:pyodide-exec':
+        this.enqueueExec(frame)
+        return
+      case 'dsh-web:pyodide-assets':
+        this.receiveAssets(frame.assets)
+        return
+      case 'dsh-web:pyodide-kill':
+        this.kill(frame.runId)
+        return
+      case 'dsh-web:pyodide-error':
+        this.failAssetWaiters(new Error(frame.message))
+        return
+      default:
+        return
+    }
+  }
+
+  private failAssetWaiters(error: Error): void {
+    if (this.assetWaiters.length === 0) return
+    const waiters = this.assetWaiters
+    this.assetWaiters = []
+    for (const waiter of waiters) waiter.reject(error)
+  }
+
+  private receiveAssets(bundle: PyodideAssetBundle): void {
+    if (this.assets === undefined) this.assets = copyBundle(bundle)
+    if (this.assetWaiters.length === 0) return
+    const assets = this.assets
+    const waiters = this.assetWaiters
+    this.assetWaiters = []
+    for (const waiter of waiters) waiter.resolve(assets)
+  }
+
+  private ensureAssets(): Promise<CachedAssets> {
+    if (this.assets !== undefined) return Promise.resolve(this.assets)
+    return new Promise<CachedAssets>((resolve, reject) => {
+      this.assetWaiters.push({ resolve, reject })
+      if (this.assetWaiters.length === 1) {
+        this.postToWorker({ t: 'dsh-web:pyodide-request-assets' })
+      }
+    })
+  }
+
+  private destroyGeneration(): void {
+    const generation = this.generation
+    this.generation = undefined
+    if (generation !== undefined) {
+      generation.alive = false
+      try { generation.port.close() } catch { /* already closed */ }
+      generation.iframe.remove()
+    }
+    if (this.bootingIframe !== undefined) {
+      this.bootingIframe.remove()
+      this.bootingIframe = undefined
+    }
+    const abortBoot = this.abortBoot
+    this.abortBoot = undefined
+    abortBoot?.(new Error('Pyodide sandbox was killed'))
+    const abortDispatch = this.active?.abortDispatch
+    if (abortDispatch !== undefined) {
+      this.active!.abortDispatch = undefined
+      abortDispatch()
+    }
+  }
+
+  private async createGeneration(assets: CachedAssets): Promise<SandboxGeneration> {
+    const iframe = this.document.createElement('iframe')
+    iframe.setAttribute('sandbox', 'allow-scripts')
+    iframe.setAttribute('aria-hidden', 'true')
+    iframe.style.display = 'none'
+    iframe.srcdoc = buildSandboxSrcdoc()
+    this.bootingIframe = iframe
+    let rejectBoot!: (error: Error) => void
+    const bootAborted = new Promise<never>((_resolve, reject) => { rejectBoot = reject })
+    this.abortBoot = rejectBoot
+
+    let cleanupHello: () => void = () => {}
+    const hello = new Promise<MessagePort>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let listener: ((event: MessageEvent) => void) | undefined
+      const cleanup = (): void => {
+        if (timer !== undefined) clearTimeout(timer)
+        if (listener !== undefined) this.window.removeEventListener('message', listener)
+      }
+      listener = (event: MessageEvent): void => {
+        if (event.source !== iframe.contentWindow || event.origin !== 'null') return
+        const data = event.data as { t?: unknown } | null
+        if (data === null || typeof data !== 'object' || data.t !== 'dsh-web:pyodide-hello') return
+        const port = event.ports[0]
+        if (!(port instanceof MessagePort)) {
+          cleanup()
+          reject(new Error('Pyodide sandbox handshake omitted its private port'))
+          return
+        }
+        cleanup()
+        resolve(port)
+      }
+      timer = setTimeout(() => {
+        cleanup()
+        reject(new Error('Pyodide sandbox handshake timed out'))
+      }, this.bootTimeoutMs)
+      cleanupHello = cleanup
+      this.window.addEventListener('message', listener)
+    })
+
+    ;(this.document.body ?? this.document.documentElement).appendChild(iframe)
+
+    let port: MessagePort
+    try {
+      port = await Promise.race([hello, bootAborted])
+    } catch (error) {
+      iframe.remove()
+      if (this.bootingIframe === iframe) this.bootingIframe = undefined
+      if (this.abortBoot === rejectBoot) this.abortBoot = undefined
+      throw error
+    } finally {
+      cleanupHello()
+    }
+
+    const listeners = new Set<(message: Record<string, unknown>) => void>()
+    let cleanupReady: () => void = () => {}
+    const ready = new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let onReady: ((message: Record<string, unknown>) => void) | undefined
+      const cleanup = (): void => {
+        if (timer !== undefined) clearTimeout(timer)
+        if (onReady !== undefined) listeners.delete(onReady)
+      }
+      onReady = (message: Record<string, unknown>): void => {
+        if (message.t === 'dsh-web:pyodide-ready') {
+          cleanup()
+          resolve()
+        } else if (message.t === 'dsh-web:pyodide-init-error' || message.t === 'dsh-web:pyodide-error') {
+          cleanup()
+          reject(new Error(typeof message.message === 'string' ? message.message : 'Pyodide initialization failed'))
+        }
+      }
+      timer = setTimeout(() => {
+        cleanup()
+        reject(new Error('Pyodide sandbox initialization timed out'))
+      }, this.bootTimeoutMs)
+      cleanupReady = cleanup
+      listeners.add(onReady)
+    })
+    const generation: SandboxGeneration = { iframe, port, ready, onMessage: listeners, alive: true }
+    port.onmessage = (event: MessageEvent) => {
+      const message = event.data as Record<string, unknown> | null
+      if (message === null || typeof message !== 'object') return
+      for (const listener of [...listeners]) listener(message)
+    }
+
+    const clone = (key: typeof ASSET_KEYS[number]): ArrayBuffer => assets[key].slice().buffer
+    const bundle: PyodideAssetBundle = {
+      pyodideJs: clone('pyodideJs'),
+      pyodideAsmJs: clone('pyodideAsmJs'),
+      pyodideAsmWasm: clone('pyodideAsmWasm'),
+      pythonStdlibZip: clone('pythonStdlibZip'),
+      pyodideLockJson: clone('pyodideLockJson'),
+    }
+    const transfer = ASSET_KEYS.map(key => bundle[key])
+    port.postMessage({ t: 'dsh-web:pyodide-init', assets: bundle }, transfer)
+
+    try {
+      await Promise.race([ready, bootAborted])
+    } catch (error) {
+      if (this.bootingIframe === iframe) this.bootingIframe = undefined
+      if (this.abortBoot === rejectBoot) this.abortBoot = undefined
+      if (generation.alive) {
+        generation.alive = false
+        try { port.close() } catch { /* already closed */ }
+        iframe.remove()
+      }
+      throw error
+    } finally {
+      cleanupReady()
+    }
+    if (this.abortBoot === rejectBoot) this.abortBoot = undefined
+    if (this.bootingIframe === iframe) this.bootingIframe = undefined
+    if (!generation.alive) throw new Error('Pyodide sandbox was destroyed during initialization')
+    this.generation = generation
+    return generation
+  }
+
+  private async ensureGeneration(assets: CachedAssets): Promise<SandboxGeneration> {
+    if (this.generation !== undefined && this.generation.alive) {
+      await this.generation.ready
+      return this.generation
+    }
+    const generation = await this.createGeneration(assets)
+    this.generation = generation
+    return generation
+  }
+
+  private enqueueExec(frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-exec' }>): void {
+    this.queue = this.queue.then(async () => {
+      if (this.cancelledRuns.has(frame.runId)) {
+        this.cancelledRuns.delete(frame.runId)
+        return
+      }
+      try {
+        await this.runExec(frame)
+      } catch (error) {
+        if (this.cancelledRuns.has(frame.runId)) {
+          this.cancelledRuns.delete(frame.runId)
+          return
+        }
+        this.postToWorker({
+          t: 'dsh-web:pyodide-result',
+          runId: frame.runId,
+          exitCode: 1,
+          stdout: '',
+          stderr: `python3: ${error instanceof Error ? error.message : String(error)}\n`,
+          changes: [],
+          blockedPaths: [],
+        })
+      }
+    })
+  }
+
+  private async runExec(frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-exec' }>): Promise<void> {
+    const cancelled = (): boolean => this.cancelledRuns.has(frame.runId)
+    this.active = { runId: frame.runId, frame, cancelled }
+    try {
+      const assets = await this.ensureAssets()
+      if (cancelled()) return
+      const generation = await this.ensureGeneration(assets)
+      if (cancelled()) return
+      const result = await this.dispatchRun(generation, frame, cancelled)
+      if (result === undefined || cancelled()) return
+      this.postToWorker({
+        t: 'dsh-web:pyodide-result',
+        runId: frame.runId,
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        changes: result.changes,
+        blockedPaths: result.blockedPaths,
+      })
+    } finally {
+      if (this.active?.runId === frame.runId) this.active = undefined
+      if (this.cancelledRuns.has(frame.runId)) this.cancelledRuns.delete(frame.runId)
+    }
+  }
+
+  private dispatchRun(
+    generation: SandboxGeneration,
+    frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-exec' }>,
+    cancelled: () => boolean,
+  ): Promise<{
+    exitCode: number
+    stdout: string
+    stderr: string
+    changes: PyodideFsChange[]
+    blockedPaths: string[]
+  } | undefined> {
+    return new Promise((resolve, reject) => {
+      if (cancelled() || !generation.alive) {
+        resolve(undefined)
+        return
+      }
+      const onDone = (message: Record<string, unknown>): void => {
+        if (message.t === 'dsh-web:pyodide-error') {
+          generation.onMessage.delete(onDone)
+          reject(new Error(typeof message.message === 'string' ? message.message : 'Pyodide execution failed'))
+          return
+        }
+        if (message.t !== 'dsh-web:pyodide-done' || message.id !== frame.runId) return
+        generation.onMessage.delete(onDone)
+        resolve({
+          exitCode: typeof message.exitCode === 'number' ? message.exitCode : 1,
+          stdout: typeof message.stdout === 'string' ? message.stdout : '',
+          stderr: typeof message.stderr === 'string' ? message.stderr : '',
+          changes: Array.isArray(message.changes) ? message.changes as PyodideFsChange[] : [],
+          blockedPaths: Array.isArray(message.blockedPaths) ? message.blockedPaths as string[] : [],
+        })
+      }
+      generation.onMessage.add(onDone)
+      this.active!.abortDispatch = () => {
+        generation.onMessage.delete(onDone)
+        resolve(undefined)
+      }
+      const snapshot: readonly PyodideSnapshotFile[] = frame.snapshot
+      generation.port.postMessage({
+        t: 'dsh-web:pyodide-run',
+        id: frame.runId,
+        argv: frame.argv,
+        cwd: frame.cwd,
+        env: frame.env,
+        stdin: frame.stdin,
+        snapshot,
+        writableRoots: frame.writableRoots,
+      })
+    })
+  }
+
+  private kill(runId: number): void {
+    this.cancelledRuns.add(runId)
+    if (this.active?.runId === runId) {
+      // Destroying the iframe terminates the nested worker immediately, even
+      // when Python is stuck in a synchronous infinite loop.
+      this.destroyGeneration()
+    }
+  }
+}

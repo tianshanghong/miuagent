@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /_quota/
+Disallow: /anthropic/
+Disallow: /v1/tools/
+
+Sitemap: https://miuagent.com/sitemap.xml

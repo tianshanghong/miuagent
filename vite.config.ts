@@ -1,0 +1,85 @@
+import { fileURLToPath } from 'node:url'
+import { resolve } from 'node:path'
+import { defineConfig, type Plugin } from 'vite'
+
+const root = fileURLToPath(new URL('.', import.meta.url))
+const stub = resolve(root, 'src/web/node-module-stub.ts')
+
+/** Browser stand-in for Node's module builtin (mirrors dsh-web-frontend's node-module-stub). */
+function nodeModuleStub(): Plugin {
+  return {
+    name: 'dsh-node-module-stub',
+    enforce: 'pre',
+    resolveId(id) {
+      if (id === 'node:module' || id === 'module') return stub
+      return undefined
+    },
+  }
+}
+
+/** Emit the app HTML entry at dist/public/app/index.html instead of its source-relative path. */
+function flattenHtmlEntry(): Plugin {
+  return {
+    name: 'dsh-flatten-html-entry',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      for (const output of Object.values(bundle)) {
+        if (output.type === 'asset' && output.fileName === 'src/web/index.html') {
+          output.fileName = 'app/index.html'
+        }
+      }
+    },
+  }
+}
+
+/**
+ * sqlite-wasm's browser bundle carries dead OPFS/worker `new URL(...)`
+ * fallbacks that Vite copies into assets/. This deployment instantiates the
+ * sanctioned public/wasm/sqlite3.<hash12>.wasm bytes directly (never the
+ * library's fallback fetch), so drop those duplicate/unverified build assets.
+ */
+function pruneSqliteFallbackAssets(): Plugin {
+  return {
+    name: 'dsh-prune-sqlite-fallback-assets',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      for (const fileName of Object.keys(bundle)) {
+        const base = fileName.split('/').pop() ?? fileName
+        if (/^sqlite3-[A-Za-z0-9_-]+\.wasm$/u.test(base)
+          || /^sqlite3-(?:worker1|opfs-async-proxy)-[A-Za-z0-9_-]+\.js$/u.test(base)) {
+          delete bundle[fileName]
+        }
+      }
+    },
+  }
+}
+
+export default defineConfig({
+  root,
+  base: '/',
+  publicDir: resolve(root, 'public'),
+  plugins: [nodeModuleStub(), flattenHtmlEntry(), pruneSqliteFallbackAssets()],
+  define: {
+    'process.execArgv': '[]',
+    'process.versions.node': '"0.0.0"',
+    'process.platform': '"linux"',
+    'process.pid': '1',
+    'process.env.CORDIS_SHARED': 'undefined',
+  },
+  worker: {
+    format: 'es',
+  },
+  build: {
+    outDir: resolve(root, 'dist/public'),
+    emptyOutDir: true,
+    assetsDir: 'assets',
+    target: 'es2022',
+    sourcemap: false,
+    rollupOptions: {
+      input: resolve(root, 'src/web/index.html'),
+    },
+  },
+  server: {
+    port: 5173,
+  },
+})

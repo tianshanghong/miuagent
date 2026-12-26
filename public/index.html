@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Run DeepSeek Harness Online in Your Browser — miuAgent</title>
+    <meta name="description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href="https://miuagent.com/" />
+    <link rel="alternate" hreflang="en" href="https://miuagent.com/" />
+    <link rel="alternate" hreflang="zh-Hans" href="https://miuagent.com/zh" />
+    <link rel="alternate" hreflang="x-default" href="https://miuagent.com/" />
+    <meta property="og:site_name" content="miuAgent" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content="https://miuagent.com/" />
+    <meta property="og:title" content="Run DeepSeek Harness Online in Your Browser — miuAgent" />
+    <meta property="og:description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta property="og:image" content="https://miuagent.com/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="miuAgent — browser-local DeepSeek Harness workspace" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Run DeepSeek Harness Online in Your Browser — miuAgent" />
+    <meta name="twitter:description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta name="twitter:image" content="https://miuagent.com/og-card.png" />
+    <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/landing.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/" aria-label="miuAgent home">
+          <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path d="M9.5 3 H22.5 A6.5 6.5 0 0 1 29 9.5 V22.5 A6.5 6.5 0 0 1 22.5 29 H9.5 A6.5 6.5 0 0 1 3 22.5 V9.5 A6.5 6.5 0 0 1 9.5 3 Z M8.8 11.2 L15 8.8 L15 20.8 L8.8 23.2 Z M17 8.8 L23.2 11.2 L23.2 23.2 L17 20.8 Z" fill="currentColor" fill-rule="evenodd"/></svg>
+          <span class="brand-wordmark">miuAgent</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#comparison">Compare</a>
+          <a href="#privacy">Privacy</a>
+          <a href="#extension">Extension</a>
+          <a href="#faq">FAQ</a>
+          <span class="nav-sep" aria-hidden="true">·</span>
+          <a href="/zh" hreflang="zh-Hans">中文</a>
+          <a href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a class="nav-cta" href="/app">Open Workspace →</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <p class="eyebrow">Zero-install · Local-first · Open Source (MIT)</p>
+        <h1 id="hero-title">Run DeepSeek Harness Online Directly in Your Browser</h1>
+        <p class="lede">The full DeepSeek Harness agent runtime runs in a dedicated browser Web Worker with local OPFS persistence.<br />No Node.js install, no account login, and no remote workspace server.</p>
+        <div class="cta-row">
+          <a class="button button-primary" href="/app" data-miuagent-cta="open-app" title="Launch DeepSeek Harness Online Workspace">Open Workspace →</a>
+          <a class="button button-secondary" href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">View Source on GitHub</a>
+        </div>
+        <ul class="pills" aria-label="Core capabilities">
+          <li>Zero Install &amp; Login</li>
+          <li>OPFS Persistence</li>
+          <li>Python 3.13 Sandbox</li>
+          <li>BYOK Key Vault</li>
+        </ul>
+      </section>
+
+      <figure class="preview">
+        <div class="preview-frame">
+          <a href="/app" aria-label="Open miuAgent workspace">
+            <img src="/workspace-preview.png" width="1280" height="800" alt="miuAgent browser workspace running DeepSeek Harness locally" loading="eager" decoding="async" />
+          </a>
+        </div>
+      </figure>
+
+      <section class="block" id="comparison" aria-labelledby="comparison-title">
+        <h2 id="comparison-title">Three ways to run DeepSeek Harness</h2>
+        <p class="block-intro">miuAgent keeps the complete dsh agent runtime in your browser while preserving the isolation and privacy boundaries that matter for everyday work.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col">miuAgent (Browser-Local)</th>
+                <th scope="col">npx @deepseek-ai/dsh web</th>
+                <th scope="col">Cloud VM / VPS</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Setup</td>
+                <td>Use DeepSeek Harness online from a URL — zero install, zero login</td>
+                <td>Requires Node.js and a terminal</td>
+                <td>Provision server, SSH, and reverse proxy</td>
+              </tr>
+              <tr>
+                <td>Storage &amp; Privacy</td>
+                <td>Local browser OPFS — device-only</td>
+                <td>Local disk on your machine</td>
+                <td>Remote provider disk</td>
+              </tr>
+              <tr>
+                <td>API Key Isolation</td>
+                <td>Private IndexedDB vault, sentinel-only VFS</td>
+                <td>Local config files on disk</td>
+                <td>Stored on the remote server</td>
+              </tr>
+              <tr>
+                <td>Python &amp; Shell</td>
+                <td>Double-sandboxed Pyodide 3.13 + Worker shell</td>
+                <td>Native OS Python and shell</td>
+                <td>Remote container or OS</td>
+              </tr>
+              <tr>
+                <td>Local Folder Mount (<code>/dsh/local</code>)</td>
+                <td>Desktop Chromium via File System Access API</td>
+                <td>Native filesystem</td>
+                <td>Requires sync or mount</td>
+              </tr>
+              <tr>
+                <td>Remote MCP</td>
+                <td>Streamable HTTP direct, or MV3 bridge for no-CORS servers</td>
+                <td>Native HTTP and stdio</td>
+                <td>Remote HTTP and stdio</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="block" id="privacy" aria-labelledby="privacy-title">
+        <h2 id="privacy-title">Privacy &amp; Key Isolation</h2>
+        <p class="block-intro">Your conversations and workspace files stay in browser OPFS on your device. There is no miuAgent application server storing workspaces or prompts.</p>
+        <div class="grid">
+          <article class="card">
+            <h3>Private IndexedDB Key Vault</h3>
+            <p>Your BYOK DeepSeek API key and MCP secrets live in a separate private IndexedDB vault. The VFS credentials file contains only sentinels, so agent tools, shell commands, and Python can never read the real key.</p>
+          </article>
+          <article class="card">
+            <h3>Origin-Bound MCP &amp; SSRF = 0</h3>
+            <p>Each remote MCP credential is pinned to its configured server origin. The gateway only proxies DeepSeek-native endpoints and never fetches arbitrary third-party URLs.</p>
+          </article>
+          <article class="card">
+            <h3>Double-Sandboxed Python 3.13</h3>
+            <p>Pyodide runs in a WASM worker inside a strict <code>sandbox="allow-scripts"</code> iframe with Landlock-style path grants, quotas, and no network access.</p>
+          </article>
+          <article class="card">
+            <h3>Local Backup Without Secrets</h3>
+            <p>Settings → General → Data management includes Local backup export and restore for sessions, workspaces, and settings as a <code>.tar.gz</code>. API keys, MCP secrets, platform config, and mounted <code>/dsh/local</code> folders are excluded.</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="block" id="extension" aria-labelledby="extension-title">
+        <div class="extension-box">
+          <h2 id="extension-title">Companion Extension (Optional)</h2>
+          <p class="block-intro">Most remote MCP servers with proper CORS headers work directly in miuAgent. Install the optional <strong>miuAgent Companion MCP Bridge</strong> (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests or runs on localhost / an intranet without CORS headers.</p>
+          <div class="cta-row">
+            <a class="button button-primary" href="/downloads/miuagent-companion-v0.1.0.zip" download>Download Companion Extension (.zip)</a>
+            <a class="button button-secondary" href="https://github.com/tianshanghong/miuagent/tree/main/extension" target="_blank" rel="noopener noreferrer">Inspect Extension Source</a>
+          </div>
+          <ol class="steps">
+            <li>Download and unzip <code>miuagent-companion-v0.1.0.zip</code>.</li>
+            <li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>), enable <strong>Developer mode</strong>, click <strong>Load unpacked</strong>, and select the folder containing <code>manifest.json</code>.</li>
+            <li>Reload the miuAgent tab so the startup ping/pong can detect the extension.</li>
+          </ol>
+          <p class="note">The production extension only accepts messages from <code>https://miuagent.com</code>, omits cookies, blocks redirects, and refuses non-HTTP(S) schemes.</p>
+        </div>
+      </section>
+
+      <section class="block" id="faq" aria-labelledby="faq-title">
+        <h2 id="faq-title">Frequently Asked Questions</h2>
+        <div class="faq-list">
+          <div class="faq-item">
+            <h3>Do I need an account? Where is my data stored?</h3>
+            <p>No account or login is required to run DeepSeek Harness online. Workspaces, sessions, and settings persist locally in your browser's OPFS and can be exported anytime from Settings → General → Data management (Local backup).</p>
+          </div>
+          <div class="faq-item">
+            <h3>Is my DeepSeek API key safe from the agent?</h3>
+            <p>Yes. Keys are stored in a private IndexedDB vault physically separated from the VFS and OPFS. Agent file tools, shell commands, search, and Python only see sentinel values, never the real key bytes.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Which browsers and devices are supported?</h3>
+            <p>Desktop Chromium, Safari / iOS / iPadOS (WebKit), and Firefox can run sessions, OPFS workspaces, the Worker shell, and the Python 3.13 sandbox. Native local folder mounting (<code>/dsh/local</code>) uses <code>showDirectoryPicker()</code> and is available on desktop Chromium; mobile browsers use OPFS workspaces, file attachments, and <code>.tar.gz</code> backup transfer.</p>
+          </div>
+          <div class="faq-item">
+            <h3>When do I need the companion extension?</h3>
+            <p>Only for remote MCP servers that block browser CORS requests or run on localhost / an intranet without CORS headers. CORS-enabled Streamable HTTP MCP servers connect directly without any extension.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Is miuAgent affiliated with DeepSeek?</h3>
+            <p>No. miuAgent is an independent open-source web deployment powered by DeepSeek Harness under the MIT License. It is not affiliated with, endorsed by, or operated by DeepSeek.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="open-source" aria-labelledby="open-source-title">
+        <h2 id="open-source-title">Open Source &amp; Affiliation</h2>
+        <p>miuAgent is an independent web deployment powered by the open-source DeepSeek Harness (MIT License). Source code is available on <a href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">GitHub</a> under the MIT License.</p>
+        <p class="affiliation">Not affiliated with DeepSeek. The miuAgent branding, Warm Editorial Paper theme, and companion extension are independent project assets; DeepSeek Harness is used under the MIT License.</p>
+        <p class="font-note">The self-hosted Newsreader and Inter typefaces are licensed under the SIL Open Font License; the license texts ship beside the fonts at <a href="/fonts/Newsreader-OFL.txt">/fonts/Newsreader-OFL.txt</a> and <a href="/fonts/Inter-OFL.txt">/fonts/Inter-OFL.txt</a>.</p>
+      </section>
+    </main>
+
+    <footer>
+      <div class="footer-inner">
+        <div class="footer-links">
+          <a href="/app">Open miuAgent</a>
+          <a href="/zh" hreflang="zh-Hans">中文</a>
+          <a href="/#extension">Companion Extension</a>
+          <a href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+        <span>MIT License · Local-first in your browser</span>
+      </div>
+    </footer>
+  </body>
+</html>

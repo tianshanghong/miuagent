@@ -1,0 +1,15 @@
+# miuAgent
+
+> Zero-install, browser-local runtime for DeepSeek Harness (dsh). MIT-licensed, not affiliated with DeepSeek.
+
+## Core links
+- Landing (EN): https://miuagent.com/
+- Landing (ZH): https://miuagent.com/zh
+- Launch app: https://miuagent.com/app
+- Source: https://github.com/tianshanghong/miuagent
+- Companion extension: https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
+
+## Boundaries
+- Workspaces and sessions persist locally in browser OPFS; BYOK keys live in a private IndexedDB vault.
+- Desktop Chromium supports native local folder mounts; Safari/iOS/Firefox use OPFS and backup transfer.
+- Remote MCP supports Streamable HTTP; stdio servers and native desktop processes are not available in the browser.

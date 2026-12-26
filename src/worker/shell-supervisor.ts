@@ -1,0 +1,624 @@
+/**
+ * Host Worker `node:child_process` implementation for dsh-web: runs each
+ * command in a dedicated shell-child Worker (`dsh-web:shell-start`) that has
+ * python/python3 registered, parses landlock-run grants into the authoritative
+ * Pyodide policy, and routes child `py-exec` frames to the Host `runPython`
+ * bridge. SIGTERM/SIGKILL abort the active Python task synchronously (the Host
+ * bridge turns that abort into `dsh-web:pyodide-kill`).
+ */
+import { Buffer } from 'buffer'
+import { EventEmitter } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/builtin_modules/implemented/events.ts'
+import { notImplementedFail } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/notImplementedFail.ts'
+import { registerProcess, releaseProcess, signalProcess } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/process-table.ts'
+import { filesystemError, hostFileSystem } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/fs-access.ts'
+import { parseLandlockArguments } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/landlock.ts'
+import { virtualExecutable, type VirtualExecutableExit } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/virtual-executables.ts'
+import { standardPrograms } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/programs/index.ts'
+import type { ShellProgram } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/types.ts'
+import type { FilesystemOperation } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/protocol.ts'
+import type { ShellFileSystem } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/types.ts'
+import { DSH_ROOT } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/paths.ts'
+import { requireActiveVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/active.ts'
+import type { PyodideFsChange } from '../shared/protocol.ts'
+import { isReadablePath, isWritablePath, resolvePyodideGrants, resolvePosixPath, type PyodidePolicy } from './pyodide-host.ts'
+import type { DshWebShellStartFrame, PyExecFrame, PyReplyFrame } from './shell-child.ts'
+import { runVirtualRipgrep, type VirtualRgVfs } from './virtual-rg.ts'
+import { registerExtendedShellPrograms } from './shell-programs.ts'
+
+const MODULE = 'node:child_process'
+
+export interface PythonExecRequest {
+  readonly argv: readonly string[]
+  readonly cwd: string
+  readonly env: Record<string, string>
+  readonly stdin: string
+  readonly policy: PyodidePolicy
+  readonly signal: AbortSignal
+}
+
+export interface PythonExecResult {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly stderr: string
+  readonly changes: readonly PyodideFsChange[]
+  readonly blockedPaths: readonly string[]
+}
+
+export type RunPython = (request: PythonExecRequest) => Promise<PythonExecResult>
+
+export interface WorkerLike {
+  postMessage(message: unknown): void
+  addEventListener(type: string, listener: (event: unknown) => void): void
+  terminate(): void
+}
+
+export interface ChildProcessModuleOptions {
+  readonly runPython: RunPython
+  /** Test seam: supply a fake Worker implementation instead of spawning this bundle. */
+  readonly createWorker?: (url: string, options: { type: 'module' }) => WorkerLike
+  /** Acquire/release an active shell-child Worker guard for each spawned command. */
+  readonly beginBusy?: () => () => void
+}
+
+type StdioSetting = 'pipe' | 'ignore' | 'inherit'
+type ExecCallback = (error: Error | null, stdout: string, stderr: string) => void
+
+export interface WorkerSpawnOptions {
+  cwd?: string | undefined
+  env?: Record<string, string | undefined> | undefined
+  stdio?: StdioSetting | readonly StdioSetting[] | undefined
+  detached?: boolean | undefined
+}
+
+function baseName(path: string): string {
+  const index = path.lastIndexOf('/')
+  return index === -1 ? path : path.slice(index + 1)
+}
+
+/** Parse a spawn invocation into the authoritative Pyodide policy. */
+export function parseLandlockPolicy(program: string, args: readonly string[], cwd: string): PyodidePolicy {
+  if (baseName(program) !== 'landlock-run') return { mode: 'danger-full-access', cwd }
+  try {
+    const invocation = parseLandlockArguments(args)
+    if (invocation.kind === 'run') {
+      return { mode: 'landlock', cwd, readOnly: [...invocation.readOnly], readWrite: [...invocation.readWrite] }
+    }
+  } catch {
+    // Parsing failure is fail-closed: no readable or writable grants survive.
+    return { mode: 'landlock', cwd, readOnly: [], readWrite: [] }
+  }
+  return { mode: 'landlock', cwd, readOnly: [], readWrite: [] }
+}
+
+// Host-side registration makes spawn('python3', ...) / spawnSync / which
+// recognize python as a known command; execution happens in the shell child.
+const hostPrograms = standardPrograms() as unknown as Map<string, ShellProgram>
+const hostPythonStub: ShellProgram = () => {
+  throw new Error('python must run inside the shell-child worker')
+}
+for (const name of ['python', 'python3', 'rg']) {
+  if (!hostPrograms.has(name)) {
+    hostPrograms.set(name, name === 'rg'
+      ? () => { throw new Error('rg must be spawned through the host process layer') }
+      : hostPythonStub)
+  }
+}
+registerExtendedShellPrograms(hostPrograms)
+
+class WorkerReadable extends EventEmitter {
+  private destroyed = false
+  private ended = false
+  private encoding: string | undefined
+  private readonly pending: string[] = []
+  private readonly waiters: Array<(result: IteratorResult<string | Buffer>) => void> = []
+
+  setEncoding(encoding?: string): this {
+    this.encoding = typeof encoding === 'string' ? encoding.toLowerCase() : undefined
+    return this
+  }
+
+  pause(): this { return this }
+  resume(): this { return this }
+
+  private format(text: string): string | Buffer {
+    return this.encoding === 'utf8' || this.encoding === 'utf-8' ? text : Buffer.from(text, 'utf8')
+  }
+
+  private deliverWaiters(): void {
+    while (this.waiters.length > 0) {
+      const waiter = this.waiters.shift() as (result: IteratorResult<string | Buffer>) => void
+      if (this.pending.length > 0) {
+        waiter({ value: this.format(this.pending.shift() as string), done: false })
+        continue
+      }
+      if (this.destroyed || this.ended) {
+        waiter({ value: undefined, done: true })
+        continue
+      }
+      this.waiters.unshift(waiter)
+      break
+    }
+  }
+
+  push(text: string): void {
+    if (this.destroyed || this.ended || text === '') return
+    if (this.listenerCount('data') > 0 && this.waiters.length === 0) {
+      this.emit('data', this.format(text))
+      return
+    }
+    this.pending.push(text)
+    this.emit('data', this.format(text))
+    this.deliverWaiters()
+  }
+
+  finish(): void {
+    if (this.destroyed || this.ended) return
+    this.ended = true
+    this.deliverWaiters()
+    this.emit('end')
+  }
+
+  destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+    this.ended = true
+    this.pending.length = 0
+    this.deliverWaiters()
+    this.emit('close')
+  }
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<string | Buffer> {
+    const self = this
+    return {
+      next(): Promise<IteratorResult<string | Buffer>> {
+        if (self.pending.length > 0) {
+          return Promise.resolve({ value: self.format(self.pending.shift() as string), done: false })
+        }
+        if (self.destroyed || self.ended) return Promise.resolve({ value: undefined, done: true })
+        return new Promise(resolve => { self.waiters.push(resolve) })
+      },
+      return(): Promise<IteratorResult<string | Buffer>> {
+        self.destroy()
+        return Promise.resolve({ value: undefined, done: true })
+      },
+      [Symbol.asyncIterator](): AsyncIterableIterator<string | Buffer> {
+        return this
+      },
+    }
+  }
+}
+
+class WorkerWritable extends EventEmitter {
+  private text = ''
+  write(chunk: string | Uint8Array): boolean {
+    this.text += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+    return true
+  }
+  end(chunk?: string | Uint8Array): void {
+    if (chunk !== undefined) this.write(chunk)
+    this.emit('finish')
+  }
+  contents(): string { return this.text }
+}
+
+export class WorkerChildProcess extends EventEmitter {
+  readonly pid: number
+  readonly stdin: WorkerWritable | null
+  readonly stdout: WorkerReadable | null
+  readonly stderr: WorkerReadable | null
+  exitCode: number | null = null
+  signalCode: NodeJS.Signals | null = null
+
+  constructor(pid: number, stdio: readonly StdioSetting[]) {
+    super()
+    this.pid = pid
+    this.stdin = stdio[0] === 'pipe' ? new WorkerWritable() : null
+    this.stdout = stdio[1] === 'pipe' ? new WorkerReadable() : null
+    this.stderr = stdio[2] === 'pipe' ? new WorkerReadable() : null
+  }
+
+  kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
+    return signalProcess(this.pid, signal)
+  }
+}
+
+function stdioOf(option: WorkerSpawnOptions['stdio']): StdioSetting[] {
+  if (typeof option === 'string') return [option, option, option]
+  if (option === undefined) return ['pipe', 'pipe', 'pipe']
+  return [option[0] ?? 'pipe', option[1] ?? 'pipe', option[2] ?? 'pipe']
+}
+
+function environmentOf(option: WorkerSpawnOptions['env']): Record<string, string> {
+  const inherited = (globalThis as { process?: { env?: Record<string, string> } }).process?.env ?? {}
+  const source = option ?? inherited
+  return Object.fromEntries(Object.entries(source).filter(([, value]) => value !== undefined) as [string, string][])
+}
+
+function spawnEnoent(program: string): NodeJS.ErrnoException {
+  const error = new Error(`spawn ${program} ENOENT`) as NodeJS.ErrnoException
+  error.code = 'ENOENT'
+  error.errno = -2
+  error.path = program
+  error.syscall = `spawn ${program}`
+  return error
+}
+
+function shellScriptOf(argv: readonly string[]): string | undefined {
+  const [program, flag, script] = argv
+  if ((program !== 'bash' && program !== 'sh') || flag !== '-c') return undefined
+  return script ?? ''
+}
+
+type RawShellFs = ReturnType<typeof requireActiveVfs> & {
+  whenReadable?(path: string): Promise<void> | undefined
+}
+
+const encoder = new TextEncoder()
+
+function toUint8Array(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value.slice()
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0))
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength))
+  }
+  return new Uint8Array(0)
+}
+
+function assertRawPolicy(policy: PyodidePolicy, path: string, mode: 'read' | 'write'): void {
+  if (policy.mode !== 'landlock') return
+  const grants = resolvePyodideGrants(policy)
+  const allowed = mode === 'read'
+    ? isReadablePath(path, grants.readable)
+    : isWritablePath(path, grants.writable)
+  if (!allowed) throw filesystemError('EACCES', mode, path)
+}
+
+async function readRawBytes(policy: PyodidePolicy, rawPath: string): Promise<Uint8Array> {
+  const path = resolvePosixPath(rawPath, '/')
+  assertRawPolicy(policy, path, 'read')
+  const vfs = requireActiveVfs() as unknown as RawShellFs
+  if (!vfs.existsSync(path)) throw filesystemError('ENOENT', 'read', path)
+  if (vfs.statSync(path).isDirectory()) throw filesystemError('EISDIR', 'read', path)
+  await vfs.whenReadable?.(path)
+  const data = vfs.readFileSync(path)
+  const bytes = typeof data === 'string' ? encoder.encode(data) : new Uint8Array(data)
+  return bytes.slice()
+}
+
+async function writeRawBytes(policy: PyodidePolicy, rawPath: string, value: unknown): Promise<void> {
+  const path = resolvePosixPath(rawPath, '/')
+  assertRawPolicy(policy, path, 'write')
+  const vfs = requireActiveVfs() as unknown as RawShellFs
+  if (vfs.existsSync(path) && vfs.statSync(path).isDirectory()) throw filesystemError('EISDIR', 'write', path)
+  const parent = path.lastIndexOf('/') <= 0 ? '/' : path.slice(0, path.lastIndexOf('/'))
+  if (parent !== '/' && !vfs.existsSync(parent)) throw filesystemError('ENOENT', 'write', path)
+  vfs.writeFileSync(path, toUint8Array(value))
+}
+
+async function serveFilesystemCall(
+  fs: ShellFileSystem,
+  policy: PyodidePolicy,
+  op: FilesystemOperation | 'readBytes' | 'writeBytes',
+  args: readonly unknown[],
+): Promise<unknown> {
+  switch (op) {
+    case 'stat': return await fs.stat(args[0] as string)
+    case 'list': return await fs.list(args[0] as string)
+    case 'readText': return await fs.readText(args[0] as string)
+    case 'writeText':
+      await fs.writeText(args[0] as string, args[1] as string, args[2] as boolean)
+      return undefined
+    case 'mkdir':
+      await fs.mkdir(args[0] as string, args[1] as boolean)
+      return undefined
+    case 'remove':
+      await fs.remove(args[0] as string, args[1] as { recursive: boolean; force: boolean })
+      return undefined
+    case 'rename':
+      await fs.rename(args[0] as string, args[1] as string)
+      return undefined
+    case 'readBytes':
+      return await readRawBytes(policy, args[0] as string)
+    case 'writeBytes':
+      await writeRawBytes(policy, args[0] as string, args[1])
+      return undefined
+    default:
+      throw new Error(`dsh-web shell: unknown filesystem op ${String(op)}`)
+  }
+}
+
+export interface ChildProcessModule {
+  readonly spawn: (program: string, args?: readonly string[], options?: WorkerSpawnOptions) => WorkerChildProcess
+  readonly spawnSync: (program: string, args?: readonly string[]) => WorkerSpawnSyncResult
+  readonly exec: (command: string, options?: WorkerSpawnOptions | ExecCallback, callback?: ExecCallback) => WorkerChildProcess
+  readonly execFile: (
+    program: string, args?: readonly string[] | WorkerSpawnOptions | ExecCallback,
+    options?: WorkerSpawnOptions | ExecCallback, callback?: ExecCallback,
+  ) => WorkerChildProcess
+  readonly execSync: typeof import('node:child_process').execSync
+  readonly execFileSync: typeof import('node:child_process').execFileSync
+  readonly fork: typeof import('node:child_process').fork
+  readonly __esModule: true
+  readonly default: Record<string, unknown>
+}
+
+export interface WorkerSpawnSyncResult {
+  pid: number
+  status: number | null
+  signal: NodeJS.Signals | null
+  stdout: Buffer
+  stderr: Buffer
+  output: (Buffer | null)[]
+  error?: NodeJS.ErrnoException
+}
+
+/** Build a `node:child_process`-compatible module backed by python-aware shell workers. */
+export function createChildProcessModule(options: ChildProcessModuleOptions): ChildProcessModule {
+  const spawn = (program: string, args: readonly string[] = [], spawnOptions: WorkerSpawnOptions = {}): WorkerChildProcess => {
+    if (typeof program !== 'string' || program === '') {
+      const invalid = new TypeError(`The "file" argument must be a non-empty string. Received ${program as string}`) as NodeJS.ErrnoException
+      invalid.code = 'ERR_INVALID_ARG_TYPE'
+      throw invalid
+    }
+    const argv = [program, ...args]
+    const stdio = stdioOf(spawnOptions.stdio)
+    const entry = registerProcess()
+    const child = new WorkerChildProcess(entry.pid, stdio)
+
+    const emit = (stream: 'stdout' | 'stderr', text: string): void => {
+      if (text === '') return
+      const pipe = stream === 'stdout' ? child.stdout : child.stderr
+      if (pipe !== null) {
+        pipe.push(text)
+        return
+      }
+      if (stdio[stream === 'stdout' ? 1 : 2] === 'inherit') {
+        (stream === 'stdout' ? console.log : console.error)(text.replace(/\n$/, ''))
+      }
+    }
+
+    let settled = false
+    let releaseSpawnBusy: (() => void) | undefined
+    const releaseBusy = (): void => {
+      const release = releaseSpawnBusy
+      releaseSpawnBusy = undefined
+      release?.()
+    }
+    const settle = (exitCode: number): void => {
+      if (settled) return
+      settled = true
+      releaseBusy()
+      releaseProcess(entry.pid)
+      const signal = entry.signal ?? null
+      child.exitCode = signal === null ? exitCode : null
+      child.signalCode = signal
+      child.stdout?.finish()
+      child.stderr?.finish()
+      child.emit('exit', child.exitCode, signal)
+      child.emit('close', child.exitCode, signal)
+    }
+    const failSpawn = (error: Error): void => {
+      if (settled) return
+      settled = true
+      releaseBusy()
+      releaseProcess(entry.pid)
+      child.emit('error', error)
+    }
+
+    queueMicrotask(() => {
+      void (async () => {
+        const cwd = spawnOptions.cwd ?? DSH_ROOT
+        if (baseName(program) === 'rg') {
+          if (entry.signal !== undefined) {
+            settle(130)
+            return
+          }
+          try {
+            const result = runVirtualRipgrep(args, {
+              cwd,
+              vfs: requireActiveVfs() as unknown as VirtualRgVfs,
+            })
+            emit('stdout', result.stdout)
+            emit('stderr', result.stderr)
+            settle(result.exitCode)
+          } catch (error) {
+            emit('stderr', `rg: ${error instanceof Error ? error.message : String(error)}\n`)
+            settle(2)
+          }
+          return
+        }
+        let commandArgv: readonly string[] = argv
+        let filesystem: ShellFileSystem | undefined
+        let missingExecutable: VirtualExecutableExit | undefined
+        let policy = parseLandlockPolicy(program, args, cwd)
+        const executable = virtualExecutable(program)
+        if (executable !== undefined) {
+          const prepared = await executable.prepare(args, { cwd, filesystem: hostFileSystem() })
+          if (prepared.kind === 'exit') {
+            emit('stdout', prepared.stdout)
+            emit('stderr', prepared.stderr)
+            settle(prepared.exitCode)
+            return
+          }
+          commandArgv = prepared.argv
+          filesystem = prepared.filesystem
+          missingExecutable = prepared.missingExecutable
+        }
+        const command = commandArgv[0] as string
+        const script = shellScriptOf(commandArgv)
+        const known = script !== undefined || standardPrograms().has(command)
+        if (!known) {
+          if (missingExecutable !== undefined) {
+            emit('stdout', missingExecutable.stdout)
+            emit('stderr', missingExecutable.stderr)
+            settle(missingExecutable.exitCode)
+          } else {
+            failSpawn(spawnEnoent(program))
+          }
+          return
+        }
+
+        releaseSpawnBusy = options.beginBusy?.()
+        const worker = options.createWorker !== undefined
+          ? options.createWorker((globalThis as { location?: { href?: string } }).location?.href ?? '', { type: 'module' })
+          : new Worker((globalThis as { location: { href: string } }).location.href, { type: 'module' })
+        const fs = filesystem ?? hostFileSystem()
+        const stop = new AbortController()
+        let processSettled = false
+        const finish = (code: number): void => {
+          if (processSettled) return
+          processSettled = true
+          worker.terminate()
+          settle(code)
+        }
+        worker.addEventListener('message', (event: unknown) => {
+          const frame = (event as { data?: Record<string, unknown> }).data
+          if (frame === null || typeof frame !== 'object') return
+          if (frame.t === 'shell-out') {
+            emit(frame.stream as 'stdout' | 'stderr', frame.text as string)
+            return
+          }
+          if (frame.t === 'shell-exit') {
+            finish(frame.code as number)
+            return
+          }
+          if (frame.t === 'py-exec') {
+            const pyFrame = frame as unknown as PyExecFrame
+            void options.runPython({
+              argv: pyFrame.argv,
+              cwd: pyFrame.cwd,
+              env: pyFrame.env,
+              stdin: pyFrame.stdin,
+              policy,
+              signal: stop.signal,
+            }).then((result) => {
+              if (processSettled || stop.signal.aborted) return
+              const reply: PyReplyFrame = {
+                t: 'py-reply', id: pyFrame.id, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr,
+              }
+              worker.postMessage(reply)
+            }, (error: unknown) => {
+              if (processSettled || stop.signal.aborted) return
+              const reply: PyReplyFrame = {
+                t: 'py-reply', id: pyFrame.id, exitCode: 1, stdout: '',
+                stderr: `python3: ${error instanceof Error ? error.message : String(error)}\n`,
+              }
+              worker.postMessage(reply)
+            })
+            return
+          }
+          if (frame.t === 'fs-call') {
+            void serveFilesystemCall(fs, policy, frame.op as FilesystemOperation | 'readBytes' | 'writeBytes', frame.args as readonly unknown[]).then(
+              (value) => { worker.postMessage({ t: 'fs-reply', id: frame.id, value }) },
+              (error: unknown) => {
+                const failure = {
+                  code: (error as { code?: string }).code,
+                  message: error instanceof Error ? error.message : String(error),
+                }
+                worker.postMessage({ t: 'fs-reply', id: frame.id, failure })
+              },
+            )
+          }
+        })
+        worker.addEventListener('error', (event: unknown) => {
+          const message = (event as { message?: string }).message ?? 'unknown error'
+          emit('stderr', `bash: process worker failed: ${message}\n`)
+          finish(1)
+        })
+
+        const start: DshWebShellStartFrame = {
+          t: 'dsh-web:shell-start',
+          script,
+          argv: commandArgv,
+          cwd,
+          env: environmentOf(spawnOptions.env),
+          stdin: child.stdin?.contents() ?? '',
+        }
+        worker.postMessage(start)
+        entry.process = {
+          interrupt: () => {
+            if (processSettled) return
+            releaseBusy()
+            worker.postMessage({ t: 'shell-signal' })
+            stop.abort(new Error('SIGTERM'))
+          },
+          destroy: () => {
+            if (processSettled) return
+            releaseBusy()
+            stop.abort(new Error('SIGKILL'))
+            finish(130)
+          },
+        }
+        if (entry.signal !== undefined) {
+          if (entry.signal === 'SIGKILL') entry.process.destroy()
+          else entry.process.interrupt()
+        }
+      })().catch((error: unknown) => {
+        failSpawn(error instanceof Error ? error : new Error(String(error)))
+      })
+    })
+
+    return child
+  }
+
+  const spawnSync = (program: string, args: readonly string[] = []): WorkerSpawnSyncResult => {
+    const empty = Buffer.alloc(0)
+    const executable = virtualExecutable(program)
+    if (executable !== undefined) {
+      const result = executable.runSync(args)
+      if (result.kind === 'asynchronous') {
+        const error = new Error(`${MODULE}.spawnSync cannot run ${program} in the worker host: commands run asynchronously`)
+        return { pid: -1, status: null, signal: null, stdout: empty, stderr: empty, output: [null, empty, empty], error }
+      }
+      const stdout = Buffer.from(result.stdout)
+      const stderr = Buffer.from(result.stderr)
+      return { pid: -1, status: result.exitCode, signal: null, stdout, stderr, output: [null, stdout, stderr] }
+    }
+    const error = standardPrograms().has(program)
+      ? new Error(`${MODULE}.spawnSync cannot run ${program} in the worker host: commands run asynchronously`)
+      : spawnEnoent(program)
+    return { pid: -1, status: null, signal: null, stdout: empty, stderr: empty, output: [null, empty, empty], error }
+  }
+
+  const execArguments = (
+    execOptions: WorkerSpawnOptions | ExecCallback | undefined,
+    callback: ExecCallback | undefined,
+  ): { options: WorkerSpawnOptions; callback: ExecCallback | undefined } => {
+    if (typeof execOptions === 'function') return { options: {}, callback: execOptions }
+    return { options: execOptions ?? {}, callback }
+  }
+  const execute = (argv: readonly string[], execOptions: WorkerSpawnOptions, callback: ExecCallback | undefined): WorkerChildProcess => {
+    const child = spawn(argv[0] as string, argv.slice(1), { ...execOptions, stdio: 'pipe' })
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', (chunk: unknown) => { stdout += String(chunk) })
+    child.stderr?.on('data', (chunk: unknown) => { stderr += String(chunk) })
+    child.on('error', (error: unknown) => { callback?.(error instanceof Error ? error : new Error(String(error)), stdout, stderr) })
+    child.on('close', (code: unknown) => {
+      const status = typeof code === 'number' ? code : 1
+      callback?.(status === 0 ? null : new Error(`Command failed: ${argv.join(' ')}`), stdout, stderr)
+    })
+    return child
+  }
+  const exec = (command: string, execOptions?: WorkerSpawnOptions | ExecCallback, callback?: ExecCallback): WorkerChildProcess => {
+    const settled = execArguments(execOptions, callback)
+    return execute(['bash', '-c', command], settled.options, settled.callback)
+  }
+  const execFile = (
+    program: string,
+    fileArgs?: readonly string[] | WorkerSpawnOptions | ExecCallback,
+    fileOptions?: WorkerSpawnOptions | ExecCallback,
+    callback?: ExecCallback,
+  ): WorkerChildProcess => {
+    const argv = Array.isArray(fileArgs) ? [program, ...fileArgs as string[]] : [program]
+    const shifted = Array.isArray(fileArgs) ? fileOptions : fileArgs as WorkerSpawnOptions | ExecCallback | undefined
+    const settled = execArguments(shifted, typeof fileOptions === 'function' ? fileOptions : callback)
+    return execute(argv, settled.options, settled.callback)
+  }
+
+  const execSync = notImplementedFail(MODULE, 'execSync') as unknown as typeof import('node:child_process').execSync
+  const execFileSync = notImplementedFail(MODULE, 'execFileSync') as unknown as typeof import('node:child_process').execFileSync
+  const fork = notImplementedFail(MODULE, 'fork') as unknown as typeof import('node:child_process').fork
+  const defaultExport = { spawn, spawnSync, exec, execFile, execSync, execFileSync, fork }
+  return { spawn, spawnSync, exec, execFile, execSync, execFileSync, fork, __esModule: true, default: defaultExport }
+}

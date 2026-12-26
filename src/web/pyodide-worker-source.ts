@@ -1,0 +1,496 @@
+/**
+ * Classic blob-Worker source for the Pyodide sandbox. It is a plain JS string
+ * (no bundler/imports) so the iframe can start it via a blob: URL, bridge
+ * Pyodide's local URLs to the verified blob assets during bootstrap, then
+ * revoke every blob URL and disable all network APIs.
+ */
+
+const PYTHON_RUNNER = String.raw`
+import sys, os, types, traceback, runpy, json, importlib
+
+def __dsh_cleanup_imports():
+    sys.path[:] = list(__dsh_base_sys_path)
+    for name, module in list(sys.modules.items()):
+        if module is None:
+            continue
+        file = getattr(module, '__file__', None)
+        hit = isinstance(file, str) and file.startswith('/dsh/')
+        if not hit:
+            paths = getattr(module, '__path__', None)
+            if paths is not None:
+                try:
+                    for entry in paths:
+                        if isinstance(entry, str) and entry.startswith('/dsh/'):
+                            hit = True
+                            break
+                except BaseException:
+                    pass
+        if hit:
+            sys.modules.pop(name, None)
+    importlib.invalidate_caches()
+
+def __dsh_main():
+    __dsh_cleanup_imports()
+    try:
+        spec = json.loads(__dsh_spec_json)
+        env = json.loads(__dsh_env_json)
+        cwd = __dsh_cwd
+        version = __dsh_version
+        os.environ.clear()
+        os.environ.update({str(k): str(v) for k, v in env.items()})
+        try:
+            os.chdir(cwd)
+        except Exception:
+            pass
+        main_mod = types.ModuleType('__main__')
+        main_mod.__dict__['__builtins__'] = __builtins__
+        main_mod.__dict__['__doc__'] = None
+        main_mod.__dict__['__package__'] = None
+        main_mod.__dict__['__spec__'] = None
+        sys.modules['__main__'] = main_mod
+        sys.executable = 'python3'
+        kind = spec.get('kind')
+        py_args = list(spec.get('pyArgs') or [])
+        if kind == 'version':
+            sys.stdout.write('Python ' + version + '\n')
+            return 0
+        if kind == 'error':
+            sys.stderr.write(str(spec.get('message') or 'python3: invalid arguments') + '\n')
+            return 2
+        try:
+            if kind == 'code':
+                code = spec.get('code') or ''
+                sys.argv = ['-c'] + py_args
+                sys.path.insert(0, '')
+                exec(compile(code, '<string>', 'exec'), main_mod.__dict__)
+                return 0
+            if kind == 'stdin':
+                source = spec.get('source') or ''
+                sys.argv = ['-'] + py_args
+                sys.path.insert(0, '')
+                exec(compile(source, '<stdin>', 'exec'), main_mod.__dict__)
+                return 0
+            if kind == 'script':
+                script = spec.get('script') or ''
+                try:
+                    with open(script, 'rb') as f:
+                        source = f.read()
+                except OSError as exc:
+                    sys.stderr.write("python3: can't open file '" + script + "': [Errno " + str(exc.errno or 2) + "] " + str(exc.strerror or 'No such file or directory') + '\n')
+                    return 2
+                sys.argv = [script] + py_args
+                script_abs = os.path.abspath(script)
+                sys.path.insert(0, os.path.dirname(script_abs) or cwd)
+                exec(compile(source, script_abs, 'exec'), main_mod.__dict__)
+                return 0
+            if kind == 'module':
+                module = spec.get('module') or ''
+                sys.argv = [module] + py_args
+                sys.path.insert(0, '')
+                runpy.run_module(module, run_name='__main__', alter_sys=True)
+                return 0
+            sys.stderr.write('python3: unsupported invocation\n')
+            return 2
+        except SystemExit as exc:
+            code = exc.code
+            if code is None:
+                return 0
+            if isinstance(code, int):
+                return code
+            sys.stderr.write(str(code) + '\n')
+            return 1
+        except BaseException:
+            traceback.print_exc()
+            return 1
+    finally:
+        try:
+            sys.stdout.flush()
+        except BaseException:
+            pass
+        try:
+            sys.stderr.flush()
+        except BaseException:
+            pass
+        __dsh_cleanup_imports()
+
+__dsh_exit_code = __dsh_main()
+`
+
+const WORKER_SOURCE = String.raw`'use strict';
+const PYTHON_RUNNER = __PYTHON_RUNNER_JSON__;
+let pyodide = null;
+let pythonVersion = '';
+let stdout = '';
+let stderr = '';
+let stdoutDecoder = new TextDecoder();
+let stderrDecoder = new TextDecoder();
+let stdinBytes = new Uint8Array(0);
+let stdinOffset = 0;
+let chain = Promise.resolve();
+
+function post(message) { self.postMessage(message); }
+function errorMessage(error) { return error && error.message ? error.message : String(error); }
+function dirname(path) { const i = path.lastIndexOf('/'); return i <= 0 ? '/' : path.slice(0, i); }
+function depth(path) { return path.split('/').filter(Boolean).length; }
+function addAncestors(set, path) {
+  let dir = dirname(path);
+  while (dir && dir !== '/' && dir !== '/dsh') { set.add(dir); dir = dirname(dir); }
+}
+function writeStdout(buffer) {
+  stdout += stdoutDecoder.decode(buffer, { stream: true });
+  return buffer.length;
+}
+function writeStderr(buffer) {
+  stderr += stderrDecoder.decode(buffer, { stream: true });
+  return buffer.length;
+}
+function readStdin(buffer) {
+  if (stdinOffset >= stdinBytes.length) return 0;
+  const count = Math.min(buffer.length, stdinBytes.length - stdinOffset);
+  buffer.set(stdinBytes.subarray(stdinOffset, stdinOffset + count));
+  stdinOffset += count;
+  return count;
+}
+function lockGlobal(name, value) {
+  try {
+    Object.defineProperty(globalThis, name, { value: value, writable: false, configurable: false });
+  } catch (e) {
+    try { globalThis[name] = value; } catch (e2) {}
+  }
+}
+function makeBlobUrl(bytes, type) {
+  return URL.createObjectURL(new Blob([bytes], { type: type }));
+}
+function bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+function parsePythonArgs(argv) {
+  const args = argv.slice(1);
+  let i = 0;
+  let stdinMode = false;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '--') { i++; break; }
+    if (a === '-') { stdinMode = true; i++; break; }
+    if (!a.startsWith('-') || a === '') break;
+    if (a === '-V' || a === '--version' || a === '-VV' || a.startsWith('--version')) {
+      return { kind: 'version', pyArgs: [] };
+    }
+    if (a === '-c') {
+      if (args[i + 1] === undefined) return { kind: 'error', message: 'python3: argument expected for the -c option' };
+      return { kind: 'code', code: args[i + 1], pyArgs: args.slice(i + 2) };
+    }
+    if (a.startsWith('-c') && a.length > 2) {
+      return { kind: 'code', code: a.slice(2), pyArgs: args.slice(i + 1) };
+    }
+    if (a === '-m') {
+      if (args[i + 1] === undefined) return { kind: 'error', message: 'python3: argument expected for the -m option' };
+      return { kind: 'module', module: args[i + 1], pyArgs: args.slice(i + 2) };
+    }
+    if (a.startsWith('-m') && a.length > 2) {
+      return { kind: 'module', module: a.slice(2), pyArgs: args.slice(i + 1) };
+    }
+    if (a === '-W' || a === '-X') {
+      if (args[i + 1] === undefined) return { kind: 'error', message: 'python3: argument expected for the ' + a + ' option' };
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-W') || a.startsWith('-X')) { i++; continue; }
+    if (/^-[uBsSEIOq]+$/.test(a)) { i++; continue; }
+    return { kind: 'error', message: 'python3: unknown option ' + a };
+  }
+  if (stdinMode) return { kind: 'stdin', scriptFromStdin: true, pyArgs: args.slice(i) };
+  if (i >= args.length) return { kind: 'stdin', scriptFromStdin: true, pyArgs: [] };
+  if (args[i] === '-') return { kind: 'stdin', scriptFromStdin: true, pyArgs: args.slice(i + 1) };
+  return { kind: 'script', script: args[i], pyArgs: args.slice(i + 1) };
+}
+
+async function initialize(assets) {
+  let pyodideJsUrl = null;
+  let asmJsUrl = null;
+  let wasmUrl = null;
+  let stdlibUrl = null;
+  const nativeFetch = typeof fetch === 'function' ? fetch.bind(globalThis) : null;
+  try {
+    pyodideJsUrl = makeBlobUrl(assets.pyodideJs, 'text/javascript');
+    asmJsUrl = makeBlobUrl(assets.pyodideAsmJs, 'text/javascript');
+    wasmUrl = makeBlobUrl(assets.pyodideAsmWasm, 'application/wasm');
+    stdlibUrl = makeBlobUrl(assets.pythonStdlibZip, 'application/zip');
+    let booting = true;
+    globalThis.fetch = function sandboxFetch(input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input && input.href ? input.href : input));
+      if (booting && nativeFetch) {
+        if (url === 'https://pyodide.local/pyodide.asm.wasm') return nativeFetch(wasmUrl, init);
+        if (url === 'https://pyodide.local/python_stdlib.zip') return nativeFetch(stdlibUrl, init);
+      }
+      throw new TypeError('Network access is disabled in the Pyodide sandbox');
+    };
+    importScripts(asmJsUrl);
+    importScripts(pyodideJsUrl);
+    const init = globalThis.loadPyodide;
+    if (typeof init !== 'function') throw new Error('Pyodide loadPyodide global is missing');
+    const lockText = new TextDecoder().decode(assets.pyodideLockJson);
+    pyodide = await init({
+      indexURL: 'https://pyodide.local/',
+      packageBaseUrl: 'https://pyodide.local/',
+      lockFileContents: lockText,
+      stdout: function (text) { stdout += text; },
+      stderr: function (text) { stderr += text; },
+      stdin: function () { return null; },
+    });
+    booting = false;
+  } finally {
+    const urls = [pyodideJsUrl, asmJsUrl, wasmUrl, stdlibUrl];
+    for (let i = 0; i < urls.length; i++) {
+      if (urls[i]) { try { URL.revokeObjectURL(urls[i]); } catch (e) {} }
+    }
+  }
+  lockGlobal('fetch', function blockedFetch() { throw new TypeError('Network access is disabled in the Pyodide sandbox'); });
+  lockGlobal('XMLHttpRequest', function BlockedXHR() { throw new TypeError('XMLHttpRequest is disabled in the Pyodide sandbox'); });
+  lockGlobal('WebSocket', function BlockedWebSocket() { throw new TypeError('WebSocket is disabled in the Pyodide sandbox'); });
+  lockGlobal('EventSource', function BlockedEventSource() { throw new TypeError('EventSource is disabled in the Pyodide sandbox'); });
+  lockGlobal('importScripts', function blockedImportScripts() { throw new TypeError('importScripts is disabled in the Pyodide sandbox'); });
+  stdoutDecoder = new TextDecoder();
+  stderrDecoder = new TextDecoder();
+  pyodide.setStdout({ write: writeStdout });
+  pyodide.setStderr({ write: writeStderr });
+  pyodide.setStdin({ read: readStdin });
+  pythonVersion = String(pyodide.runPython("import sys; sys.version.split()[0]"));
+  pyodide.runPython("import sys as __dsh_sys\n__dsh_base_sys_path = list(__dsh_sys.path)");
+}
+
+function linkTmpToDsh(FS) {
+  try {
+    const stat = FS.lstat('/tmp');
+    if (FS.isLink(stat.mode) && FS.readlink('/tmp') === '/dsh/tmp') return;
+    if (FS.isLink(stat.mode)) {
+      FS.unlink('/tmp');
+    } else if (FS.isDir(stat.mode)) {
+      const clearDir = function (path) {
+        let names = [];
+        try { names = FS.readdir(path); } catch (e) { return; }
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i];
+          if (name === '.' || name === '..') continue;
+          const child = path + '/' + name;
+          let childStat;
+          try { childStat = FS.lstat(child); } catch (e) { continue; }
+          if (FS.isDir(childStat.mode)) {
+            clearDir(child);
+            try { FS.rmdir(child); } catch (e) {}
+          } else {
+            try { FS.unlink(child); } catch (e) {}
+          }
+        }
+      };
+      clearDir('/tmp');
+      FS.rmdir('/tmp');
+    } else {
+      FS.unlink('/tmp');
+    }
+  } catch (e) {
+    // /tmp may not exist yet; symlink creation below handles that case.
+  }
+  try {
+    FS.symlink('/dsh/tmp', '/tmp');
+  } catch (e) {
+    // A concurrent/retried link creation may have already succeeded.
+  }
+}
+
+function resetWorkspace(task) {
+  pyodide.runPython("import shutil\nshutil.rmtree('/dsh', ignore_errors=True)");
+  const FS = pyodide.FS;
+  FS.mkdirTree('/dsh/home');
+  FS.mkdirTree('/dsh/tmp');
+  linkTmpToDsh(FS);
+  FS.mkdirTree('/dsh/workspace');
+  FS.mkdirTree(task.cwd || '/dsh');
+  const baseline = new Map();
+  const baselineDirs = new Set(['/dsh', '/dsh/home', '/dsh/tmp', '/dsh/workspace']);
+  if (task.cwd && task.cwd.startsWith('/dsh')) addAncestors(baselineDirs, task.cwd);
+  if (task.cwd && task.cwd.startsWith('/dsh')) baselineDirs.add(task.cwd);
+  const snapshot = Array.isArray(task.snapshot) ? task.snapshot : [];
+  for (let i = 0; i < snapshot.length; i++) {
+    const file = snapshot[i];
+    if (!file || typeof file.path !== 'string' || !file.path.startsWith('/dsh/')) continue;
+    const dir = dirname(file.path);
+    if (dir !== '/') FS.mkdirTree(dir);
+    const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
+    FS.writeFile(file.path, bytes);
+    baseline.set(file.path, bytes.slice());
+    addAncestors(baselineDirs, file.path);
+  }
+  return { baseline: baseline, baselineDirs: baselineDirs, cwd: task.cwd || '/dsh' };
+}
+
+function collectWorkspace() {
+  const FS = pyodide.FS;
+  const files = new Map();
+  const dirs = new Set();
+  function walk(path) {
+    let stat;
+    try { stat = FS.stat(path); } catch (e) { return; }
+    if (FS.isDir(stat.mode)) {
+      if (path !== '/dsh') dirs.add(path);
+      let names = [];
+      try { names = FS.readdir(path); } catch (e) { return; }
+      names.sort();
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        if (name === '.' || name === '..') continue;
+        walk(path === '/' ? '/' + name : path + '/' + name);
+      }
+    } else {
+      try {
+        const data = FS.readFile(path);
+        files.set(path, new Uint8Array(data));
+      } catch (e) {}
+    }
+  }
+  walk('/dsh');
+  return { files: files, dirs: dirs };
+}
+
+function isForbiddenPath(path) {
+  return path === '/dsh/home/.credentials.yaml'
+    || path.indexOf('/dsh/home/.credentials.yaml.') === 0
+    || path === '/dsh/node_modules'
+    || path.indexOf('/dsh/node_modules/') === 0
+    || path === '/dsh/manifest.json';
+}
+function isWritablePath(path, roots) {
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    if (root === '/' || path === root || path.indexOf(root + '/') === 0) return true;
+  }
+  return false;
+}
+
+function diffWorkspace(ctx, task) {
+  const current = collectWorkspace();
+  const roots = Array.isArray(task.writableRoots) ? task.writableRoots : [];
+  const changes = [];
+  const blockedPaths = [];
+  function markBlocked(path) { if (blockedPaths.indexOf(path) === -1) blockedPaths.push(path); }
+  const newDirs = [];
+  current.dirs.forEach(function (dir) { if (!ctx.baselineDirs.has(dir)) newDirs.push(dir); });
+  newDirs.sort(function (a, b) { return depth(a) - depth(b) || a.localeCompare(b); });
+  for (let i = 0; i < newDirs.length; i++) {
+    const dir = newDirs[i];
+    if (dir === '/dsh' || dir === '/dsh/home' || dir === '/dsh/tmp' || dir === '/dsh/workspace') continue;
+    changes.push({ kind: 'mkdir', path: dir });
+    if (isForbiddenPath(dir) || !isWritablePath(dir, roots)) markBlocked(dir);
+  }
+  const writePaths = Array.from(current.files.keys()).sort();
+  for (let i = 0; i < writePaths.length; i++) {
+    const path = writePaths[i];
+    const bytes = current.files.get(path);
+    const previous = ctx.baseline.get(path);
+    if (previous && bytesEqual(previous, bytes)) continue;
+    changes.push({ kind: 'write', path: path, bytes: bytes });
+    if (isForbiddenPath(path) || !isWritablePath(path, roots)) markBlocked(path);
+  }
+  const removedFiles = Array.from(ctx.baseline.keys()).filter(function (path) { return !current.files.has(path); }).sort();
+  for (let i = 0; i < removedFiles.length; i++) {
+    const path = removedFiles[i];
+    changes.push({ kind: 'remove', path: path });
+    if (isForbiddenPath(path) || !isWritablePath(path, roots)) markBlocked(path);
+  }
+  const removedDirs = Array.from(ctx.baselineDirs).filter(function (dir) {
+    return dir !== '/dsh' && dir !== '/dsh/home' && dir !== '/dsh/tmp' && dir !== '/dsh/workspace'
+      && dir !== ctx.cwd && !current.dirs.has(dir);
+  }).sort(function (a, b) { return depth(b) - depth(a) || a.localeCompare(b); });
+  for (let i = 0; i < removedDirs.length; i++) {
+    const dir = removedDirs[i];
+    changes.push({ kind: 'remove', path: dir });
+    if (isForbiddenPath(dir) || !isWritablePath(dir, roots)) markBlocked(dir);
+  }
+  return { changes: changes, blockedPaths: blockedPaths };
+}
+
+async function runTask(task) {
+  stdout = '';
+  stderr = '';
+  stdoutDecoder = new TextDecoder();
+  stderrDecoder = new TextDecoder();
+  stdinBytes = new Uint8Array(0);
+  stdinOffset = 0;
+  if (pyodide === null) throw new Error('Pyodide is not initialized');
+  const action = parsePythonArgs(task.argv || ['python3']);
+  const programStdin = action.kind === 'stdin' ? '' : String(task.stdin || '');
+  stdinBytes = new TextEncoder().encode(programStdin);
+  stdinOffset = 0;
+  const ctx = resetWorkspace(task);
+  const spec = {
+    kind: action.kind,
+    pyArgs: action.pyArgs || [],
+    argv: task.argv || ['python3'],
+  };
+  if (action.kind === 'code') spec.code = action.code;
+  if (action.kind === 'script') spec.script = action.script;
+  if (action.kind === 'module') spec.module = action.module;
+  if (action.kind === 'stdin') spec.source = String(task.stdin || '');
+  if (action.kind === 'error') spec.message = action.message;
+  pyodide.globals.set('__dsh_spec_json', JSON.stringify(spec));
+  pyodide.globals.set('__dsh_env_json', JSON.stringify(task.env || {}));
+  pyodide.globals.set('__dsh_cwd', String(task.cwd || '/dsh'));
+  pyodide.globals.set('__dsh_version', pythonVersion);
+  let exitCode = 1;
+  try {
+    await pyodide.runPythonAsync(PYTHON_RUNNER);
+    const raw = pyodide.globals.get('__dsh_exit_code');
+    exitCode = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(exitCode)) exitCode = 1;
+    try { pyodide.globals.delete('__dsh_exit_code'); } catch (e) {}
+  } catch (error) {
+    stderr += errorMessage(error) + '\n';
+    exitCode = 1;
+  } finally {
+    stdout += stdoutDecoder.decode();
+    stderr += stderrDecoder.decode();
+  }
+  const diff = diffWorkspace(ctx, task);
+  post({
+    t: 'dsh-web:pyodide-done',
+    id: task.id,
+    exitCode: exitCode,
+    stdout: stdout,
+    stderr: stderr,
+    changes: diff.changes,
+    blockedPaths: diff.blockedPaths,
+  });
+}
+
+self.onmessage = function (event) {
+  const message = event.data;
+  if (!message || typeof message !== 'object') return;
+  if (message.t === 'dsh-web:pyodide-init') {
+    chain = chain.then(function () { return initialize(message.assets); }).then(function () {
+      post({ t: 'dsh-web:pyodide-ready' });
+    }, function (error) {
+      post({ t: 'dsh-web:pyodide-init-error', message: errorMessage(error) });
+    });
+    return;
+  }
+  if (message.t === 'dsh-web:pyodide-run') {
+    chain = chain.then(function () { return runTask(message); }).catch(function (error) {
+      post({
+        t: 'dsh-web:pyodide-done',
+        id: message.id,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'python3: ' + errorMessage(error) + '\n',
+        changes: [],
+        blockedPaths: [],
+      });
+    });
+  }
+};
+`
+
+export function buildPyodideWorkerSource(): string {
+  return WORKER_SOURCE.split('__PYTHON_RUNNER_JSON__').join(JSON.stringify(PYTHON_RUNNER))
+}
