@@ -382,16 +382,23 @@ function lastUserText(messages: unknown): string {
   return ''
 }
 
+function lastUserMessage(messages: unknown): { role?: unknown; content?: unknown } | undefined {
+  if (!Array.isArray(messages)) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as { role?: unknown; content?: unknown } | undefined
+    if (message?.role === 'user') return message
+  }
+  return undefined
+}
+
 function hasToolResult(messages: unknown): boolean {
-  if (!Array.isArray(messages) || messages.length === 0) return false
-  const last = messages[messages.length - 1] as { role?: unknown; content?: unknown }
-  if (last?.role !== 'user' || !Array.isArray(last.content)) return false
+  const last = lastUserMessage(messages)
+  if (last === undefined || !Array.isArray(last.content)) return false
   return last.content.some(block => typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'tool_result')
 }
 
 function lastToolResultText(messages: unknown): string {
-  if (!Array.isArray(messages) || messages.length === 0) return ''
-  const last = messages[messages.length - 1] as { content?: unknown }
+  const last = lastUserMessage(messages)
   const content = Array.isArray(last?.content) ? last.content : []
   const parts: string[] = []
   for (const block of content) {
@@ -408,6 +415,21 @@ function lastToolResultText(messages: unknown): string {
     }
   }
   return parts.join('\n')
+}
+
+function lastToolResultImageCount(messages: unknown): number {
+  const last = lastUserMessage(messages)
+  if (last === undefined || !Array.isArray(last.content)) return 0
+  let count = 0
+  for (const block of last.content) {
+    if (typeof block !== 'object' || block === null) continue
+    const entry = block as { type?: unknown; content?: unknown }
+    if (entry.type !== 'tool_result' || !Array.isArray(entry.content)) continue
+    for (const inner of entry.content) {
+      if (typeof inner === 'object' && inner !== null && (inner as { type?: unknown }).type === 'image') count += 1
+    }
+  }
+  return count
 }
 
 function lastAssistantToolName(messages: unknown): string | undefined {
@@ -434,8 +456,51 @@ function planMock(body: unknown): MockPlan {
   const hasWriteTool = tools.some(tool => tool?.name === 'write')
   const hasReadTool = tools.some(tool => tool?.name === 'read')
   const promptText = lastUserText(messages)
+  if (!hasToolResult(messages) && tools.some(tool => tool?.name === 'skill')) {
+    const loadSkill = /load\s+skill:[ \t]*([A-Za-z0-9._-]+)/i.exec(promptText)
+    if (loadSkill !== null) {
+      return {
+        toolUse: {
+          id: 'toolu_mock_skill_1',
+          name: 'skill',
+          input: { name: loadSkill[1] as string },
+        },
+      }
+    }
+  }
+  if (!hasToolResult(messages) && tools.some(tool => tool?.name === 'document_render')) {
+    const renderDoc = /render\s+doc:[ \t]*(\S+)([^\r\n]*)/i.exec(promptText)
+    if (renderDoc !== null) {
+      const input: Record<string, unknown> = { input: renderDoc[1] as string }
+      for (const token of (renderDoc[2] as string).trim().split(/\s+/u)) {
+        if (token.startsWith('pages=')) {
+          const pages = token.slice('pages='.length).split(',').map(value => Number(value))
+            .filter(value => Number.isInteger(value) && value > 0)
+          if (pages.length > 0) input.pages = pages
+        } else if (token.startsWith('dpi=')) {
+          const dpi = Number(token.slice('dpi='.length))
+          if (Number.isFinite(dpi) && dpi > 0) input.dpi = Math.trunc(dpi)
+        }
+      }
+      return {
+        toolUse: {
+          id: 'toolu_mock_document_render_1',
+          name: 'document_render',
+          input,
+        },
+      }
+    }
+  }
   if (hasToolResult(messages)) {
     const toolName = lastAssistantToolName(messages)
+    if (toolName === 'skill') {
+      return { text: `Skill result:\n${lastToolResultText(messages).slice(0, 4000)}` }
+    }
+    if (toolName === 'document_render') {
+      return {
+        text: `Document render result (images=${String(lastToolResultImageCount(messages))}):\n${lastToolResultText(messages).slice(0, 4000)}`,
+      }
+    }
     if (toolName === 'read') {
       return { text: `Read result:\n${lastToolResultText(messages).slice(0, 2000)}` }
     }
@@ -721,7 +786,7 @@ export function applySecurityHeaders(headers: Headers, pathname: string): void {
   } else if (pathname.startsWith('/assets/') && contentType.includes('javascript')) {
     headers.set('Content-Security-Policy', WORKER_CSP)
   }
-  if (pathname.startsWith('/assets/') || pathname.startsWith('/vfs/') || pathname.startsWith('/wasm/') || pathname.startsWith('/pyodide/') || pathname.startsWith('/fonts/')) {
+  if (pathname.startsWith('/assets/') || pathname.startsWith('/vfs/') || pathname.startsWith('/wasm/') || pathname.startsWith('/pyodide/') || pathname.startsWith('/pdfjs/') || pathname.startsWith('/fonts/')) {
     headers.set('Cache-Control', 'public, max-age=31536000, immutable')
   }
 }

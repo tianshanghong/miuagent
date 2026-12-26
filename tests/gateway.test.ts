@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { getMimeType } from 'hono/utils/mime'
 import { HTML_CSP, WORKER_CSP, applySecurityHeaders, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions } from '../src/gateway/app.ts'
 import { QuotaDurableObject, handleCloudflareRequest, type CfEnv } from '../src/gateway/entry-cf.ts'
 import { DatabaseSync } from 'node:sqlite'
@@ -720,6 +721,18 @@ describe('gateway configuration fail-closed checks', () => {
     const htmlWithCharset = new Headers({ 'content-type': 'text/html; charset=iso-8859-1' })
     applySecurityHeaders(htmlWithCharset, '/zh')
     expect(htmlWithCharset.get('content-type')).toBe('text/html; charset=iso-8859-1')
+
+    const pdfWorkerMime = getMimeType('pdf.worker.abcdef123456.mjs') ?? ''
+    expect(pdfWorkerMime).toContain('javascript')
+    const pdfWorkerHeaders = new Headers({ 'content-type': pdfWorkerMime })
+    applySecurityHeaders(pdfWorkerHeaders, '/pdfjs/pdf.worker.abcdef123456.mjs')
+    expect(pdfWorkerHeaders.get('content-type')).toContain('javascript')
+    expect(pdfWorkerHeaders.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(pdfWorkerHeaders.get('content-security-policy')).toBeNull()
+    const cmapHeaders = new Headers({ 'content-type': 'application/octet-stream' })
+    applySecurityHeaders(cmapHeaders, '/pdfjs/cmaps/UniGB-UCS2-H.bcmap')
+    expect(cmapHeaders.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(cmapHeaders.get('content-security-policy')).toBeNull()
 
     const { app } = makeApp()
     const response = await app.request('http://localhost/wasm/sqlite3.test.wasm')

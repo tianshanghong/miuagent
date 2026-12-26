@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
-import { PYODIDE_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
+import { PDFJS_INTEGRITY, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
 
 const BASE_URL = process.env.E2E_PORT === undefined
   ? 'http://127.0.0.1:8791'
@@ -58,8 +58,56 @@ async function sendMessage(target: Page, text: string): Promise<void> {
   const composer = target.locator('[data-composer-input="true"]')
   await composer.click()
   await composer.fill(text)
+  const send = target.getByRole('button', { name: 'Send message' })
+  await expect(send).toBeEnabled({ timeout: 15_000 })
   await target.waitForTimeout(150)
-  await target.getByRole('button', { name: 'Send message' }).click()
+  await send.click()
+}
+
+async function runPythonSource(target: Page, source: string, expected?: string | RegExp): Promise<string> {
+  const encoded = Buffer.from(source, 'utf8').toString('base64')
+  const results = target.getByText('Bash result:', { exact: false })
+  const before = await results.count()
+  await sendMessage(target, `run bash: echo ${encoded} | base64 -d > /dsh/tmp/e2e_step.py; python3 /dsh/tmp/e2e_step.py`)
+  await expect.poll(() => results.count(), { timeout: 120_000 }).toBeGreaterThan(before)
+  const reply = results.last()
+  if (expected !== undefined) await expect(reply).toContainText(expected, { timeout: 120_000 })
+  return await reply.innerText()
+}
+
+function buildMinimalTwoPagePdf(): Uint8Array {
+  const encoder = new TextEncoder()
+  const chunks: Uint8Array[] = []
+  let length = 0
+  const add = (text: string): void => {
+    const bytes = encoder.encode(text)
+    chunks.push(bytes)
+    length += bytes.byteLength
+  }
+  add('%PDF-1.4\n')
+  const offsets: number[] = [0]
+  const object = (id: number, body: string): void => {
+    offsets[id] = length
+    add(`${String(id)} 0 obj\n${body}\nendobj\n`)
+  }
+  object(1, '<< /Type /Catalog /Pages 2 0 R >>')
+  object(2, '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>')
+  object(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>')
+  object(4, '<< /Length 37 >>\nstream\nBT /F1 18 Tf 40 100 Td (Page 1) Tj ET\nendstream')
+  object(5, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>')
+  object(6, '<< /Length 37 >>\nstream\nBT /F1 18 Tf 40 100 Td (Page 2) Tj ET\nendstream')
+  object(7, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+  const xrefOffset = length
+  add(`xref\n0 8\n0000000000 65535 f \n`)
+  for (let id = 1; id <= 7; id++) add(`${String(offsets[id] as number).padStart(10, '0')} 00000 n \n`)
+  add(`trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${String(xrefOffset)}\n%%EOF\n`)
+  const out = new Uint8Array(length)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 async function readOpfs(target: Page): Promise<Array<{ path: string; size: number; text: string; bytes: number[] }>> {
@@ -1789,6 +1837,221 @@ test('16. Settings Data management exports and restores a local full backup whil
   } finally {
     await backupContext.close()
     rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero stdlib network, and fetch lock', async ({ browser }) => {
+  test.setTimeout(300_000)
+  const wheelContext = await browser.newContext()
+  const wheelPage = await wheelContext.newPage()
+  const errors: string[] = []
+  const external: string[] = []
+  const wheelRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
+  wheelPage.on('pageerror', error => { errors.push(error.message) })
+  wheelPage.on('request', request => {
+    const url = request.url()
+    if (url.includes('/pyodide/wheels/')) wheelRequests.push({ url })
+    if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) external.push(url)
+  })
+  wheelPage.on('response', response => {
+    if (!response.url().includes('/pyodide/wheels/')) return
+    const entry = wheelRequests.find(item => item.url === response.url() && item.status === undefined)
+    if (entry !== undefined) {
+      entry.status = response.status()
+      entry.cacheControl = response.headers()['cache-control']
+    }
+  })
+  try {
+    await bootAutoWorkspace(wheelPage)
+    expect(wheelRequests).toHaveLength(0)
+
+    const stdlibText = await runPythonSource(wheelPage, 'print(1+1)', /Bash result:\s*2\b/u)
+    expect(stdlibText).not.toContain('Loading')
+    expect(stdlibText).toMatch(/Bash result:\s*2\b/u)
+    expect(wheelRequests).toHaveLength(0)
+
+    const tzText = await runPythonSource(wheelPage, [
+      'from zoneinfo import ZoneInfo',
+      'from datetime import datetime',
+      "print(datetime(2026, 1, 15, 12, tzinfo=ZoneInfo('America/New_York')).strftime('%Z'))",
+    ].join('\n'), 'EST')
+    expect(tzText).toContain('EST')
+    await expect.poll(() => wheelRequests.length).toBe(1)
+    expect(wheelRequests[0]?.url).toContain('tzdata-2025.3-py2.py3-none-any.whl')
+
+    const sqliteBs4Text = await runPythonSource(wheelPage, [
+      'import sqlite3',
+      "c = sqlite3.connect(':memory:')",
+      "c.execute('create table t(x)')",
+      "c.execute('insert into t values (42)')",
+      "print(c.execute('select x from t').fetchone()[0])",
+      'from bs4 import BeautifulSoup',
+      "print(BeautifulSoup('<p>OK</p>', 'html.parser').p.text)",
+    ].join('\n'), 'OK')
+    expect(sqliteBs4Text).toContain('42')
+    expect(sqliteBs4Text).toContain('OK')
+    const afterBs4 = wheelRequests.map(item => item.url)
+    expect(afterBs4.some(url => url.includes('sqlite3-1.0.0'))).toBe(true)
+    expect(afterBs4.some(url => url.includes('beautifulsoup4-4.13.3'))).toBe(true)
+    expect(afterBs4.some(url => url.includes('soupsieve-2.6'))).toBe(true)
+    expect(afterBs4.some(url => url.includes('typing_extensions-4.15.0'))).toBe(true)
+    expect(afterBs4.some(url => url.includes('lxml-6.0.2'))).toBe(false)
+
+    const pandasText = await runPythonSource(wheelPage, [
+      'import pandas as pd',
+      "df = pd.DataFrame({'a': [1, 2]})",
+      "path = 'e2e.xlsx'",
+      'df.to_excel(path, index=False)',
+      "print(pd.read_excel(path)['a'].sum())",
+      "print(pd.Timestamp('2026-01-01', tz='America/New_York').tzinfo.zone)",
+    ].join('\n'), 'America/New_York')
+    expect(pandasText).toContain('3')
+    expect(pandasText).toContain('America/New_York')
+
+    const plotText = await runPythonSource(wheelPage, [
+      'import matplotlib',
+      "matplotlib.use('Agg')",
+      'import matplotlib.pyplot as plt',
+      'plt.plot([1, 2], [3, 4])',
+      "plt.savefig('chart.png')",
+      "import os",
+      "dirty = [os.path.join(r, f) for r, _d, fs in os.walk('/dsh/tmp') for f in fs if 'matplotlib' in f or 'fontlist' in f]",
+      "print('TMP_DIRTY', dirty)",
+      "print('CHART_OK')",
+    ].join('\n'), 'CHART_OK')
+    expect(plotText).toContain('CHART_OK')
+    expect(plotText).toContain('TMP_DIRTY []')
+    expect(plotText).not.toContain('permission denied')
+
+    const docsText = await runPythonSource(wheelPage, [
+      'from docx import Document',
+      "d = Document(); d.add_paragraph('DOCX_OK'); d.save('e2e.docx')",
+      "print(Document('e2e.docx').paragraphs[0].text)",
+      'from pptx import Presentation',
+      'p = Presentation(); slide = p.slides.add_slide(p.slide_layouts[6])',
+      "box = slide.shapes.add_textbox(0, 0, 1000000, 1000000); box.text_frame.text = 'PPTX_OK'",
+      "p.save('e2e.pptx')",
+      "print(Presentation('e2e.pptx').slides[0].shapes[0].text_frame.text)",
+      'from pypdf import PdfWriter, PdfReader',
+      'w = PdfWriter(); w.add_blank_page(width=200, height=200); w.write("e2e-pypdf.pdf")',
+      "print(len(PdfReader('e2e-pypdf.pdf').pages))",
+    ].join('\n'), 'PPTX_OK')
+    expect(docsText).toContain('DOCX_OK')
+    expect(docsText).toContain('PPTX_OK')
+    expect(docsText).toContain('1')
+    expect(docsText).not.toContain('permission denied')
+
+    const miscText = await runPythonSource(wheelPage, [
+      'import lzma',
+      "print(lzma.decompress(lzma.compress(b'LZMA_OK')).decode())",
+      'import yaml',
+      "print(yaml.safe_load('a: 1')['a'])",
+      'from jinja2 import Template',
+      "print(Template('Hello {{ name }}').render(name='JINJA_OK'))",
+      'import tabulate',
+      "print(tabulate.tabulate([[1, 2]], headers=['a', 'b']).splitlines()[0])",
+      'import markdown',
+      "print(markdown.markdown('# MD_OK').replace('<', '[').replace('>', ']'))",
+    ].join('\n'), 'MD_OK')
+    expect(miscText).toContain('LZMA_OK')
+    expect(miscText).toContain('JINJA_OK')
+    expect(miscText).toContain('MD_OK')
+
+    const fetchText = await runPythonSource(wheelPage, [
+      'import js',
+      'try:',
+      "    js.fetch('https://example.com')",
+      "    print('FETCH_OPEN')",
+      'except BaseException:',
+      "    print('FETCH_BLOCKED')",
+    ].join('\n'), 'FETCH_BLOCKED')
+    expect(fetchText).toContain('FETCH_BLOCKED')
+
+    await expect.poll(() => wheelRequests.length, { timeout: 30_000 }).toBe(32)
+    const expectedWheels = Object.keys(PYODIDE_WHEELS_INTEGRITY).map(key => `${BASE_URL}/pyodide/${key}`)
+    expect(new Set(wheelRequests.map(item => item.url))).toEqual(new Set(expectedWheels))
+    for (const request of wheelRequests) {
+      expect(request.status, request.url).toBe(200)
+      expect(request.cacheControl, request.url).toBe('public, max-age=31536000, immutable')
+    }
+    await expect.poll(async () => {
+      const files = await readOpfs(wheelPage)
+      return files.some(file => file.path === 'workspace/deepseek-harness/default-workspace/chart.png')
+    }, { timeout: 20_000 }).toBe(true)
+    const files = await readOpfs(wheelPage)
+    const chart = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/chart.png')
+    expect(chart?.bytes.slice(0, 8)).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    expect(files.some(file => file.path.includes('matplotlib') || file.path.includes('fontlist'))).toBe(false)
+    expect(external).toEqual([])
+    expect(errors).toEqual([])
+  } finally {
+    await wheelContext.close()
+  }
+})
+
+test('18. real PDF document_render resolves office skill, lazily loads same-origin PDF.js worker, composes pages, and reports broken PDFs', async ({ browser }) => {
+  test.setTimeout(240_000)
+  const pdfContext = await browser.newContext()
+  const pdfPage = await pdfContext.newPage()
+  const errors: string[] = []
+  const external: string[] = []
+  const pdfRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
+  pdfPage.on('pageerror', error => { errors.push(error.message) })
+  pdfPage.on('request', request => {
+    const url = request.url()
+    if (url.includes('/pdfjs/')) pdfRequests.push({ url })
+    if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) external.push(url)
+  })
+  pdfPage.on('response', response => {
+    if (!response.url().includes('/pdfjs/')) return
+    const entry = pdfRequests.find(item => item.url === response.url() && item.status === undefined)
+    if (entry !== undefined) {
+      entry.status = response.status()
+      entry.cacheControl = response.headers()['cache-control']
+    }
+  })
+  try {
+    await bootAutoWorkspace(pdfPage)
+    expect(pdfRequests).toHaveLength(0)
+
+    const goodB64 = Buffer.from(buildMinimalTwoPagePdf()).toString('base64')
+    const brokenB64 = Buffer.from('not a pdf document').toString('base64')
+    const written = await runPythonSource(pdfPage, [
+      'import base64',
+      `open('sample.pdf', 'wb').write(base64.b64decode('${goodB64}'))`,
+      `open('broken.pdf', 'wb').write(base64.b64decode('${brokenB64}'))`,
+      "print('PDF_WRITTEN')",
+    ].join('\n'), 'PDF_WRITTEN')
+    expect(written).toContain('PDF_WRITTEN')
+    expect(written).not.toContain('permission denied')
+
+    await sendMessage(pdfPage, 'load skill: office')
+    await expect(pdfPage.getByText('Skill result:', { exact: false }).last())
+      .toBeVisible({ timeout: 120_000 })
+
+    await sendMessage(pdfPage, `render doc: ${DEFAULT_WORKSPACE}/sample.pdf pages=1,2 dpi=144`)
+    const rendered = pdfPage.getByText('Document render result (images=2):', { exact: false }).last()
+    await expect(rendered).toBeVisible({ timeout: 120_000 })
+    const renderedText = await rendered.innerText()
+    expect(renderedText).toContain(`Rendered 2 images of ${DEFAULT_WORKSPACE}/sample.pdf (2 in the document) at 144 DPI with poppler.`)
+    await expect.poll(() => pdfRequests.some(item => item.url === `${BASE_URL}/pdfjs/${PDFJS_INTEGRITY.workerFile}`)).toBe(true)
+    const workerRequest = pdfRequests.find(item => item.url === `${BASE_URL}/pdfjs/${PDFJS_INTEGRITY.workerFile}`)
+    expect(workerRequest?.status).toBe(200)
+    expect(workerRequest?.cacheControl).toBe('public, max-age=31536000, immutable')
+    const workerHead = await fetch(`${BASE_URL}/pdfjs/${PDFJS_INTEGRITY.workerFile}`, { method: 'HEAD' })
+    expect(workerHead.headers.get('content-type')).toContain('javascript')
+    expect(workerHead.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+
+    await sendMessage(pdfPage, `render doc: ${DEFAULT_WORKSPACE}/broken.pdf`)
+    const broken = pdfPage.getByText('Document render result (images=0):', { exact: false }).last()
+    await expect(broken).toBeVisible({ timeout: 120_000 })
+    const brokenText = await broken.innerText()
+    expect(brokenText).toMatch(/Poppler could not open the PDF|cannot render|invalid-document|OFFICE_INVALID_DOCUMENT/i)
+    expect(pdfRequests.some(item => item.url === `${BASE_URL}/pdfjs/${PDFJS_INTEGRITY.workerFile}`)).toBe(true)
+    expect(external).toEqual([])
+    expect(errors).toEqual([])
+  } finally {
+    await pdfContext.close()
   }
 })
 

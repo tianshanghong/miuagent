@@ -9,6 +9,15 @@ const PYTHON_RUNNER = String.raw`
 import sys, os, types, traceback, runpy, json, importlib
 
 def __dsh_cleanup_imports():
+    try:
+        __dsh_plt = sys.modules.get('matplotlib.pyplot')
+        if __dsh_plt is not None:
+            try:
+                __dsh_plt.close('all')
+            except BaseException:
+                pass
+    except BaseException:
+        pass
     sys.path[:] = list(__dsh_base_sys_path)
     for name, module in list(sys.modules.items()):
         if module is None:
@@ -116,8 +125,35 @@ def __dsh_main():
 __dsh_exit_code = __dsh_main()
 `
 
+const PYTHON_PREFLIGHT = String.raw`
+import ast as __dsh_ast, json as __dsh_json
+
+def __dsh_scan_imports(sources_json):
+    sources = __dsh_json.loads(sources_json)
+    out = []
+    seen = set()
+    for source in sources:
+        try:
+            tree = __dsh_ast.parse(source)
+        except BaseException:
+            continue
+        for node in __dsh_ast.walk(tree):
+            names = []
+            if isinstance(node, __dsh_ast.Import):
+                names = [alias.name.split('.')[0] for alias in node.names]
+            elif isinstance(node, __dsh_ast.ImportFrom):
+                if node.level == 0 and node.module:
+                    names = [node.module.split('.')[0]]
+            for name in names:
+                if name and name not in seen:
+                    seen.add(name)
+                    out.append(name)
+    return __dsh_json.dumps(out)
+`
+
 const WORKER_SOURCE = String.raw`'use strict';
 const PYTHON_RUNNER = __PYTHON_RUNNER_JSON__;
+const PYTHON_PREFLIGHT = __PYTHON_PREFLIGHT_JSON__;
 let pyodide = null;
 let pythonVersion = '';
 let stdout = '';
@@ -127,6 +163,12 @@ let stderrDecoder = new TextDecoder();
 let stdinBytes = new Uint8Array(0);
 let stdinOffset = 0;
 let chain = Promise.resolve();
+let wheelFetchAllowed = false;
+const pendingWheelBytes = new Map();
+let lockPackages = null;
+let importToPkg = new Map();
+let wheelReqSeq = 0;
+const pendingWheelWaiters = new Map();
 
 function post(message) { self.postMessage(message); }
 function errorMessage(error) { return error && error.message ? error.message : String(error); }
@@ -157,6 +199,24 @@ function lockGlobal(name, value) {
   } catch (e) {
     try { globalThis[name] = value; } catch (e2) {}
   }
+}
+function requestUrl(input) {
+  return typeof input === 'string' ? input : (input && input.url ? input.url : String(input && input.href ? input.href : input));
+}
+function lockedSandboxFetch(input) {
+  const url = requestUrl(input);
+  if (wheelFetchAllowed && pendingWheelBytes.has(url)) {
+    return Promise.resolve(new Response(pendingWheelBytes.get(url).slice(), {
+      status: 200,
+      headers: { 'Content-Type': 'application/octet-stream' },
+    }));
+  }
+  // Python's synchronous JS bridge observes a throw at the call boundary;
+  // Promise-based JS callers still receive a rejected promise.
+  if (typeof input !== 'string') {
+    return Promise.reject(new TypeError('Network access is disabled in the Pyodide sandbox'));
+  }
+  throw new TypeError('Network access is disabled in the Pyodide sandbox');
 }
 function bytesEqual(a, b) {
   if (a.length !== b.length) return false;
@@ -209,13 +269,24 @@ async function initialize(assets) {
   const stdlibBytes = new Uint8Array(assets.pythonStdlibZip);
   const asmJsSource = new TextDecoder().decode(new Uint8Array(assets.pyodideAsmJs));
   const pyodideJsSource = new TextDecoder().decode(new Uint8Array(assets.pyodideJs));
+  const lockText = new TextDecoder().decode(assets.pyodideLockJson);
+  const parsedLock = JSON.parse(lockText);
+  lockPackages = parsedLock && parsedLock.packages ? parsedLock.packages : {};
+  importToPkg = new Map();
+  Object.keys(lockPackages).forEach(function (pkgName) {
+    const entry = lockPackages[pkgName] || {};
+    const imports = Array.isArray(entry.imports) ? entry.imports : [];
+    for (let i = 0; i < imports.length; i++) {
+      if (!importToPkg.has(imports[i])) importToPkg.set(imports[i], pkgName);
+    }
+  });
   const nativeInstantiateStreaming = typeof WebAssembly !== 'undefined' && typeof WebAssembly.instantiateStreaming === 'function'
     ? WebAssembly.instantiateStreaming.bind(WebAssembly)
     : null;
   let booting = true;
   try {
     globalThis.fetch = function sandboxFetch(input) {
-      const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input && input.href ? input.href : input));
+      const url = requestUrl(input);
       if (booting) {
         if (url === 'https://pyodide.local/pyodide.asm.wasm') {
           return Promise.resolve(new Response(wasmBytes.slice(), { status: 200, headers: { 'Content-Type': 'application/wasm' } }));
@@ -224,6 +295,7 @@ async function initialize(assets) {
           return Promise.resolve(new Response(stdlibBytes.slice(), { status: 200, headers: { 'Content-Type': 'application/zip' } }));
         }
       }
+      if (wheelFetchAllowed && pendingWheelBytes.has(url)) return lockedSandboxFetch(input);
       return Promise.reject(new TypeError('Network access is disabled in the Pyodide sandbox'));
     };
     if (nativeInstantiateStreaming) {
@@ -243,7 +315,6 @@ async function initialize(assets) {
     (0, eval)(pyodideJsSource);
     const init = globalThis.loadPyodide;
     if (typeof init !== 'function') throw new Error('Pyodide loadPyodide global is missing');
-    const lockText = new TextDecoder().decode(assets.pyodideLockJson);
     pyodide = await init({
       indexURL: 'https://pyodide.local/',
       packageBaseUrl: 'https://pyodide.local/',
@@ -252,13 +323,14 @@ async function initialize(assets) {
       stderr: function (text) { stderr += text; },
       stdin: function () { return null; },
     });
+    pyodide.FS.mkdirTree('/home/pyodide/.config/matplotlib');
   } finally {
     booting = false;
     if (nativeInstantiateStreaming) {
       WebAssembly.instantiateStreaming = nativeInstantiateStreaming;
     }
   }
-  lockGlobal('fetch', function blockedFetch() { throw new TypeError('Network access is disabled in the Pyodide sandbox'); });
+  lockGlobal('fetch', lockedSandboxFetch);
   lockGlobal('XMLHttpRequest', function BlockedXHR() { throw new TypeError('XMLHttpRequest is disabled in the Pyodide sandbox'); });
   lockGlobal('WebSocket', function BlockedWebSocket() { throw new TypeError('WebSocket is disabled in the Pyodide sandbox'); });
   lockGlobal('EventSource', function BlockedEventSource() { throw new TypeError('EventSource is disabled in the Pyodide sandbox'); });
@@ -270,6 +342,7 @@ async function initialize(assets) {
   pyodide.setStdin({ read: readStdin });
   pythonVersion = String(pyodide.runPython("import sys; sys.version.split()[0]"));
   pyodide.runPython("import sys as __dsh_sys\n__dsh_base_sys_path = list(__dsh_sys.path)");
+  pyodide.runPython(PYTHON_PREFLIGHT);
 }
 
 function linkTmpToDsh(FS) {
@@ -422,6 +495,184 @@ function diffWorkspace(ctx, task) {
   return { changes: changes, blockedPaths: blockedPaths };
 }
 
+function normalizeWorkerPath(path) {
+  const parts = String(path).split('/');
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const segment = parts[i];
+    if (!segment || segment === '.') continue;
+    if (segment === '..') out.pop();
+    else out.push(segment);
+  }
+  return '/' + out.join('/');
+}
+
+function resolveWorkerPath(cwd, path) {
+  if (String(path).startsWith('/')) return normalizeWorkerPath(path);
+  return normalizeWorkerPath(String(cwd).replace(/\/+$/, '') + '/' + String(path));
+}
+
+function collectPreflightSources(action, task) {
+  const snapshot = Array.isArray(task.snapshot) ? task.snapshot : [];
+  const cwd = normalizeWorkerPath(task.cwd || '/dsh');
+  const snapshotByPath = new Map();
+  for (let i = 0; i < snapshot.length; i++) {
+    const file = snapshot[i];
+    if (file && typeof file.path === 'string' && file.bytes) {
+      snapshotByPath.set(normalizeWorkerPath(file.path), file.bytes);
+    }
+  }
+  const sources = [];
+  let totalBytes = 0;
+  const entryPaths = new Set();
+  const encoder = new TextEncoder();
+  function addUnbounded(text) {
+    if (typeof text !== 'string' || text.length === 0) return;
+    sources.push(text);
+    totalBytes += encoder.encode(text).byteLength;
+  }
+  if (action.kind === 'code') addUnbounded(action.code || '');
+  else if (action.kind === 'stdin') addUnbounded(String(task.stdin || ''));
+  else if (action.kind === 'script') {
+    let resolved = resolveWorkerPath(cwd, action.script || '');
+    if (resolved === '/tmp') resolved = '/dsh/tmp';
+    else if (resolved.indexOf('/tmp/') === 0) resolved = '/dsh/tmp' + resolved.slice('/tmp'.length);
+    entryPaths.add(resolved);
+    const bytes = snapshotByPath.get(resolved);
+    if (bytes) addUnbounded(new TextDecoder().decode(bytes));
+  } else if (action.kind === 'module') {
+    const top = String(action.module || '').split('.')[0];
+    if (top) addUnbounded('import ' + top);
+  }
+  const candidates = [];
+  snapshot.forEach(function (file) {
+    if (!file || typeof file.path !== 'string' || !file.path.endsWith('.py') || !file.bytes) return;
+    const path = normalizeWorkerPath(file.path);
+    if (entryPaths.has(path)) return;
+    const underCwd = cwd === '/' ? path.indexOf('/') === 0 : (path === cwd || path.indexOf(cwd + '/') === 0);
+    candidates.push({ priority: underCwd ? 2 : 3, path: path, bytes: file.bytes });
+  });
+  candidates.sort(function (left, right) {
+    return left.priority - right.priority || left.path.localeCompare(right.path);
+  });
+  const decoder = new TextDecoder();
+  const seenPaths = new Set(entryPaths);
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (seenPaths.has(candidate.path)) continue;
+    const length = candidate.bytes.byteLength || 0;
+    if (sources.length >= 64 || totalBytes + length > 2 * 1024 * 1024) continue;
+    seenPaths.add(candidate.path);
+    const text = decoder.decode(candidate.bytes);
+    if (!text) continue;
+    sources.push(text);
+    totalBytes += encoder.encode(text).byteLength;
+  }
+  return { sources: sources, joined: sources.join('\n') };
+}
+
+function scanPreflightImports(sources) {
+  pyodide.globals.set('__dsh_sources_json', JSON.stringify(sources));
+  try {
+    const raw = pyodide.runPython('__dsh_scan_imports(__dsh_sources_json)');
+    try {
+      const parsed = JSON.parse(String(raw));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  } finally {
+    try { pyodide.globals.delete('__dsh_sources_json'); } catch (e) {}
+  }
+}
+
+function resolveNeededPackages(imports) {
+  if (!lockPackages) return [];
+  const needed = [];
+  const seen = new Set();
+  const queue = [];
+  for (let i = 0; i < imports.length; i++) {
+    const pkg = importToPkg.get(imports[i]);
+    if (pkg && Object.prototype.hasOwnProperty.call(lockPackages, pkg) && !seen.has(pkg)) {
+      seen.add(pkg);
+      queue.push(pkg);
+    }
+  }
+  while (queue.length > 0) {
+    const pkg = queue.shift();
+    const loaded = pyodide.loadedPackages && Object.prototype.hasOwnProperty.call(pyodide.loadedPackages, pkg);
+    if (!loaded) needed.push(pkg);
+    const entry = lockPackages[pkg];
+    const deps = entry && Array.isArray(entry.depends) ? entry.depends : [];
+    for (let i = 0; i < deps.length; i++) {
+      const dep = deps[i];
+      if (Object.prototype.hasOwnProperty.call(lockPackages, dep) && !seen.has(dep)) {
+        seen.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+  return needed;
+}
+
+function requestWheelFiles(files) {
+  wheelReqSeq += 1;
+  const reqId = wheelReqSeq;
+  return new Promise(function (resolve, reject) {
+    pendingWheelWaiters.set(reqId, { resolve: resolve, reject: reject });
+    post({ t: 'dsh-web:pyodide-request-wheels', reqId: reqId, files: files });
+  });
+}
+
+async function loadNeededPackages(needed) {
+  const files = [];
+  for (let i = 0; i < needed.length; i++) {
+    const entry = lockPackages[needed[i]];
+    if (!entry || typeof entry.file_name !== 'string') {
+      throw new Error('Pyodide lock entry missing for ' + needed[i]);
+    }
+    if (files.indexOf(entry.file_name) === -1) files.push(entry.file_name);
+  }
+  if (files.length === 0) return;
+  const reply = await requestWheelFiles(files);
+  if (!reply || reply.t === 'dsh-web:pyodide-wheels-error') {
+    throw new Error(reply && reply.message ? reply.message : 'Pyodide wheel request failed');
+  }
+  const wheels = reply.wheels || {};
+  pendingWheelBytes.clear();
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const buffer = wheels[file];
+    if (!(buffer instanceof ArrayBuffer)) {
+      pendingWheelBytes.clear();
+      throw new Error('Missing Pyodide wheel bytes for ' + file);
+    }
+    pendingWheelBytes.set('https://pyodide.local/' + file, new Uint8Array(buffer));
+  }
+  wheelFetchAllowed = true;
+  try {
+    await pyodide.loadPackage(needed, {
+      checkIntegrity: false,
+      messageCallback: function () {},
+      errorCallback: function () {},
+    });
+  } finally {
+    wheelFetchAllowed = false;
+    pendingWheelBytes.clear();
+  }
+}
+
+async function preflightPackages(action, task) {
+  const collected = collectPreflightSources(action, task);
+  if (collected.sources.length === 0) return;
+  const imports = scanPreflightImports(collected.sources);
+  if (imports.indexOf('bs4') !== -1 && /['"](?:lxml|xml)['"]/u.test(collected.joined)) {
+    imports.push('lxml');
+  }
+  const needed = resolveNeededPackages(imports);
+  if (needed.length > 0) await loadNeededPackages(needed);
+}
+
 async function runTask(task) {
   stdout = '';
   stderr = '';
@@ -435,6 +686,22 @@ async function runTask(task) {
   stdinBytes = new TextEncoder().encode(programStdin);
   stdinOffset = 0;
   const ctx = resetWorkspace(task);
+  try {
+    await preflightPackages(action, task);
+  } catch (error) {
+    stderr += 'python3: ' + errorMessage(error) + '\n';
+    const failedDiff = diffWorkspace(ctx, task);
+    post({
+      t: 'dsh-web:pyodide-done',
+      id: task.id,
+      exitCode: 1,
+      stdout: stdout,
+      stderr: stderr,
+      changes: failedDiff.changes,
+      blockedPaths: failedDiff.blockedPaths,
+    });
+    return;
+  }
   const spec = {
     kind: action.kind,
     pyArgs: action.pyArgs || [],
@@ -478,6 +745,14 @@ async function runTask(task) {
 self.onmessage = function (event) {
   const message = event.data;
   if (!message || typeof message !== 'object') return;
+  if (message.t === 'dsh-web:pyodide-wheels' || message.t === 'dsh-web:pyodide-wheels-error') {
+    const waiter = pendingWheelWaiters.get(message.reqId);
+    if (waiter) {
+      pendingWheelWaiters.delete(message.reqId);
+      waiter.resolve(message);
+    }
+    return;
+  }
   if (message.t === 'dsh-web:pyodide-init') {
     chain = chain.then(function () { return initialize(message.assets); }).then(function () {
       post({ t: 'dsh-web:pyodide-ready' });
@@ -503,5 +778,7 @@ self.onmessage = function (event) {
 `
 
 export function buildPyodideWorkerSource(): string {
-  return WORKER_SOURCE.split('__PYTHON_RUNNER_JSON__').join(JSON.stringify(PYTHON_RUNNER))
+  return WORKER_SOURCE
+    .split('__PYTHON_RUNNER_JSON__').join(JSON.stringify(PYTHON_RUNNER))
+    .split('__PYTHON_PREFLIGHT_JSON__').join(JSON.stringify(PYTHON_PREFLIGHT))
 }

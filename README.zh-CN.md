@@ -19,7 +19,8 @@ miuAgent 去掉了本地 Agent 运行时的安装与部署门槛，同时保留�
 
 - **打开网址即可开始：** 不需要安装器、不需要账号，也不需要单独启动 Agent 后端进程。
 - **工作区留在本机：** 会话、工作区与设置都保存在 OPFS 中，备份通过显式的 `.tar.gz` 文件完成。
-- **浏览器里的真实工具链：** Worker Shell、双层沙盒 Python 3.13、图片读取能力以及浏览器侧管理的 MCP 连接。
+- **浏览器里的真实工具链：** Worker Shell、双层沙盒 Python 3.13（32 个锁定离线 wheel 按 import 需求懒加载）、图片读取能力以及浏览器侧管理的 MCP 连接。
+- **浏览器原生 PDF 渲染（V2.5）：** `document_render` 通过虚拟 `pdfinfo` / `pdftoppm` 桥接同源懒加载的 PDF.js，可直接视觉渲染多页与 CJK PDF——无外部 CDN、无原生 Poppler 二进制、首屏不加载任何 PDF.js 代码。
 - **跨浏览器与设备可迁移：** 通过 Local backup 导出/恢复即可在更换浏览器或设备时迁移会话与文件。
 
 | 能力 | miuAgent (Browser-Local) | `npx @deepseek-ai/dsh web`（本地 Node.js） | Cloud VM / VPS |
@@ -37,7 +38,7 @@ miuAgent 将信任边界明确分开：用户数据以浏览器本地存储为�
 
 - **私有 IndexedDB 密钥保险库与哨兵：** BYOK DeepSeek API Key 与远端 MCP 密钥保存在独立私有 IndexedDB Vault 中；虚拟文件系统中的凭据文档只包含哨兵值，Agent 文件工具、Shell 命令、搜索和 Python 都无法读到真实密钥字节。
 - **Origin 绑定 MCP 且 SSRF = 0：** 每个 MCP 凭据都绑定到配置的服务器 Origin；网关只代理 DeepSeek 原生端点，绝不代用户抓取任意第三方 URL。
-- **Python 3.13 双层沙盒：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备 Landlock 风格路径授权、文件与容量配额，并且完全断网。
+- **Python 3.13 双层沙盒：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备 Landlock 风格路径授权、文件与容量配额，并且完全断网。32 个官方锁定 wheel（numpy、pandas、matplotlib、Pillow、pypdf、openpyxl、xlrd、XlsxWriter、python-docx、python-pptx、lxml、beautifulsoup4、PyYAML、Jinja2、python-dateutil、pytz、tzdata、sqlite3、lzma、tabulate、markdown 及其依赖）由同源静态托管并强制 SHA-256 校验，仅在 Python AST 导入预检命中时按需加载；纯标准库运行不会下载任何 wheel。
 - **无状态零日志网关与安全备份：** 网关只转发模型流量，不记录提示词、请求体或 API Key。Settings → General → Data management 的 Local backup 导出与恢复自动排除 API Key、MCP 密钥、平台配置和已挂载的 `/dsh/local` 目录。
 
 可选网关代理只负责模型请求转发与匿名使用配额控制，不保存会话、工作区文件或提示词；你可以使用自己的凭据自托管，或通过 BYOK 直接使用。
@@ -47,7 +48,7 @@ miuAgent 将信任边界明确分开：用户数据以浏览器本地存储为�
 - **运行时模型：** dsh 插件树与 Shell 运行在独立的浏览器 Web Worker 中，持久化由浏览器存储 API 完成，而不是 Node.js 文件系统。
 - **桌面 Chromium（Chrome、Edge、Arc、Brave）：** 完整体验，包括通过 `showDirectoryPicker()` 挂载本机目录（`/dsh/local`）以及可选的伴生扩展。
 - **Safari / iOS / iPadOS（WebKit）与 Firefox：** 支持会话、OPFS 工作区、Worker Shell、Python 3.13 沙盒、远端 MCP（支持 CORS 或可用扩展时）与 `.tar.gz` 备份迁移；移动端使用内置 OPFS 工作区和上传附件，不支持 `/dsh/local`。
-- **浏览器运行时不可用的能力：** stdio MCP 服务器、原生桌面进程，以及 LibreOffice、Poppler 等原生二进制桌面工具。
+- **浏览器运行时不可用的能力：** stdio MCP 服务器、原生桌面进程、需要 LibreOffice 的 Office 转换/重算（`document_convert` / `document_recalculate`）以及 LibreOffice 等原生二进制桌面工具。PDF `document_render` 已通过浏览器原生 Poppler 兼容桥接可用（懒加载 PDF.js worker、CJK cmaps 与标准字体均为同源静态资源）。
 - **移动端使用建议：** 在手机与平板上使用内置 OPFS 工作区、附件上传按钮，以及 Local backup 的 `.tar.gz` 导出/导入，而不是挂载桌面目录。
 
 ## 伴生扩展（可选）
@@ -125,9 +126,9 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 Vitest 单测（网关、OPFS、持久化、Shell、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 Playwright 端到端测试。
+`npm test` 运行 **12 个 Vitest 测试文件 / 194 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **18 条 Playwright 端到端场景**，包括 V2.5 的 32 个 wheel 离线按需加载以及真实多页 PDF `document_render` 流程。
 
-提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、备份导出/恢复以及伴生扩展桥接。
+提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线 wheel 加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复以及伴生扩展桥接。
 
 ## 开源协议与致谢
 

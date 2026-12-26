@@ -3,7 +3,7 @@
  * same-origin verified asset loader, Landlock-bounded VFS snapshot builder,
  * environment sanitizer, and authoritative writeback validator.
  */
-import { PYODIDE_INTEGRITY } from '../generated/vfs-integrity.ts'
+import { PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY } from '../generated/vfs-integrity.ts'
 import type { PyodideAssetBundle, PyodideFsChange, PyodideSnapshotFile } from '../shared/protocol.ts'
 import { isCredentialsPath } from './opfs.ts'
 
@@ -275,6 +275,8 @@ export function sanitizePyodideEnv(
     out[key] = value
   }
   if (writableRoots.some(root => containsPath(root, '/dsh/tmp'))) out.TMPDIR = '/dsh/tmp'
+  if (out.MPLBACKEND === undefined) out.MPLBACKEND = 'Agg'
+  if (out.MPLCONFIGDIR === undefined) out.MPLCONFIGDIR = '/home/pyodide/.config/matplotlib'
   return out
 }
 
@@ -376,6 +378,7 @@ export interface PyodideAssetLoaderOptions {
 
 export interface PyodideAssetLoader {
   load(): Promise<PyodideAssetBundle>
+  loadWheels(files: readonly string[]): Promise<Record<string, ArrayBuffer>>
 }
 
 /**
@@ -388,6 +391,36 @@ export function createPyodideAssetLoader(options: PyodideAssetLoaderOptions): Py
   const base = options.origin.replace(/\/+$/u, '')
   let cached: Record<string, Uint8Array> | undefined
   let inflight: Promise<Record<string, Uint8Array>> | undefined
+  const wheelCache = new Map<string, Uint8Array>()
+  const wheelInflight = new Map<string, Promise<Uint8Array>>()
+
+  const fetchWheel = (file: string): Promise<Uint8Array> => {
+    const cachedWheel = wheelCache.get(file)
+    if (cachedWheel !== undefined) return Promise.resolve(cachedWheel)
+    const existing = wheelInflight.get(file)
+    if (existing !== undefined) return existing
+    const request = (async (): Promise<Uint8Array> => {
+      const response = await fetchImpl(`${base}/pyodide/${file}`, { method: 'GET', credentials: 'same-origin' })
+      if (!response.ok) {
+        throw new Error(`pyodide wheel ${file} failed to load (HTTP ${String(response.status)})`)
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      wheelCache.set(file, bytes)
+      return bytes
+    })()
+    const tracked = request.then(
+      (bytes) => {
+        wheelInflight.delete(file)
+        return bytes
+      },
+      (error: unknown) => {
+        wheelInflight.delete(file)
+        throw error
+      },
+    )
+    wheelInflight.set(file, tracked)
+    return tracked
+  }
 
   const fetchAll = async (): Promise<Record<string, Uint8Array>> => {
     const keys = Object.keys(PYODIDE_INTEGRITY) as Array<keyof typeof PYODIDE_INTEGRITY>
@@ -433,6 +466,18 @@ export function createPyodideAssetLoader(options: PyodideAssetLoaderOptions): Py
         pythonStdlibZip: copy('pythonStdlibZip'),
         pyodideLockJson: copy('pyodideLockJson'),
       }
+    },
+    async loadWheels(files: readonly string[]): Promise<Record<string, ArrayBuffer>> {
+      const unique = [...new Set(files)]
+      for (const file of unique) {
+        if (!Object.hasOwn(PYODIDE_WHEELS_INTEGRITY, file)) {
+          throw new Error(`pyodide wheel is not allowed: ${file}`)
+        }
+      }
+      const bytesByFile = await Promise.all(unique.map(async file => [file, await fetchWheel(file)] as const))
+      const result: Record<string, ArrayBuffer> = {}
+      for (const [file, bytes] of bytesByFile) result[file] = bytes.slice().buffer
+      return result
     },
   }
 }

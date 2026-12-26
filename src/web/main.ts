@@ -7,6 +7,7 @@ import { VFS_INTEGRITY } from '../generated/vfs-integrity.ts'
 import { isDshWebControlFrame, type PageToWorkerFrame, type WorkerToPageFrame } from '../shared/protocol.ts'
 import { LocalMountManager } from './local-mount.ts'
 import { PyodideSandbox } from './pyodide-sandbox.ts'
+import { createPdfPageRenderer } from './pdf-renderer.ts'
 import { installTunnelBridge, type TunnelBridgeEnv } from './tunnel-bridge.ts'
 import { McpPageBridge, type BridgeWindow } from './mcp-bridge.ts'
 import { LocalBackupClient, type LocalBackupBridge } from './local-backup.ts'
@@ -166,6 +167,13 @@ const worker = new DshWorker({ name: 'dsh-host' })
 const pyodideSandbox = new PyodideSandbox({
   postToWorker: (frame: PageToWorkerFrame) => { worker.postMessage(frame) },
 })
+const pdfRenderer = createPdfPageRenderer({
+  origin: window.location.origin,
+  postToWorker: (frame, transfer) => {
+    if (transfer === undefined) worker.postMessage(frame)
+    else worker.postMessage(frame, transfer)
+  },
+})
 const localMount = new LocalMountManager({
   postToWorker: (frame: PageToWorkerFrame, transfer?: Transferable[]) => {
     if (transfer === undefined) worker.postMessage(frame)
@@ -248,8 +256,13 @@ worker.addEventListener('message', (event: MessageEvent) => {
     return
   }
   if (data.t === 'dsh-web:pyodide-exec' || data.t === 'dsh-web:pyodide-assets'
-    || data.t === 'dsh-web:pyodide-kill' || data.t === 'dsh-web:pyodide-error') {
+    || data.t === 'dsh-web:pyodide-kill' || data.t === 'dsh-web:pyodide-error'
+    || data.t === 'dsh-web:pyodide-wheels' || data.t === 'dsh-web:pyodide-wheels-error') {
     pyodideSandbox.handleWorkerFrame(data as WorkerToPageFrame)
+    return
+  }
+  if (data.t === 'dsh-web:pdf-request' || data.t === 'dsh-web:pdf-cancel') {
+    pdfRenderer.handleFrame(data as WorkerToPageFrame)
     return
   }
   if (data.t === 'dsh-web:mcp-fetch-start' || data.t === 'dsh-web:mcp-fetch-abort') {

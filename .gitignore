@@ -3,7 +3,9 @@ dist/
 public/vfs/
 public/wasm/
 public/pyodide/
+public/pdfjs/
 src/generated/
+.cache/
 .wrangler/
 .env
 *.log

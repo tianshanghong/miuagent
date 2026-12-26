@@ -1,10 +1,10 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { setActiveVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/active.ts'
 import { standardPrograms } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/programs/index.ts'
-import { PYODIDE_INTEGRITY } from '../src/generated/vfs-integrity.ts'
+import { PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY } from '../src/generated/vfs-integrity.ts'
 import { expectedPyodideSha256, verifyPyodideResponse } from '../src/worker/fetch-guard.ts'
 import { applySecurityHeaders, HTML_CSP } from '../src/gateway/app.ts'
 import {
@@ -14,9 +14,11 @@ import {
 } from '../src/worker/pyodide-host.ts'
 import { createChildProcessModule, parseLandlockPolicy, type PythonExecRequest, type PythonExecResult } from '../src/worker/shell-supervisor.ts'
 import { isDshWebShellStartFrame, runDshWebShellProcess } from '../src/worker/shell-child.ts'
-import { buildSandboxIframeHtml, buildSandboxSrcdoc } from '../src/web/pyodide-sandbox.ts'
+import { buildSandboxIframeHtml, buildSandboxSrcdoc, PyodideSandbox } from '../src/web/pyodide-sandbox.ts'
 import { buildPyodideWorkerSource } from '../src/web/pyodide-worker-source.ts'
 import { installFetchInterceptor } from '../src/worker/fetch-interceptor.ts'
+import { dispatchWorkerControlFrame } from '../src/worker/control-router.ts'
+import type { PageToWorkerFrame, PyodideAssetBundle } from '../src/shared/protocol.ts'
 
 const ORIGIN = 'https://app.example'
 const encoder = new TextEncoder()
@@ -68,6 +70,31 @@ describe('Pyodide static asset integrity and gateway headers', () => {
     ]
     for (const bad of badPaths) {
       expect(() => expectedPyodideSha256(bad)).toThrow('Pyodide integrity check failed')
+    }
+  })
+
+  it('verifies all 32 /pyodide/wheels files and fails closed on unknown, encoded, traversal, prototype or tampered bytes', async () => {
+    const wheels = Object.entries(PYODIDE_WHEELS_INTEGRITY)
+    expect(wheels).toHaveLength(32)
+    for (const [relative, expected] of wheels) {
+      const pathname = `/pyodide/${relative}`
+      const bytes = pyodideBytes(relative)
+      expect(expectedPyodideSha256(pathname), relative).toBe(expected)
+      await expect(verifyPyodideResponse(pathname, bytes), relative).resolves.toBeUndefined()
+      const tampered = bytes.slice()
+      tampered[0] = (tampered[0] as number) ^ 0xff
+      await expect(verifyPyodideResponse(pathname, tampered), relative).rejects.toThrow('Pyodide integrity check failed')
+    }
+    for (const bad of [
+      '/pyodide/wheels/not-registered.whl',
+      '/pyodide/wheels/../x.whl',
+      '/pyodide/wheels/%2e%2e/x.whl',
+      '/pyodide/wheels//x.whl',
+      '/pyodide/wheels/x.whl\\x',
+      '/pyodide/wheels/constructor',
+      '/pyodide/wheels/__proto__',
+    ]) {
+      expect(() => expectedPyodideSha256(bad), bad).toThrow('Pyodide integrity check failed')
     }
   })
 
@@ -235,6 +262,58 @@ describe('Pyodide snapshot, env sanitization and writeback guard', () => {
     expect(writable.GITHUB_TOKEN).toBeUndefined()
     const readOnly = sanitizePyodideEnv(env, ['/dsh/workspace'])
     expect(readOnly.TMPDIR).toBeUndefined()
+    expect(writable.MPLBACKEND).toBe('Agg')
+    expect(writable.MPLCONFIGDIR).toBe('/home/pyodide/.config/matplotlib')
+    expect(readOnly.MPLBACKEND).toBe('Agg')
+    expect(readOnly.MPLCONFIGDIR).toBe('/home/pyodide/.config/matplotlib')
+    const explicit = sanitizePyodideEnv({ ...env, MPLBACKEND: 'inline', MPLCONFIGDIR: '/custom/mpl' }, ['/dsh/tmp'])
+    expect(explicit.MPLBACKEND).toBe('inline')
+    expect(explicit.MPLCONFIGDIR).toBe('/custom/mpl')
+  })
+
+  it('ships exactly 5 core Pyodide assets, 32 wheel files and a trimmed lockfile with dependency invariants', () => {
+    expect(Object.keys(PYODIDE_INTEGRITY).sort()).toEqual([
+      'pyodideAsmJs', 'pyodideAsmWasm', 'pyodideJs', 'pyodideLockJson', 'pythonStdlibZip',
+    ])
+    const wheelKeys = Object.keys(PYODIDE_WHEELS_INTEGRITY)
+    expect(wheelKeys).toHaveLength(32)
+    for (const key of wheelKeys) {
+      expect(existsSync(resolve(process.cwd(), 'public', 'pyodide', key)), key).toBe(true)
+    }
+    const lockEntry = PYODIDE_INTEGRITY.pyodideLockJson
+    const lock = JSON.parse(readFileSync(resolve(process.cwd(), 'public', 'pyodide', lockEntry.file), 'utf8')) as {
+      info?: Record<string, unknown>
+      packages: Record<string, {
+        name: string; version: string; file_name: string; sha256: string; package_type: string
+        imports: string[]; depends: string[]; install_dir: string
+      }>
+    }
+    expect(lock.info).toBeDefined()
+    expect(Object.keys(lock.packages)).toHaveLength(32)
+    for (const [name, pkg] of Object.entries(lock.packages)) {
+      expect(pkg.name, name).toBe(name)
+      expect(pkg.file_name, name).toMatch(/^wheels\//u)
+      expect(pkg.install_dir, name).toBe('site')
+      expect(PYODIDE_WHEELS_INTEGRITY[pkg.file_name], name).toBe(pkg.sha256)
+      expect(existsSync(resolve(process.cwd(), 'public', 'pyodide', pkg.file_name)), name).toBe(true)
+    }
+    expect(lock.packages.tzdata?.imports).toContain('zoneinfo')
+    expect(lock.packages.pandas?.depends).toEqual(expect.arrayContaining(['tzdata', 'openpyxl', 'xlrd']))
+    expect(lock.packages.beautifulsoup4?.depends).not.toContain('lxml')
+    expect(lock.packages['python-docx']?.depends).toEqual(expect.arrayContaining(['lxml', 'typing-extensions']))
+  })
+
+  it('consumes pyodide wheel control frames explicitly and never leaks them to other handlers', () => {
+    const seen: unknown[] = []
+    const handled = dispatchWorkerControlFrame({
+      t: 'dsh-web:pyodide-request-wheels', reqId: 3, files: ['wheels/x.whl'],
+    }, {
+      onPyodideRequestWheels: frame => { seen.push(frame) },
+      onFlush: () => { throw new Error('wrong handler') },
+    })
+    expect(handled).toBe(true)
+    expect(seen).toEqual([{ t: 'dsh-web:pyodide-request-wheels', reqId: 3, files: ['wheels/x.whl'] }])
+    expect(dispatchWorkerControlFrame({ t: 'dsh-web:pyodide-request-wheels', reqId: 4, files: [] }, {})).toBe(true)
   })
 
   it('applies allowed text/binary/mkdir/remove changes and blocks read-only or out-of-grant writes', () => {
@@ -425,6 +504,36 @@ describe('Pyodide asset loader and shell supervisor', () => {
     expect(again.pyodideJs).not.toBe(first.pyodideJs)
     expect(new Uint8Array(again.pyodideJs)[0]).toBe(1)
     expect(second.pyodideJs).toBeInstanceOf(ArrayBuffer)
+  })
+
+  it('loadWheels single-flights per file, enforces the whitelist, caches bytes and returns independent ArrayBuffers', async () => {
+    const [firstFile] = Object.keys(PYODIDE_WHEELS_INTEGRITY).sort()
+    expect(firstFile).toBeDefined()
+    const payload = new Uint8Array([1, 2, 3, 4, 255])
+    const urls: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolvePromise => { release = resolvePromise })
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(String(input))
+      await gate
+      return new Response(payload, { status: 200 })
+    }) as unknown as typeof fetch
+    const loader = createPyodideAssetLoader({ origin: ORIGIN, fetchImpl })
+    const first = loader.loadWheels([firstFile as string])
+    const second = loader.loadWheels([firstFile as string])
+    release()
+    const [one, two] = await Promise.all([first, second])
+    expect(urls).toEqual([`${ORIGIN}/pyodide/${firstFile as string}`])
+    expect(one[firstFile as string]).toBeInstanceOf(ArrayBuffer)
+    expect(new Uint8Array(one[firstFile as string])).toEqual(payload)
+    expect(one[firstFile as string]).not.toBe(two[firstFile as string])
+    const cached = await loader.loadWheels([firstFile as string])
+    expect(urls).toHaveLength(1)
+    expect(cached[firstFile as string]).not.toBe(one[firstFile as string])
+    expect(new Uint8Array(cached[firstFile as string])).toEqual(payload)
+    await expect(loader.loadWheels(['wheels/not-listed.whl'])).rejects.toThrow(/not allowed/)
+    await expect(loader.loadWheels(['../x.whl'])).rejects.toThrow(/not allowed/)
+    await expect(loader.loadWheels([firstFile as string, 'wheels/constructor'])).rejects.toThrow(/not allowed/)
   })
 
   it('parses landlock-run grants into the authoritative Pyodide policy', () => {
@@ -689,6 +798,24 @@ describe('Pyodide WebKit opaque-origin bootstrap', () => {
     expect(srcdoc).not.toContain('const worker = new Worker(workerUrl);URL.revokeObjectURL(workerUrl);')
     expect(srcdoc).toContain('worker.onmessage = (event) => { revokeWorkerUrl();')
     expect(srcdoc).toContain('worker.onerror = (event) => {  revokeWorkerUrl();')
+    for (const token of [
+      'let wheelFetchAllowed = false;',
+      'const pendingWheelBytes = new Map();',
+      'function lockedSandboxFetch(input)',
+      'wheelFetchAllowed && pendingWheelBytes.has(url)',
+      "lockGlobal('fetch', lockedSandboxFetch);",
+      '__dsh_scan_imports',
+      'checkIntegrity: false',
+      'messageCallback: function () {}',
+      'matplotlib.pyplot',
+      "FS.mkdirTree('/home/pyodide/.config/matplotlib')",
+    ]) {
+      expect(source, token).toContain(token)
+    }
+    expect(source).not.toContain('pyodide._api')
+    expect(source).not.toContain('pyodide.API')
+    expect(srcdoc).toContain('dsh-web:pyodide-wheels')
+    expect(srcdoc).toContain('dsh-web:pyodide-wheels-error')
   })
 })
 
@@ -713,5 +840,136 @@ describe('Pyodide double-sandbox HTML', () => {
     expect(csp).toContain("default-src 'none'")
     expect(csp).not.toMatch(/https?:/)
     expect(html).toContain('aria-hidden="true"')
+  })
+})
+
+interface FakeSandboxFrame {
+  style: { display: string }
+  attrs: Map<string, string>
+  srcdoc: string
+  contentWindow: object
+  removed: boolean
+  workerPort?: MessagePort
+  pagePort?: MessagePort
+  workerMessages: Record<string, unknown>[]
+  setAttribute(name: string, value: string): void
+  remove(): void
+}
+
+describe('PyodideSandbox wheel cache and generation isolation', () => {
+  it('caches a late host wheel response without delivering it to the dead generation, then serves a new generation from cache', async () => {
+    const listeners = new Set<(event: MessageEvent) => void>()
+    const frames: FakeSandboxFrame[] = []
+    let onWorkerMessage: ((frame: FakeSandboxFrame, message: Record<string, unknown>) => void) | undefined
+    const windowStub = {
+      addEventListener(type: string, listener: (event: MessageEvent) => void) {
+        if (type === 'message') listeners.add(listener)
+      },
+      removeEventListener(type: string, listener: (event: MessageEvent) => void) {
+        if (type === 'message') listeners.delete(listener)
+      },
+    }
+    const documentStub = {
+      createElement() {
+        const frame: FakeSandboxFrame = {
+          style: { display: '' },
+          attrs: new Map(),
+          srcdoc: '',
+          contentWindow: {},
+          removed: false,
+          workerMessages: [],
+          setAttribute(name: string, value: string) { frame.attrs.set(name, value) },
+          remove() { frame.removed = true },
+        }
+        frames.push(frame)
+        return frame
+      },
+      body: {
+        appendChild(frame: FakeSandboxFrame) {
+          const channel = new MessageChannel()
+          const workerPort = channel.port1
+          const pagePort = channel.port2
+          frame.workerPort = workerPort
+          frame.pagePort = pagePort
+          workerPort.onmessage = (event: MessageEvent) => {
+            const message = event.data as Record<string, unknown>
+            frame.workerMessages.push(message)
+            onWorkerMessage?.(frame, message)
+          }
+          queueMicrotask(() => {
+            for (const listener of [...listeners]) {
+              listener({
+                source: frame.contentWindow,
+                origin: 'null',
+                data: { t: 'dsh-web:pyodide-hello' },
+                ports: [pagePort],
+              } as unknown as MessageEvent)
+            }
+          })
+        },
+      },
+    }
+    onWorkerMessage = (frame, message) => {
+      if (message.t === 'dsh-web:pyodide-init') {
+        frame.workerPort?.postMessage({ t: 'dsh-web:pyodide-ready' })
+      }
+    }
+    const posted: PageToWorkerFrame[] = []
+    const sandbox = new PyodideSandbox({
+      postToWorker: frame => { posted.push(frame) },
+      document: documentStub as unknown as Document,
+      window: windowStub as unknown as Window,
+      bootTimeoutMs: 2000,
+    })
+    const assets: PyodideAssetBundle = {
+      pyodideJs: new ArrayBuffer(1),
+      pyodideAsmJs: new ArrayBuffer(1),
+      pyodideAsmWasm: new ArrayBuffer(1),
+      pythonStdlibZip: new ArrayBuffer(1),
+      pyodideLockJson: new ArrayBuffer(1),
+    }
+    sandbox.handleWorkerFrame({ t: 'dsh-web:pyodide-assets', assets })
+    const execFrame = (runId: number) => ({
+      t: 'dsh-web:pyodide-exec' as const,
+      runId,
+      argv: ['python3', '-c', 'print(1)'],
+      cwd: '/dsh',
+      env: {},
+      stdin: '',
+      snapshot: [],
+      writableRoots: [],
+    })
+    sandbox.handleWorkerFrame(execFrame(1))
+    await expect.poll(() => frames.length).toBe(1)
+    const first = frames[0] as FakeSandboxFrame
+    await expect.poll(() => first.workerMessages.some(message => message.t === 'dsh-web:pyodide-run')).toBe(true)
+    const firstPagePost = vi.spyOn(first.pagePort as MessagePort, 'postMessage')
+    first.workerPort?.postMessage({ t: 'dsh-web:pyodide-request-wheels', reqId: 5, files: ['wheels/demo.whl'] })
+    await expect.poll(() => posted.find(frame => frame.t === 'dsh-web:pyodide-request-wheels')).toBeDefined()
+    const hostReq = posted.find(frame => frame.t === 'dsh-web:pyodide-request-wheels') as Extract<
+      PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }>
+    expect(hostReq.files).toEqual(['wheels/demo.whl'])
+
+    sandbox.handleWorkerFrame({ t: 'dsh-web:pyodide-kill', runId: 1 })
+    await expect.poll(() => first.removed).toBe(true)
+    const lateBytes = new Uint8Array([9, 8, 7, 6])
+    sandbox.handleWorkerFrame({
+      t: 'dsh-web:pyodide-wheels',
+      reqId: hostReq.reqId,
+      wheels: { 'wheels/demo.whl': lateBytes.slice().buffer },
+    })
+    expect(firstPagePost.mock.calls.some(call => (call[0] as { t?: unknown } | undefined)?.t === 'dsh-web:pyodide-wheels')).toBe(false)
+
+    sandbox.handleWorkerFrame(execFrame(2))
+    await expect.poll(() => frames.length).toBe(2)
+    const second = frames[1] as FakeSandboxFrame
+    await expect.poll(() => second.workerMessages.some(message => message.t === 'dsh-web:pyodide-run')).toBe(true)
+    second.workerPort?.postMessage({ t: 'dsh-web:pyodide-request-wheels', reqId: 9, files: ['wheels/demo.whl'] })
+    await expect.poll(() => second.workerMessages.some(message =>
+      message.t === 'dsh-web:pyodide-wheels' && message.reqId === 9)).toBe(true)
+    const reply = second.workerMessages.find(message =>
+      message.t === 'dsh-web:pyodide-wheels' && message.reqId === 9) as { wheels: Record<string, ArrayBuffer> }
+    expect(new Uint8Array(reply.wheels['wheels/demo.whl'] as ArrayBuffer)).toEqual(lateBytes)
+    expect(posted.filter(frame => frame.t === 'dsh-web:pyodide-request-wheels')).toHaveLength(1)
   })
 })

@@ -1,5 +1,5 @@
 /** Pure VFS integrity and BYOK-origin guards used by the Host Worker fetch interceptor. */
-import { PYODIDE_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../generated/vfs-integrity.ts'
+import { PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../generated/vfs-integrity.ts'
 import { sha256Hex } from '../shared/pow.ts'
 
 export const VFS_INTEGRITY_ERROR = 'VFS integrity check failed'
@@ -51,9 +51,10 @@ export function isPyodideRequestPath(pathname: string): boolean {
   return pathname.toLowerCase().startsWith('/pyodide')
 }
 
-const PYODIDE_FILES: Readonly<Record<string, string>> = Object.freeze(
-  Object.fromEntries(Object.values(PYODIDE_INTEGRITY).map(entry => [entry.file, entry.sha256])),
-)
+const PYODIDE_FILES: Readonly<Record<string, string>> = Object.freeze({
+  ...Object.fromEntries(Object.values(PYODIDE_INTEGRITY).map(entry => [entry.file, entry.sha256])),
+  ...PYODIDE_WHEELS_INTEGRITY,
+})
 
 /** Strictly resolve the expected SHA-256 for a `/pyodide/...` request. */
 export function expectedPyodideSha256(pathname: string): string {

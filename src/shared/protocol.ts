@@ -118,6 +118,16 @@ export type PageToWorkerFrame =
   | { readonly t: 'dsh-web:local-mount-seed'; readonly slug: string; readonly files: readonly LocalMountFile[] }
   | { readonly t: 'dsh-web:local-mount-sync'; readonly slug: string; readonly changes: readonly LocalMountSyncChange[] }
   | { readonly t: 'dsh-web:pyodide-request-assets' }
+  | { readonly t: 'dsh-web:pyodide-request-wheels'; readonly reqId: number; readonly files: readonly string[] }
+  | {
+    readonly t: 'dsh-web:pdf-result'
+    readonly reqId: number
+    readonly ok: boolean
+    readonly pageCount?: number
+    readonly pngs?: readonly ArrayBuffer[]
+    readonly invalidDocument?: boolean
+    readonly error?: string
+  }
   | { readonly t: 'dsh-web:backup-export'; readonly reqId: number }
   | { readonly t: 'dsh-web:backup-import'; readonly reqId: number; readonly bytes: ArrayBuffer }
   | {
@@ -134,6 +144,17 @@ export type PageToWorkerFrame =
 export type WorkerToPageFrame =
   | { readonly t: 'dsh-web:lock-conflict' }
   | { readonly t: 'dsh-web:busy-state'; readonly busy: boolean }
+  | {
+    readonly t: 'dsh-web:pdf-request'
+    readonly reqId: number
+    readonly op: 'info' | 'render'
+    readonly pdf: ArrayBuffer
+    readonly dpi?: number
+    readonly firstPage?: number
+    readonly lastPage?: number
+    readonly useCropBox?: boolean
+  }
+  | { readonly t: 'dsh-web:pdf-cancel'; readonly reqId: number }
   | {
     readonly t: 'dsh-web:backup-export-result'
     readonly reqId: number
@@ -176,6 +197,12 @@ export type WorkerToPageFrame =
     readonly appendedFrom?: number
   }
   | { readonly t: 'dsh-web:pyodide-assets'; readonly assets: PyodideAssetBundle }
+  | {
+    readonly t: 'dsh-web:pyodide-wheels'
+    readonly reqId: number
+    readonly wheels: Readonly<Record<string, ArrayBuffer>>
+  }
+  | { readonly t: 'dsh-web:pyodide-wheels-error'; readonly reqId: number; readonly message: string }
   | { readonly t: 'dsh-web:pyodide-error'; readonly runId?: number; readonly message: string }
   | {
     readonly t: 'dsh-web:pyodide-exec'

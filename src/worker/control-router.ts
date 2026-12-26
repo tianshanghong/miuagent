@@ -10,6 +10,8 @@ import { isMcpBridgeFrame } from './fetch-interceptor.ts'
 export type LocalMountSeedFrame = Extract<PageToWorkerFrame, { t: 'dsh-web:local-mount-seed' }>
 export type LocalMountSyncFrame = Extract<PageToWorkerFrame, { t: 'dsh-web:local-mount-sync' }>
 export type PyodideResultFrame = Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-result' }>
+export type PyodideRequestWheelsFrame = Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }>
+export type PdfResultFrame = Extract<PageToWorkerFrame, { t: 'dsh-web:pdf-result' }>
 export type BackupImportFrame = Extract<PageToWorkerFrame, { t: 'dsh-web:backup-import' }>
 
 export interface WorkerControlHandlers {
@@ -19,7 +21,9 @@ export interface WorkerControlHandlers {
   onLocalMountSeed?: (frame: LocalMountSeedFrame) => void
   onLocalMountSync?: (frame: LocalMountSyncFrame) => void
   onPyodideRequestAssets?: () => void
+  onPyodideRequestWheels?: (frame: PyodideRequestWheelsFrame) => void
   onPyodideResult?: (frame: PyodideResultFrame) => void
+  onPdfResult?: (frame: PdfResultFrame) => void
   onBackupExport?: (reqId: number) => void
   onBackupImport?: (frame: BackupImportFrame) => void
 }
@@ -44,8 +48,14 @@ export function dispatchWorkerControlFrame(data: unknown, handlers: WorkerContro
     case 'dsh-web:pyodide-request-assets':
       handlers.onPyodideRequestAssets?.()
       return true
+    case 'dsh-web:pyodide-request-wheels':
+      handlers.onPyodideRequestWheels?.(frame as unknown as PyodideRequestWheelsFrame)
+      return true
     case 'dsh-web:pyodide-result':
       handlers.onPyodideResult?.(frame as unknown as PyodideResultFrame)
+      return true
+    case 'dsh-web:pdf-result':
+      handlers.onPdfResult?.(frame as unknown as PdfResultFrame)
       return true
     case 'dsh-web:backup-export':
       handlers.onBackupExport?.(typeof frame.reqId === 'number' ? frame.reqId : -1)

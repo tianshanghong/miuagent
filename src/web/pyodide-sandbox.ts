@@ -56,6 +56,16 @@ export function buildSandboxSrcdoc(): string {
     `    worker.postMessage(message);`,
     `    return;`,
     `  }`,
+    `  if (message.t === 'dsh-web:pyodide-wheels') {`,
+    `    const wheels = message.wheels || {};`,
+    `    const transfer = Object.keys(wheels).map((key) => wheels[key]).filter((value) => value instanceof ArrayBuffer);`,
+    `    worker.postMessage(message, transfer);`,
+    `    return;`,
+    `  }`,
+    `  if (message.t === 'dsh-web:pyodide-wheels-error') {`,
+    `    worker.postMessage(message);`,
+    `    return;`,
+    `  }`,
     `};`,
     `worker.onmessage = (event) => { revokeWorkerUrl(); channel.port1.postMessage(event.data); };`,
     `worker.onerror = (event) => {`,
@@ -137,6 +147,13 @@ export class PyodideSandbox {
   private queue: Promise<void> = Promise.resolve()
   private active: ActiveRun | undefined
   private readonly cancelledRuns = new Set<number>()
+  private readonly cachedWheels = new Map<string, Uint8Array>()
+  private hostWheelReqSeq = 0
+  private readonly pendingHostWheelReqs = new Map<number, {
+    readonly generation: SandboxGeneration
+    readonly iframeReqId: number
+    readonly files: readonly string[]
+  }>()
 
   constructor(options: PyodideSandboxOptions) {
     this.postToWorker = options.postToWorker
@@ -152,6 +169,12 @@ export class PyodideSandbox {
         return
       case 'dsh-web:pyodide-assets':
         this.receiveAssets(frame.assets)
+        return
+      case 'dsh-web:pyodide-wheels':
+        this.receiveWheels(frame)
+        return
+      case 'dsh-web:pyodide-wheels-error':
+        this.receiveWheelsError(frame)
         return
       case 'dsh-web:pyodide-kill':
         this.kill(frame.runId)
@@ -178,6 +201,72 @@ export class PyodideSandbox {
     const waiters = this.assetWaiters
     this.assetWaiters = []
     for (const waiter of waiters) waiter.resolve(assets)
+  }
+
+  private postWheelBundle(generation: SandboxGeneration, reqId: number, files: readonly string[]): void {
+    if (!generation.alive) return
+    const wheels: Record<string, ArrayBuffer> = {}
+    for (const file of files) {
+      const bytes = this.cachedWheels.get(file)
+      if (bytes === undefined) {
+        generation.port.postMessage({
+          t: 'dsh-web:pyodide-wheels-error',
+          reqId,
+          message: `Missing cached Pyodide wheel ${file}`,
+        })
+        return
+      }
+      wheels[file] = bytes.slice().buffer
+    }
+    const transfer = Object.values(wheels)
+    generation.port.postMessage({ t: 'dsh-web:pyodide-wheels', reqId, wheels }, transfer)
+  }
+
+  private handleIframeWheelRequest(generation: SandboxGeneration, message: Record<string, unknown>): void {
+    const reqId = typeof message.reqId === 'number' ? message.reqId : -1
+    if (reqId < 0 || !Array.isArray(message.files) || message.files.some(file => typeof file !== 'string')) {
+      generation.port.postMessage({
+        t: 'dsh-web:pyodide-wheels-error',
+        reqId,
+        message: 'Invalid Pyodide wheel request',
+      })
+      return
+    }
+    const files = [...new Set(message.files as string[])]
+    const missing = files.filter(file => !this.cachedWheels.has(file))
+    if (missing.length === 0) {
+      this.postWheelBundle(generation, reqId, files)
+      return
+    }
+    this.hostWheelReqSeq += 1
+    const hostReqId = this.hostWheelReqSeq
+    this.pendingHostWheelReqs.set(hostReqId, { generation, iframeReqId: reqId, files })
+    this.postToWorker({ t: 'dsh-web:pyodide-request-wheels', reqId: hostReqId, files: missing })
+  }
+
+  private receiveWheels(frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-wheels' }>): void {
+    if (typeof frame.wheels === 'object' && frame.wheels !== null) {
+      for (const [file, buffer] of Object.entries(frame.wheels)) {
+        if (buffer instanceof ArrayBuffer) this.cachedWheels.set(file, new Uint8Array(buffer.slice(0)))
+      }
+    }
+    const pending = this.pendingHostWheelReqs.get(frame.reqId)
+    if (pending === undefined) return
+    this.pendingHostWheelReqs.delete(frame.reqId)
+    if (!pending.generation.alive) return
+    this.postWheelBundle(pending.generation, pending.iframeReqId, pending.files)
+  }
+
+  private receiveWheelsError(frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-wheels-error' }>): void {
+    const pending = this.pendingHostWheelReqs.get(frame.reqId)
+    if (pending === undefined) return
+    this.pendingHostWheelReqs.delete(frame.reqId)
+    if (!pending.generation.alive) return
+    pending.generation.port.postMessage({
+      t: 'dsh-web:pyodide-wheels-error',
+      reqId: pending.iframeReqId,
+      message: typeof frame.message === 'string' ? frame.message : 'Pyodide wheel request failed',
+    })
   }
 
   private ensureAssets(): Promise<CachedAssets> {
@@ -295,6 +384,10 @@ export class PyodideSandbox {
     port.onmessage = (event: MessageEvent) => {
       const message = event.data as Record<string, unknown> | null
       if (message === null || typeof message !== 'object') return
+      if (message.t === 'dsh-web:pyodide-request-wheels') {
+        this.handleIframeWheelRequest(generation, message)
+        return
+      }
       for (const listener of [...listeners]) listener(message)
     }
 

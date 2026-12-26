@@ -28,7 +28,7 @@ export default defineConfig({
     },
   },
   webServer: {
-    command: `UPSTREAM_MODE=mock POW_BASE_DIFFICULTY=8 POW_INCREMENT_PER_CLAIM=2 PORT=${E2E_PORT} node --import tsx/esm src/gateway/entry-node.ts`,
+    command: `UPSTREAM_MODE=mock POW_BASE_DIFFICULTY=8 POW_INCREMENT_PER_CLAIM=2 POW_MAX_CLAIMS_PER_WINDOW=32 PORT=${E2E_PORT} node --import tsx/esm src/gateway/entry-node.ts`,
     url: `${E2E_ORIGIN}/`,
     reuseExistingServer: true,
     timeout: 60_000,

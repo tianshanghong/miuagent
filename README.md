@@ -19,7 +19,8 @@ miuAgent removes the installation and hosting friction of a local agent runtime 
 
 - **Open a URL and start working:** no installer, no account, and no separate backend process for the agent runtime.
 - **Your workspace stays on your device:** OPFS holds sessions, workspaces, and settings; backups are explicit `.tar.gz` archives.
-- **Real tools in the browser:** a Worker shell, a double-sandboxed Python 3.13 runtime, image reading, and browser-managed MCP connections.
+- **Real tools in the browser:** a Worker shell, a double-sandboxed Python 3.13 runtime with 32 pinned offline wheels loaded on demand, image reading, and browser-managed MCP connections.
+- **Browser-native PDF rendering (V2.5):** `document_render` visually renders multi-page and CJK PDFs through same-origin, lazily loaded PDF.js behind virtual `pdfinfo` / `pdftoppm` commands — no CDN, no native Poppler binary, and zero first-screen PDF.js bytes.
 - **Portable between browsers and devices:** sessions and files can move through Local backup export/restore when you switch browsers or machines.
 
 | Capability | miuAgent (Browser-Local) | `npx @deepseek-ai/dsh web` (Local Node.js) | Cloud VM / VPS |
@@ -37,7 +38,7 @@ miuAgent keeps trust boundaries explicit: browser storage is the source of truth
 
 - **Private IndexedDB Key Vault & sentinels:** BYOK DeepSeek API keys and remote MCP secrets live in a dedicated private IndexedDB vault. The virtual filesystem credentials document contains only sentinel values, so agent file tools, shell commands, search, and Python cannot read real key bytes.
 - **Origin-bound MCP & SSRF = 0:** Each MCP credential is pinned to the configured server origin. The gateway only proxies DeepSeek-native endpoints and never fetches arbitrary third-party URLs on the user's behalf.
-- **Double-sandboxed Python 3.13:** Pyodide runs in a WASM worker nested inside a strict `sandbox="allow-scripts"` iframe with Landlock-style path grants, file/size quotas, and no network access.
+- **Double-sandboxed Python 3.13:** Pyodide runs in a WASM worker nested inside a strict `sandbox="allow-scripts"` iframe with Landlock-style path grants, file/size quotas, and no network access. 32 pinned official wheels (numpy, pandas, matplotlib, Pillow, pypdf, openpyxl, xlrd, XlsxWriter, python-docx, python-pptx, lxml, beautifulsoup4, PyYAML, Jinja2, python-dateutil, pytz, tzdata, sqlite3, lzma, tabulate, markdown, and dependencies) are served same-origin with SHA-256 verification and loaded only when a Python AST import preflight needs them; pure stdlib runs fetch zero wheels.
 - **Stateless zero-logging gateway & safe backups:** The gateway forwards model traffic without logging prompts, bodies, or API keys. Local backup export/restore in Settings → General → Data management excludes API keys, MCP secrets, platform config, and mounted `/dsh/local` folders.
 
 The optional gateway proxy exists only to forward model requests and apply quota limits for anonymous usage. It does not store sessions, workspace files, or prompts, and it can be self-hosted with your own credentials or replaced by direct BYOK usage.
@@ -47,7 +48,7 @@ The optional gateway proxy exists only to forward model requests and apply quota
 - **Runtime model:** the dsh plugin tree and shell execute inside a dedicated browser Web Worker; browser storage APIs provide persistence instead of a Node.js filesystem.
 - **Desktop Chromium (Chrome, Edge, Arc, Brave):** full experience including native local folder mounts (`/dsh/local` via `showDirectoryPicker()`) and the optional companion extension.
 - **Safari / iOS / iPadOS (WebKit) and Firefox:** sessions, OPFS workspaces, Worker shell, Python 3.13 sandbox, remote MCP (CORS or extension where supported), and `.tar.gz` backup transfer. Mobile browsers use the built-in OPFS workspace and file attachments instead of `/dsh/local`.
-- **Not available in the browser runtime:** stdio MCP servers, native desktop processes, and native binary desktop tools such as LibreOffice or Poppler.
+- **Not available in the browser runtime:** stdio MCP servers, native desktop processes, LibreOffice-backed Office conversion/recalculation (`document_convert` / `document_recalculate`), and native binary desktop tools such as LibreOffice. PDF `document_render` is available through the browser-native Poppler-compatible bridge (lazy PDF.js worker, CJK cmaps, standard fonts, all same-origin).
 - **Responsive usage:** on phones and tablets, use the built-in OPFS workspace, the attachment upload button, and Local backup `.tar.gz` export/import instead of mounting a desktop folder.
 
 ## Companion Extension (Optional)
@@ -125,9 +126,9 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs the Vitest suite (gateway, OPFS, persistence, shell, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs the Playwright browser suite against a local mock upstream.
+`npm test` runs **12 Vitest files / 194 unit tests** (gateway, PDF renderer, OPFS, persistence, shell, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **18 Playwright browser scenarios** against a local mock upstream, including V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
 
-Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, and verifies backup export/restore plus the companion extension bridge.
+Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, and verifies backup export/restore plus the companion extension bridge.
 
 ## License & Credits
 

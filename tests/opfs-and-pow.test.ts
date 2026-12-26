@@ -430,11 +430,14 @@ describe('OPFS platform config exclusion and image runtime persona', () => {
     expect(promptText).not.toContain('{{')
     for (const token of [
       'Runtime environment:', 'miuAgent', 'dsh-web', 'Pyodide', 'Add workspace',
-      'binary-safe', 'cp', 'base64', 'sha256sum', 'if/then/fi', 'LibreOffice', 'Poppler',
-      'document_render', '/dsh/home/attachments/v1/files', '/dsh/tmp',
+      'binary-safe', 'cp', 'base64', 'sha256sum', 'if/then/fi', 'LibreOffice', 'document_render',
+      'CJK', 'CropBox', 'numpy', 'pandas', 'matplotlib', 'pypdf', 'openpyxl', 'python-docx',
+      '/dsh/home/attachments/v1/files', '/dsh/tmp',
     ]) {
       expect(promptText, token).toContain(token)
     }
+    expect(promptText).not.toContain('stdlib only')
+    expect(promptText).not.toContain('no pip, third-party packages')
   })
 })
 

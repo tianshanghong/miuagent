@@ -34,7 +34,7 @@ import {
 } from './pyodide-host.ts'
 import { QuotaClient } from './quota-client.ts'
 import { isDshWebShellStartFrame, runDshWebShellProcess } from './shell-child.ts'
-import { createChildProcessModule, type PythonExecResult, type RunPython } from './shell-supervisor.ts'
+import { createChildProcessModule, type PdfExecResult, type PythonExecResult, type RunPdf, type RunPython } from './shell-supervisor.ts'
 import { createSqliteModuleFactory } from './sqlite-shim.ts'
 import {
   getByokApiKey, getNamedRefEntry, getNamedRefs, primeVault, processCredentialWrite, removeNamedRefsNow, setByokApiKeyNow,
@@ -60,6 +60,7 @@ let persistence: OpfsPersistence | undefined
 let localMountHost: LocalMountHost | undefined
 let pyodideLoader: PyodideAssetLoader | undefined
 let pyodideRunSeq = 0
+let pdfReqSeq = 0
 let mcpBridgeReady = false
 let mcpExtensionAvailable = false
 let fetchInterceptor: FetchInterceptorHandle | undefined
@@ -77,6 +78,15 @@ interface PendingPyodideRun {
 }
 
 const pendingPyodideRuns = new Map<number, PendingPyodideRun>()
+
+interface PendingPdfRequest {
+  readonly resolve: (result: PdfExecResult) => void
+  readonly reject: (error: unknown) => void
+  readonly signal: AbortSignal
+  readonly onAbort: () => void
+}
+
+const pendingPdfRequests = new Map<number, PendingPdfRequest>()
 
 function notify(frame: WorkerToPageFrame, transfer: Transferable[] = []): void {
   ;(self as unknown as { postMessage(message: unknown, transfer?: Transferable[]): void }).postMessage(frame, transfer)
@@ -168,6 +178,77 @@ function handlePyodideAssetsRequest(): void {
     )
   }, (error: unknown) => {
     notify({ t: 'dsh-web:pyodide-error', message: error instanceof Error ? error.message : String(error) })
+  })
+}
+
+function handlePyodideRequestWheels(frame: Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }>): void {
+  const reqId = frame.reqId
+  const loader = pyodideLoader
+  if (loader === undefined) {
+    notify({ t: 'dsh-web:pyodide-wheels-error', reqId, message: 'Pyodide assets are not configured' })
+    return
+  }
+  if (!Array.isArray(frame.files) || frame.files.some(file => typeof file !== 'string')) {
+    notify({ t: 'dsh-web:pyodide-wheels-error', reqId, message: 'Invalid Pyodide wheel request' })
+    return
+  }
+  void loader.loadWheels(frame.files).then((wheels) => {
+    const transfer = Object.values(wheels)
+    notify({ t: 'dsh-web:pyodide-wheels', reqId, wheels }, transfer)
+  }, (error: unknown) => {
+    notify({
+      t: 'dsh-web:pyodide-wheels-error',
+      reqId,
+      message: error instanceof Error ? error.message : String(error),
+    })
+  })
+}
+
+// ── Host-side PDF rendering bridge ──────────────────────────────────────────
+
+const runPdf: RunPdf = async (request) => {
+  if (request.signal.aborted) {
+    throw request.signal.reason instanceof Error ? request.signal.reason : new Error('PDF rendering aborted')
+  }
+  const reqId = ++pdfReqSeq
+  // copy is an exact-length view: transferring its buffer cannot leak bytes
+  // outside a subarray slice of the original PDF.
+  const copy = request.pdf.slice()
+  const buffer = copy.buffer as ArrayBuffer
+  return await new Promise<PdfExecResult>((resolve, reject) => {
+    const onAbort = (): void => {
+      const pending = pendingPdfRequests.get(reqId)
+      if (pending === undefined) return
+      pendingPdfRequests.delete(reqId)
+      notify({ t: 'dsh-web:pdf-cancel', reqId })
+      reject(request.signal.reason instanceof Error ? request.signal.reason : new Error('PDF rendering aborted'))
+    }
+    pendingPdfRequests.set(reqId, { resolve, reject, signal: request.signal, onAbort })
+    request.signal.addEventListener('abort', onAbort, { once: true })
+    notify({
+      t: 'dsh-web:pdf-request',
+      reqId,
+      op: request.op,
+      pdf: buffer,
+      ...(request.dpi === undefined ? {} : { dpi: request.dpi }),
+      ...(request.firstPage === undefined ? {} : { firstPage: request.firstPage }),
+      ...(request.lastPage === undefined ? {} : { lastPage: request.lastPage }),
+      ...(request.useCropBox === undefined ? {} : { useCropBox: request.useCropBox }),
+    }, [buffer])
+  })
+}
+
+function handlePdfResult(frame: Extract<PageToWorkerFrame, { t: 'dsh-web:pdf-result' }>): void {
+  const pending = pendingPdfRequests.get(frame.reqId)
+  if (pending === undefined) return
+  pendingPdfRequests.delete(frame.reqId)
+  pending.signal.removeEventListener('abort', pending.onAbort)
+  pending.resolve({
+    ok: frame.ok === true,
+    ...(frame.pageCount === undefined ? {} : { pageCount: frame.pageCount }),
+    ...(Array.isArray(frame.pngs) ? { pngs: frame.pngs.map(png => new Uint8Array(png)) } : {}),
+    ...(frame.invalidDocument === true ? { invalidDocument: true } : {}),
+    ...(typeof frame.error === 'string' ? { error: frame.error } : {}),
   })
 }
 
@@ -315,6 +396,15 @@ async function readOverlayFile(overlay: Uint8Array, targetName: string): Promise
 
 async function wireVfs(vfs: MemoryVfs, opfs: OpfsPersistence | undefined): Promise<void> {
   installTmpAlias(vfs)
+  // Virtual Poppler entry points: zero-byte executable placeholders recognized
+  // by which/subprocess-local resolution and intercepted by the Host spawn
+  // bridge. Seeded before subscribing so they stay in memory and never reach OPFS.
+  vfs.mkdirSync('/dsh/bin', { recursive: true })
+  for (const name of ['pdfinfo', 'pdftoppm']) {
+    const target = `/dsh/bin/${name}`
+    vfs.writeFileSync(target, new Uint8Array(), { mode: 0o755 })
+    vfs.chmodSync(target, 0o755)
+  }
   const persistedNamedRefs = await getNamedRefs().catch(() => ({} as Record<string, NamedRefEntry>))
   const hasByok = Boolean(await getByokApiKey().catch(() => undefined))
   const scrubState: CredentialScrubState = {
@@ -432,7 +522,11 @@ async function bootHost(data: { image: string }, origin: string, realFetch: type
   const created = createWorkerHost({
     staticModules: createBrowserStaticModules({
       sqliteFactory: createSqliteModuleFactory({ origin }) as () => unknown,
-      childProcessFactory: () => createChildProcessModule({ runPython, beginBusy: () => busyTracker.begin() }) as unknown,
+      childProcessFactory: () => createChildProcessModule({
+        runPython,
+        runPdf,
+        beginBusy: () => busyTracker.begin(),
+      }) as unknown,
     }),
     staticModulePrefixes: REPLACED_PREFIXES,
     requestListener: whenRequestListener,
@@ -443,6 +537,7 @@ async function bootHost(data: { image: string }, origin: string, realFetch: type
       DSH_HOME: BROWSER_DSH_HOME,
       DSH_AGENTS_HOME: BROWSER_DSH_AGENTS_HOME,
       HOME: BROWSER_HOME,
+      PATH: '/dsh/bin:/usr/bin:/bin',
       DEEPSEEK_BASE_URL: `${origin}/anthropic`,
       DEEPSEEK_API_KEY: ANON_SENTINEL,
     },
@@ -518,7 +613,9 @@ const controlHandlers: WorkerControlHandlers = {
     }
   },
   onPyodideRequestAssets: () => { handlePyodideAssetsRequest() },
+  onPyodideRequestWheels: (frame) => { handlePyodideRequestWheels(frame) },
   onPyodideResult: (frame) => { handlePyodideResult(frame) },
+  onPdfResult: (frame) => { handlePdfResult(frame) },
   onBackupExport: (reqId) => { handleBackupExport(reqId) },
   onBackupImport: (frame) => { handleBackupImport(frame) },
 }

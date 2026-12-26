@@ -46,6 +46,26 @@ export interface PythonExecResult {
 
 export type RunPython = (request: PythonExecRequest) => Promise<PythonExecResult>
 
+export interface PdfExecRequest {
+  readonly op: 'info' | 'render'
+  readonly pdf: Uint8Array
+  readonly dpi?: number
+  readonly firstPage?: number
+  readonly lastPage?: number
+  readonly useCropBox?: boolean
+  readonly signal: AbortSignal
+}
+
+export interface PdfExecResult {
+  readonly ok: boolean
+  readonly pageCount?: number
+  readonly pngs?: readonly Uint8Array[]
+  readonly invalidDocument?: boolean
+  readonly error?: string
+}
+
+export type RunPdf = (request: PdfExecRequest) => Promise<PdfExecResult>
+
 export interface WorkerLike {
   postMessage(message: unknown): void
   addEventListener(type: string, listener: (event: unknown) => void): void
@@ -54,6 +74,7 @@ export interface WorkerLike {
 
 export interface ChildProcessModuleOptions {
   readonly runPython: RunPython
+  readonly runPdf?: RunPdf
   /** Test seam: supply a fake Worker implementation instead of spawning this bundle. */
   readonly createWorker?: (url: string, options: { type: 'module' }) => WorkerLike
   /** Acquire/release an active shell-child Worker guard for each spawned command. */
@@ -96,21 +117,37 @@ const hostPrograms = standardPrograms() as unknown as Map<string, ShellProgram>
 const hostPythonStub: ShellProgram = () => {
   throw new Error('python must run inside the shell-child worker')
 }
-for (const name of ['python', 'python3', 'rg']) {
+const hostPdfStub: ShellProgram = () => {
+  throw new Error('pdfinfo/pdftoppm must run through the host process layer')
+}
+for (const name of ['python', 'python3', 'rg', 'pdfinfo', 'pdftoppm']) {
   if (!hostPrograms.has(name)) {
     hostPrograms.set(name, name === 'rg'
       ? () => { throw new Error('rg must be spawned through the host process layer') }
-      : hostPythonStub)
+      : name === 'pdfinfo' || name === 'pdftoppm' ? hostPdfStub : hostPythonStub)
   }
 }
 registerExtendedShellPrograms(hostPrograms)
 
-class WorkerReadable extends EventEmitter {
-  private destroyed = false
-  private ended = false
+type PendingReadableItem = { readonly text: string } | { readonly bytes: Uint8Array }
+
+function abortReason(signal: AbortSignal): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  const error = new Error(reason === undefined ? 'The operation was aborted' : String(reason))
+  error.name = 'AbortError'
+  return error
+}
+
+export class WorkerReadable extends EventEmitter {
+  private isDestroyed = false
+  private isEnded = false
   private encoding: string | undefined
-  private readonly pending: string[] = []
+  private readonly pending: PendingReadableItem[] = []
   private readonly waiters: Array<(result: IteratorResult<string | Buffer>) => void> = []
+
+  get readableEnded(): boolean { return this.isEnded }
+  get destroyed(): boolean { return this.isDestroyed }
 
   setEncoding(encoding?: string): this {
     this.encoding = typeof encoding === 'string' ? encoding.toLowerCase() : undefined
@@ -120,18 +157,25 @@ class WorkerReadable extends EventEmitter {
   pause(): this { return this }
   resume(): this { return this }
 
-  private format(text: string): string | Buffer {
-    return this.encoding === 'utf8' || this.encoding === 'utf-8' ? text : Buffer.from(text, 'utf8')
+  private textEncoding(): boolean {
+    return this.encoding === 'utf8' || this.encoding === 'utf-8'
+  }
+
+  private formatItem(item: PendingReadableItem): string | Buffer {
+    if ('bytes' in item) {
+      return this.textEncoding() ? Buffer.from(item.bytes).toString('utf8') : Buffer.from(item.bytes)
+    }
+    return this.textEncoding() ? item.text : Buffer.from(item.text, 'utf8')
   }
 
   private deliverWaiters(): void {
     while (this.waiters.length > 0) {
       const waiter = this.waiters.shift() as (result: IteratorResult<string | Buffer>) => void
       if (this.pending.length > 0) {
-        waiter({ value: this.format(this.pending.shift() as string), done: false })
+        waiter({ value: this.formatItem(this.pending.shift() as PendingReadableItem), done: false })
         continue
       }
-      if (this.destroyed || this.ended) {
+      if (this.isDestroyed || this.isEnded) {
         waiter({ value: undefined, done: true })
         continue
       }
@@ -140,28 +184,38 @@ class WorkerReadable extends EventEmitter {
     }
   }
 
-  push(text: string): void {
-    if (this.destroyed || this.ended || text === '') return
+  private enqueue(item: PendingReadableItem): void {
+    if (this.isDestroyed || this.isEnded) return
     if (this.listenerCount('data') > 0 && this.waiters.length === 0) {
-      this.emit('data', this.format(text))
+      this.emit('data', this.formatItem(item))
       return
     }
-    this.pending.push(text)
-    this.emit('data', this.format(text))
+    this.pending.push(item)
+    if (this.listenerCount('data') > 0) this.emit('data', this.formatItem(item))
     this.deliverWaiters()
   }
 
+  push(text: string): void {
+    if (text === '') return
+    this.enqueue({ text })
+  }
+
+  pushBytes(bytes: Uint8Array): void {
+    if (bytes.byteLength === 0) return
+    this.enqueue({ bytes: bytes.slice() })
+  }
+
   finish(): void {
-    if (this.destroyed || this.ended) return
-    this.ended = true
+    if (this.isDestroyed || this.isEnded) return
+    this.isEnded = true
     this.deliverWaiters()
     this.emit('end')
   }
 
   destroy(): void {
-    if (this.destroyed) return
-    this.destroyed = true
-    this.ended = true
+    if (this.isDestroyed) return
+    this.isDestroyed = true
+    this.isEnded = true
     this.pending.length = 0
     this.deliverWaiters()
     this.emit('close')
@@ -172,9 +226,9 @@ class WorkerReadable extends EventEmitter {
     return {
       next(): Promise<IteratorResult<string | Buffer>> {
         if (self.pending.length > 0) {
-          return Promise.resolve({ value: self.format(self.pending.shift() as string), done: false })
+          return Promise.resolve({ value: self.formatItem(self.pending.shift() as PendingReadableItem), done: false })
         }
-        if (self.destroyed || self.ended) return Promise.resolve({ value: undefined, done: true })
+        if (self.isDestroyed || self.isEnded) return Promise.resolve({ value: undefined, done: true })
         return new Promise(resolve => { self.waiters.push(resolve) })
       },
       return(): Promise<IteratorResult<string | Buffer>> {
@@ -188,17 +242,70 @@ class WorkerReadable extends EventEmitter {
   }
 }
 
-class WorkerWritable extends EventEmitter {
-  private text = ''
+export class WorkerWritable extends EventEmitter {
+  private readonly chunks: Uint8Array[] = []
+  private ended = false
+  private destroyed = false
+
   write(chunk: string | Uint8Array): boolean {
-    this.text += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+    if (this.destroyed) return false
+    const bytes = typeof chunk === 'string'
+      ? new TextEncoder().encode(chunk)
+      : chunk.slice()
+    this.chunks.push(bytes)
     return true
   }
+
   end(chunk?: string | Uint8Array): void {
     if (chunk !== undefined) this.write(chunk)
+    if (this.ended) return
+    this.ended = true
     this.emit('finish')
   }
-  contents(): string { return this.text }
+
+  destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+    this.emit('close')
+  }
+
+  private merged(): Uint8Array {
+    const total = this.chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+    const out = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of this.chunks) {
+      out.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return out
+  }
+
+  contents(): string {
+    return new TextDecoder().decode(this.merged())
+  }
+
+  readBytes(signal?: AbortSignal): Promise<Uint8Array> {
+    if (this.ended || this.destroyed) return Promise.resolve(this.merged())
+    if (signal?.aborted === true) return Promise.reject(abortReason(signal))
+    return new Promise<Uint8Array>((resolvePromise, rejectPromise) => {
+      const cleanup = (): void => {
+        this.off('finish', onDone)
+        this.off('close', onDone)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onDone = (): void => {
+        cleanup()
+        resolvePromise(this.merged())
+      }
+      const onAbort = (): void => {
+        cleanup()
+        rejectPromise(abortReason(signal as AbortSignal))
+      }
+      this.once('finish', onDone)
+      this.once('close', onDone)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
 }
 
 export class WorkerChildProcess extends EventEmitter {
@@ -247,6 +354,65 @@ function shellScriptOf(argv: readonly string[]): string | undefined {
   const [program, flag, script] = argv
   if ((program !== 'bash' && program !== 'sh') || flag !== '-c') return undefined
   return script ?? ''
+}
+
+function positiveInt(value: string | undefined): number | undefined {
+  if (value === undefined || !/^[1-9]\d*$/u.test(value)) return undefined
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
+function parsePdfInfoArgs(args: readonly string[]): { ok: true } | { ok: false; error: string } {
+  if (args.length !== 1 || args[0] !== '-') return { ok: false, error: 'invalid arguments' }
+  return { ok: true }
+}
+
+interface PdfToPpmOptions {
+  readonly dpi?: number
+  readonly firstPage?: number
+  readonly lastPage?: number
+  readonly useCropBox?: boolean
+}
+
+function parsePdfToPpmArgs(args: readonly string[]): { ok: true; options: PdfToPpmOptions } | { ok: false; error: string } {
+  let hasPng = false
+  let hasDash = false
+  let useCropBox = false
+  let dpi: number | undefined
+  let firstPage: number | undefined
+  let lastPage: number | undefined
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index] as string
+    if (arg === '-png') { hasPng = true; continue }
+    if (arg === '-cropbox') { useCropBox = true; continue }
+    if (arg === '-r' || arg === '-f' || arg === '-l') {
+      const value = positiveInt(args[++index])
+      if (value === undefined) return { ok: false, error: `invalid value for ${arg}` }
+      if (arg === '-r') dpi = value
+      else if (arg === '-f') firstPage = value
+      else lastPage = value
+      continue
+    }
+    if (arg === '-') {
+      if (hasDash || index !== args.length - 1) return { ok: false, error: 'unexpected input argument' }
+      hasDash = true
+      continue
+    }
+    return { ok: false, error: `unknown option ${arg}` }
+  }
+  if (!hasPng || !hasDash) return { ok: false, error: 'requires -png and -' }
+  if (firstPage !== undefined && lastPage !== undefined && firstPage > lastPage) {
+    return { ok: false, error: 'first page exceeds last page' }
+  }
+  return {
+    ok: true,
+    options: {
+      ...(dpi === undefined ? {} : { dpi }),
+      ...(firstPage === undefined ? {} : { firstPage }),
+      ...(lastPage === undefined ? {} : { lastPage }),
+      ...(useCropBox ? { useCropBox: true } : {}),
+    },
+  }
 }
 
 type RawShellFs = ReturnType<typeof requireActiveVfs> & {
@@ -424,6 +590,83 @@ export function createChildProcessModule(options: ChildProcessModuleOptions): Ch
           } catch (error) {
             emit('stderr', `rg: ${error instanceof Error ? error.message : String(error)}\n`)
             settle(2)
+          }
+          return
+        }
+        const pdfProgram = baseName(program)
+        if (pdfProgram === 'pdfinfo' || pdfProgram === 'pdftoppm') {
+          const parsed = pdfProgram === 'pdfinfo' ? parsePdfInfoArgs(args) : parsePdfToPpmArgs(args)
+          if (!parsed.ok) {
+            emit('stderr', `${pdfProgram}: ${parsed.error}\n`)
+            settle(2)
+            return
+          }
+          const runPdf = options.runPdf
+          if (runPdf === undefined) {
+            emit('stderr', `${pdfProgram}: PDF renderer is not configured\n`)
+            settle(2)
+            return
+          }
+          releaseSpawnBusy = options.beginBusy?.()
+          const stop = new AbortController()
+          let pdfSettled = false
+          const settlePdf = (code: number): void => {
+            if (pdfSettled) return
+            pdfSettled = true
+            releaseBusy()
+            settle(code)
+          }
+          entry.process = {
+            interrupt: () => {
+              if (pdfSettled) return
+              stop.abort(new Error('SIGTERM'))
+              settlePdf(130)
+            },
+            destroy: () => {
+              if (pdfSettled) return
+              stop.abort(new Error('SIGKILL'))
+              settlePdf(130)
+            },
+          }
+          if (entry.signal !== undefined) {
+            if (entry.signal === 'SIGKILL') entry.process.destroy()
+            else entry.process.interrupt()
+            return
+          }
+          try {
+            if (child.stdin === null) throw new Error('stdin pipe is required')
+            const pdf = await child.stdin.readBytes(stop.signal)
+            if (pdfSettled || stop.signal.aborted) return
+            const runOptions: PdfToPpmOptions = pdfProgram === 'pdfinfo'
+              ? {}
+              : (parsed as { ok: true; options: PdfToPpmOptions }).options
+            const result = await runPdf({
+              op: pdfProgram === 'pdfinfo' ? 'info' : 'render',
+              pdf,
+              ...runOptions,
+              signal: stop.signal,
+            })
+            if (pdfSettled || stop.signal.aborted) return
+            if (!result.ok) {
+              const message = result.error ?? `${pdfProgram} failed`
+              emit('stderr', message.endsWith('\n') ? message : `${message}\n`)
+              settlePdf(result.invalidDocument === true ? 1 : 2)
+              return
+            }
+            if (pdfProgram === 'pdfinfo') {
+              emit('stdout', `Pages: ${String(result.pageCount)}\n`)
+            } else {
+              for (const png of result.pngs ?? []) child.stdout?.pushBytes(png)
+            }
+            settlePdf(0)
+          } catch (error) {
+            if (pdfSettled) return
+            if (stop.signal.aborted) {
+              settlePdf(130)
+              return
+            }
+            emit('stderr', `${pdfProgram}: ${error instanceof Error ? error.message : String(error)}\n`)
+            settlePdf(2)
           }
           return
         }
