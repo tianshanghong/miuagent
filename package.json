@@ -18,6 +18,13 @@
     "deploy:cf": "npm run pack:vfs && npm run pack:extension && npm run build && wrangler deploy",
     "deploy:cf:prod": "npm run pack:vfs && npm run pack:extension && npm run build && wrangler deploy --config wrangler.prod.jsonc"
   },
+  "overrides": {
+    "tar": "8.2.1",
+    "@modelcontextprotocol/server": "2.3.0",
+    "@modelcontextprotocol/client": "2.3.0",
+    "@modelcontextprotocol/core": "2.3.0",
+    "fflate": "0.8.4"
+  },
   "dependencies": {
     "@deepseek-ai/dsh": "0.3.0-rc.5",
     "@deepseek-ai/dsh-client-modules": "0.3.0-rc.5",
@@ -28,7 +35,7 @@
     "@deepseek-ai/dsh-experimental-webworker-runtime": "0.3.0-rc.5",
     "@fontsource-variable/inter": "5.3.2",
     "@fontsource/newsreader": "5.3.1",
-    "@hono/node-server": "^1.19.11",
+    "@hono/node-server": "2.1.13",
     "@sqlite.org/sqlite-wasm": "3.55.0-build1",
     "hono": "^4.12.5",
     "immer": "^10.1.1",

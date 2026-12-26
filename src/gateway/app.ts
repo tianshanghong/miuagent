@@ -698,6 +698,7 @@ export function applySecurityHeaders(headers: Headers, pathname: string): void {
   headers.set('X-Frame-Options', 'DENY')
   const contentType = (headers.get('content-type') ?? '').toLowerCase()
   if (contentType.includes('text/html')) {
+    if (!contentType.includes('charset=')) headers.set('Content-Type', 'text/html; charset=utf-8')
     headers.set('Content-Security-Policy', HTML_CSP)
     if (!headers.has('cache-control')) headers.set('cache-control', 'no-cache')
   } else if (pathname.startsWith('/assets/') && contentType.includes('javascript')) {

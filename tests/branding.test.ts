@@ -804,6 +804,10 @@ describe('packed miuAgent brand assets', () => {
     expect(sitemap.match(/hreflang="en"/g)).toHaveLength(2)
     expect(sitemap.match(/hreflang="zh-Hans"/g)).toHaveLength(2)
     expect(sitemap.match(/hreflang="x-default"/g)).toHaveLength(2)
+    const indexNowKey = '7c4e9a2b8f1d4063a5c2e8b0d3f7194a'
+    const indexNowPath = resolve(process.cwd(), 'public', `${indexNowKey}.txt`)
+    expect(existsSync(indexNowPath)).toBe(true)
+    expect(readFileSync(indexNowPath, 'utf8').trim()).toBe(indexNowKey)
     const llms = readFileSync(resolve(process.cwd(), 'public', 'llms.txt'), 'utf8')
     expect(llms).toContain('https://miuagent.com/')
     expect(llms).toContain('https://miuagent.com/zh')

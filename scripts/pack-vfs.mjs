@@ -26,6 +26,42 @@ const scopeRoot = join(modulesRoot, '@deepseek-ai')
 const dshDir = realpathSync(dirname(require.resolve('@deepseek-ai/dsh/package.json')))
 const installation = { name: '@deepseek-ai/dsh', manifest: join(dshDir, 'package.json') }
 
+/**
+ * node-tar 8's minified ESM entry points use compact `yield*` expressions that
+ * the webworker transform rejects as an expression statement. Point the local
+ * package's ESM exports at its own equivalent unminified raw modules for the
+ * duration of packing, restoring the original manifest afterwards so
+ * node_modules/ is left untouched.
+ *
+ * Note: tar@8 changed list() to a Promise API, which is no longer compatible
+ * with @deepseek-ai/dsh-upstream-skills's tar@7 stream usage. That path is
+ * unreachable in the browser runtime because cross-origin GitHub tarball fetches
+ * are blocked there; remove this temporary compatibility shim once upstream
+ * @deepseek-ai/dsh upgrades to tar@8.
+ */
+function preferRawTarEsm() {
+  const manifestPath = require.resolve('tar/package.json')
+  const original = readFileSync(manifestPath, 'utf8')
+  const manifest = JSON.parse(original)
+  const rewrites = [
+    [manifest.exports?.['.']?.import, './dist/esm/index.min.js', './dist/esm/server/index.js'],
+    [manifest.exports?.['./core']?.import, './dist/esm/core.min.js', './dist/esm/index.js'],
+  ]
+  let changed = false
+  for (const [entry, minified, raw] of rewrites) {
+    if (entry?.default === minified) {
+      entry.default = raw
+      changed = true
+    }
+  }
+  if (!changed) return () => {}
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+  console.log('vfs pack: switched tar ESM exports to unminified modules for webworker transform')
+  return () => {
+    writeFileSync(manifestPath, original)
+  }
+}
+
 /** Every @deepseek-ai package installed in node_modules is a workspace entry for reachability. */
 function scanWorkspaces() {
   const map = new Map()
@@ -171,14 +207,20 @@ for (const [id, build] of overrides) {
 }
 homePatch.push({ insert: [{ id: 'ui-brand-miuagent', name: 'miuagent-branding' }] })
 
-const result = packVfsImage({
-  profile: PROFILE,
-  roster: resolvedRoster,
-  installation,
-  workspaces,
-  resolveFrom: root,
-  homePatch,
-})
+const restoreTarExports = preferRawTarEsm()
+let result
+try {
+  result = packVfsImage({
+    profile: PROFILE,
+    roster: resolvedRoster,
+    installation,
+    workspaces,
+    resolveFrom: root,
+    homePatch,
+  })
+} finally {
+  restoreTarExports()
+}
 
 if (result.missing.length > 0) {
   console.error(`VFS pack failed: ${result.missing.length} unresolved dependencies:`)

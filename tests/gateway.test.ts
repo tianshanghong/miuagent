@@ -706,6 +706,13 @@ describe('gateway configuration fail-closed checks', () => {
     const htmlHeaders = new Headers({ 'content-type': 'text/html; charset=utf-8' })
     applySecurityHeaders(htmlHeaders, '/')
     expect(htmlHeaders.get('content-security-policy')).toBe(HTML_CSP)
+    expect(htmlHeaders.get('content-type')).toBe('text/html; charset=utf-8')
+    const htmlNoCharset = new Headers({ 'content-type': 'text/html' })
+    applySecurityHeaders(htmlNoCharset, '/zh')
+    expect(htmlNoCharset.get('content-type')).toBe('text/html; charset=utf-8')
+    const htmlWithCharset = new Headers({ 'content-type': 'text/html; charset=iso-8859-1' })
+    applySecurityHeaders(htmlWithCharset, '/zh')
+    expect(htmlWithCharset.get('content-type')).toBe('text/html; charset=iso-8859-1')
 
     const { app } = makeApp()
     const response = await app.request('http://localhost/wasm/sqlite3.test.wasm')
