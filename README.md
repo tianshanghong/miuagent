@@ -69,6 +69,8 @@ The optional gateway proxy exists only to forward model requests and apply quota
 
 Most remote MCP servers that send proper CORS headers work directly with no extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests or runs on localhost / an intranet without CORS headers.
 
+<a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
+
 - **Chrome Web Store (recommended):** https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
 - **Manual / offline download (.zip):** https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
 - **Source review:** [`extension/`](./extension)

@@ -120,11 +120,12 @@ main { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
 .lede { font-size: clamp(16px, 2vw, 19px); line-height: 1.6; max-width: 720px; margin: 0 auto 26px; }
 .cta-row { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-bottom: 26px; }
 .button {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   padding: 11px 20px; border-radius: 10px; border: 1px solid transparent;
   font-weight: 600; font-size: 15px; text-decoration: none;
   transition: background-color .15s ease, transform .15s ease, border-color .15s ease;
 }
+.button-icon { width: 20px; height: 20px; flex: none; display: block; }
 .button:hover { transform: translateY(-1px); }
 .button-primary { background: var(--primary); color: var(--on-primary); }
 .button-primary:hover { background: var(--primary-hover); color: var(--on-primary); }

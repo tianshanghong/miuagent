@@ -69,6 +69,8 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
 大多数正确返回 CORS 头的远端 MCP 服务器可直接使用，无需扩展。只有远端 MCP 阻止浏览器 CORS 请求，或位于无 CORS 头的 localhost / 内网时，才需要安装可选的 **miuAgent Companion MCP Bridge**（MV3、无额外权限、源码可审查）。
 
+<a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
+
 - **Chrome 应用商店（推荐）：** https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
 - **手动/离线下载（.zip）：** https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
 - **源码审查：** [`extension/`](./extension)

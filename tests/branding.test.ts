@@ -744,6 +744,10 @@ describe('packed miuAgent brand assets', () => {
       expect(html).toContain('id="faq"')
       expect(html).toContain('id="open-source"')
       expect(html).toContain('https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea')
+      expect(html).toContain('class="button-icon"')
+      for (const color of ['#EA4335', '#FBBC05', '#34A853', '#4285F4']) {
+        expect(html).toContain(color)
+      }
       expect(html).toContain('/downloads/miuagent-companion-v0.1.0.zip')
       expect(html).toContain('https://github.com/tianshanghong/miuagent')
       expect(html).toContain(sealPath)
@@ -835,6 +839,8 @@ describe('packed miuAgent brand assets', () => {
     expect(readmeEn).toContain('https://github.com/tianshanghong/miuagent')
     expect(readmeEn).toContain('cp wrangler.jsonc wrangler.prod.jsonc')
     expect(readmeEn).toContain('https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea')
+    expect(readmeEn).toContain('./public/chrome-web-store-badge.png')
+    expect(readmeEn).toContain('width="206" height="58"')
     expect(readmeEn).toContain('npm run deploy:cf:prod')
     expect(readmeZh).toContain('# miuAgent — DeepSeek Harness 网页版（免安装，浏览器本地运行）')
     expect(readmeZh).toContain('网页版')
@@ -844,11 +850,19 @@ describe('packed miuAgent brand assets', () => {
     expect(readmeZh).toContain('https://miuagent.com/app')
     expect(readmeZh).toContain('cp wrangler.jsonc wrangler.prod.jsonc')
     expect(readmeZh).toContain('https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea')
+    expect(readmeZh).toContain('./public/chrome-web-store-badge.png')
+    expect(readmeZh).toContain('width="206" height="58"')
     expect(readmeZh).toContain('npm run deploy:cf:prod')
     const ogCard = readFileSync(resolve(process.cwd(), 'public', 'og-card.png'))
     expect([...ogCard.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     expect(ogCard.readUInt32BE(16)).toBe(1200)
     expect(ogCard.readUInt32BE(20)).toBe(630)
+
+    const cwsBadge = readFileSync(resolve(process.cwd(), 'public', 'chrome-web-store-badge.png'))
+    expect([...cwsBadge.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    expect(cwsBadge.readUInt32BE(16)).toBe(340)
+    expect(cwsBadge.readUInt32BE(20)).toBe(96)
+    expect(cwsBadge.byteLength).toBeLessThanOrEqual(20_000)
 
     expect(readFileSync(resolve(process.cwd(), 'LICENSE'), 'utf8')).toContain('MIT License')
 
