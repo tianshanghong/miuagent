@@ -10,10 +10,7 @@ import { alsCausality, runAtAsyncContextRoot } from '@deepseek-ai/dsh-experiment
 import { installAsyncContextHooks } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/polyfill/async-context/async-context-hooks.ts'
 import { whenRequestListener } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/builtin_modules/implemented/http.ts'
 import { installTimerGlobals } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/globals/timers.ts'
-import { installProcessGlobal } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/globals/process.ts'
 import { installCryptoGlobals } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/globals/crypto.ts'
-import { isShellStartFrame } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/protocol.ts'
-import { runShellProcess } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/host.ts'
 import type { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { parseTar, packTar } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/tar.ts'
 import { inflateImage } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/image-gzip.ts'
@@ -627,12 +624,6 @@ self.addEventListener('message', (event: MessageEvent) => {
   if (host === undefined && isDshWebShellStartFrame(data)) {
     shellRole = true
     runDshWebShellProcess(data, self)
-    return
-  }
-  if (host === undefined && isShellStartFrame(data)) {
-    shellRole = true
-    installProcessGlobal({ cwd: data.cwd, env: data.env })
-    runShellProcess(data, self)
     return
   }
   if (shellRole) return

@@ -557,10 +557,9 @@ export class LocalMountManager {
   ): Promise<void> {
     const relPath = frame.path
     if (!validateLocalRelativePath(relPath)) return
-    if (frame.kind === 'write' && frame.appendedFrom === undefined) {
-      mount.dropNextAppend.delete(relPath)
-    }
-    if (frame.kind === 'write' && frame.appendedFrom !== undefined && mount.dropNextAppend.has(relPath)) {
+    if (frame.kind === 'write' && mount.dropNextAppend.has(relPath)) {
+      // A stale stateless truncate was rejected and disk bytes were synced
+      // back; drop the follow-up write from that same VFS operation too.
       mount.dropNextAppend.delete(relPath)
       await this.resyncLatestToVfs(mount, relPath)
       return

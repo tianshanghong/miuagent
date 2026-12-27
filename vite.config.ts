@@ -17,6 +17,19 @@ function nodeModuleStub(): Plugin {
   }
 }
 
+/** Map Node's zlib builtin to the fflate-backed browser shim for just-bash gzip commands. */
+function nodeZlibShim(): Plugin {
+  const shim = resolve(root, 'src/worker/zlib-shim.ts')
+  return {
+    name: 'dsh-node-zlib-shim',
+    enforce: 'pre',
+    resolveId(id) {
+      if (id === 'node:zlib' || id === 'zlib') return shim
+      return undefined
+    },
+  }
+}
+
 /** Emit the app HTML entry at dist/public/app/index.html instead of its source-relative path. */
 function flattenHtmlEntry(): Plugin {
   return {
@@ -58,7 +71,7 @@ export default defineConfig({
   root,
   base: '/',
   publicDir: resolve(root, 'public'),
-  plugins: [nodeModuleStub(), flattenHtmlEntry(), pruneSqliteFallbackAssets()],
+  plugins: [nodeZlibShim(), nodeModuleStub(), flattenHtmlEntry(), pruneSqliteFallbackAssets()],
   define: {
     'process.execArgv': '[]',
     'process.versions.node': '"0.0.0"',
@@ -68,6 +81,7 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
+    plugins: () => [nodeZlibShim(), nodeModuleStub()],
   },
   build: {
     outDir: resolve(root, 'dist/public'),

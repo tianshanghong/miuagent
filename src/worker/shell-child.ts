@@ -1,16 +1,13 @@
 import '../shared/runtime-polyfills.ts'
 /**
- * Shell child worker half for dsh-web: the upstream shell process protocol
- * plus registered python/python3 programs that forward execution to the Host
- * Worker (`py-exec` / `py-reply`), which supervises the double-sandboxed
- * Pyodide runtime.
+ * Shell child worker half for dsh-web: lazily loads `just-bash/browser` only
+ * when a shell command starts, adapts the eight binary Host RPC primitives to
+ * just-bash's `IFileSystem`, and registers python/python3 (forwarded to the
+ * Host's double-sandboxed Pyodide bridge) plus a fixed browser `uname`.
  */
-import { runShellCommand, runShellProgram } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/interpret.ts'
-import { filesystemError } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/fs-access.ts'
-import { standardPrograms } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/programs/index.ts'
-import type { ShellDirent, ShellFileSystem, ShellProgram, ShellStats } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/types.ts'
-import type { FilesystemOperation } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/protocol.ts'
-import { registerExtendedShellPrograms } from './shell-programs.ts'
+import type { CommandName, CustomCommand, ExecOptions, ResolvedCommandContext } from 'just-bash/browser'
+import { BROWSER_SHELL_EXCLUDED_COMMANDS } from './browser-shell-commands.ts'
+import { createJustBashFilesystem, type FilesystemRpcOperation } from './just-bash-fs.ts'
 
 export interface DshWebShellStartFrame {
   readonly t: 'dsh-web:shell-start'
@@ -38,11 +35,6 @@ export interface PyReplyFrame {
   readonly stderr: string
 }
 
-export interface BinaryShellFileSystem extends ShellFileSystem {
-  readBytes?(path: string): Promise<Uint8Array>
-  writeBytes?(path: string, bytes: Uint8Array): Promise<void>
-}
-
 export interface DshWebShellScope {
   postMessage(frame: unknown): void
   addEventListener(type: 'message', listener: (event: MessageEvent) => void): void
@@ -54,58 +46,131 @@ export function isDshWebShellStartFrame(data: unknown): data is DshWebShellStart
   return typeof data === 'object' && data !== null && (data as { t?: unknown }).t === 'dsh-web:shell-start'
 }
 
-interface ActiveShellRuntime {
-  readonly scope: DshWebShellScope
-  readonly pendingPython: Map<number, (frame: PyReplyFrame) => void>
-  nextPythonId: number
+/** Quote one argv word for just-bash's shell parser. */
+export function quoteSingle(value: string): string {
+  return `'${value.replace(/'/gu, `'\\''`)}'`
 }
 
-let activeRuntime: ActiveShellRuntime | undefined
+const DEFAULT_PATH = '/dsh/bin:/usr/bin:/bin'
+const textDecoder = new TextDecoder()
 
-const pythonShellProgram: ShellProgram = (argv, io, state) => {
-  const runtime = activeRuntime
-  if (runtime === undefined) throw new Error('python: shell child runtime is not active')
-  if (state.signal?.aborted === true) return 130
-  return new Promise<number>((resolvePromise) => {
-    const id = ++runtime.nextPythonId
-    let settled = false
-    const finish = (exitCode: number, stdout: string, stderr: string): void => {
-      if (settled) return
-      settled = true
-      state.signal?.removeEventListener('abort', onAbort)
-      runtime.pendingPython.delete(id)
-      if (state.signal?.aborted === true) {
-        resolvePromise(130)
-        return
+function environmentWithPath(source: Record<string, string>): Record<string, string> {
+  const env = { ...source }
+  const current = env.PATH
+  if (current === undefined || current === '') {
+    env.PATH = DEFAULT_PATH
+    return env
+  }
+  const parts = current.split(':').filter(part => part !== '')
+  for (const dir of DEFAULT_PATH.split(':')) {
+    if (!parts.includes(dir)) parts.push(dir)
+  }
+  env.PATH = parts.join(':')
+  return env
+}
+
+/** Decode just-bash's opaque latin1-shaped ByteString stdin as UTF-8 text. */
+export function decodeByteStringUtf8(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) return ''
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) > 0xff) return value
+  }
+  const bytes = new Uint8Array(value.length)
+  for (let index = 0; index < value.length; index += 1) bytes[index] = value.charCodeAt(index)
+  return textDecoder.decode(bytes)
+}
+
+interface FailureFrame {
+  readonly code?: string
+  readonly message: string
+}
+
+function rpcError(failure: FailureFrame): Error & { code: string } {
+  const error = new Error(failure.message) as Error & { code: string }
+  error.code = failure.code ?? 'EIO'
+  return error
+}
+
+const UNAME_FIELDS = {
+  s: 'Linux',
+  n: 'dsh-web-browser',
+  r: 'dsh-web-browser',
+  v: '#1 SMP dsh-web',
+  m: 'wasm32',
+  o: 'GNU/Linux',
+} as const
+
+type UnameKey = keyof typeof UNAME_FIELDS
+const UNAME_ORDER: readonly UnameKey[] = ['s', 'n', 'r', 'v', 'm', 'o']
+
+function unameCommand(): CustomCommand {
+  return {
+    name: 'uname',
+    async execute(args: readonly string[]) {
+      let all = false
+      const selected = new Set<UnameKey>()
+      for (const arg of args) {
+        if (arg === '--all') { all = true; continue }
+        if (arg === '--kernel-name') { selected.add('s'); continue }
+        if (arg === '--nodename') { selected.add('n'); continue }
+        if (arg === '--kernel-release') { selected.add('r'); continue }
+        if (arg === '--kernel-version') { selected.add('v'); continue }
+        if (arg === '--machine') { selected.add('m'); continue }
+        if (arg === '--operating-system') { selected.add('o'); continue }
+        if (arg.startsWith('-') && arg.length > 1) {
+          for (const flag of arg.slice(1)) {
+            if (flag === 'a') all = true
+            else if (flag === 's') selected.add('s')
+            else if (flag === 'n') selected.add('n')
+            else if (flag === 'r') selected.add('r')
+            else if (flag === 'v') selected.add('v')
+            else if (flag === 'm') selected.add('m')
+            else if (flag === 'o') selected.add('o')
+            else return { stdout: '', stderr: `uname: invalid option -- '${flag}'\n`, exitCode: 1 }
+          }
+          continue
+        }
+        return { stdout: '', stderr: `uname: extra operand '${arg}'\n`, exitCode: 1 }
       }
-      if (stdout !== '') io.out(stdout)
-      if (stderr !== '') io.err(stderr)
-      resolvePromise(exitCode)
-    }
-    const onAbort = (): void => { finish(130, '', '') }
-    state.signal?.addEventListener('abort', onAbort, { once: true })
-    runtime.pendingPython.set(id, (frame) => { finish(frame.exitCode, frame.stdout, frame.stderr) })
-    const frame: PyExecFrame = {
-      t: 'py-exec',
-      id,
-      argv: [...argv],
-      cwd: state.cwd,
-      env: { ...state.environment },
-      stdin: io.stdin,
-    }
-    runtime.scope.postMessage(frame)
-  })
+      if (args.length === 0) selected.add('s')
+      const keys = all ? UNAME_ORDER : UNAME_ORDER.filter(key => selected.has(key))
+      return { stdout: `${keys.map(key => UNAME_FIELDS[key]).join(' ')}\n`, stderr: '', exitCode: 0 }
+    },
+  }
 }
 
-/** Register python/python3 in the shell command table of this worker realm. */
-export function registerDshWebShellPrograms(): void {
-  const programs = standardPrograms() as unknown as Map<string, ShellProgram>
-  programs.set('python', pythonShellProgram)
-  programs.set('python3', pythonShellProgram)
-  registerExtendedShellPrograms(programs)
-}
 
-registerDshWebShellPrograms()
+function whichCommand(): CustomCommand {
+  return {
+    name: 'which',
+    async execute(args: readonly string[], ctx: ResolvedCommandContext) {
+      const silent = args.includes('-s') || args.includes('--silent')
+      const names = args.filter(arg => !arg.startsWith('-'))
+      if (names.length === 0) return { stdout: '', stderr: '', exitCode: 1 }
+      const registered = new Set(ctx.getRegisteredCommands?.() ?? [])
+      const pathDirs = (ctx.env.get('PATH') ?? '/usr/bin:/bin').split(':').filter(dir => dir !== '')
+      let stdout = ''
+      let exitCode = 0
+      for (const name of names) {
+        let found: string | undefined
+        if (registered.has(name)) {
+          found = `/usr/bin/${name}`
+        } else {
+          for (const dir of pathDirs) {
+            const candidate = ctx.fs.resolvePath(dir, name)
+            if (await ctx.fs.exists(candidate)) { found = candidate; break }
+          }
+        }
+        if (found === undefined) {
+          exitCode = 1
+          continue
+        }
+        if (!silent) stdout += `${found}\n`
+      }
+      return { stdout, stderr: '', exitCode }
+    },
+  }
+}
 
 /** Run one dsh-web shell command in this child Worker, then close. */
 export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWebShellScope): void {
@@ -113,10 +178,12 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
   const pendingPython = new Map<number, (frame: PyReplyFrame) => void>()
   const stopping = new AbortController()
   let nextCall = 0
-  activeRuntime = { scope, pendingPython, nextPythonId: 0 }
+  let nextPythonId = 0
 
   scope.addEventListener('message', (event: MessageEvent) => {
-    const frame = event.data as { t?: unknown; id?: unknown; value?: unknown; failure?: { code?: string; message: string } }
+    const frame = event.data as {
+      t?: unknown; id?: unknown; value?: unknown; failure?: FailureFrame
+    } | null
     if (frame === null || typeof frame !== 'object') return
     if (frame.t === 'shell-signal') {
       stopping.abort(new Error('killed by signal'))
@@ -132,10 +199,11 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
     if (waiting === undefined) return
     pendingFs.delete(frame.id as number)
     if (frame.failure === undefined) waiting.resolve(frame.value)
-    else waiting.reject(filesystemError(frame.failure.code ?? 'EIO', 'fs', frame.failure.message))
+    else waiting.reject(rpcError(frame.failure))
   })
 
-  const call = async (op: FilesystemOperation | 'readBytes' | 'writeBytes', args: readonly unknown[]): Promise<unknown> => {
+  const call = async (op: FilesystemRpcOperation, args: readonly unknown[]): Promise<unknown> => {
+    if (stopping.signal.aborted) throw new Error('shell process aborted')
     nextCall += 1
     const id = nextCall
     const reply = new Promise<unknown>((resolvePromise, rejectPromise) => {
@@ -145,40 +213,100 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
     return await reply
   }
 
-  const fs: BinaryShellFileSystem = {
-    stat: async (path: string) => await call('stat', [path]) as ShellStats | undefined,
-    list: async (path: string) => await call('list', [path]) as ShellDirent[],
-    readText: async (path: string) => await call('readText', [path]) as string,
-    writeText: async (path: string, text: string, append = false) => { await call('writeText', [path, text, append]) },
-    mkdir: async (path: string, recursive: boolean) => { await call('mkdir', [path, recursive]) },
-    remove: async (path: string, options: { recursive: boolean; force: boolean }) => { await call('remove', [path, options]) },
-    rename: async (from: string, to: string) => { await call('rename', [from, to]) },
-    readBytes: async (path: string) => await call('readBytes', [path]) as Uint8Array,
-    writeBytes: async (path: string, bytes: Uint8Array) => { await call('writeBytes', [path, bytes]) },
+  const fs = createJustBashFilesystem(call)
+  const env = environmentWithPath(start.env)
+
+  const pythonCommand = (name: 'python' | 'python3'): CustomCommand => ({
+    name,
+    async execute(args: readonly string[], ctx: ResolvedCommandContext) {
+      if (stopping.signal.aborted) return { stdout: '', stderr: '', exitCode: 130 }
+      const id = ++nextPythonId
+      return await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolvePromise) => {
+        let settled = false
+        const finish = (result: { stdout: string; stderr: string; exitCode: number }): void => {
+          if (settled) return
+          settled = true
+          stopping.signal.removeEventListener('abort', onAbort)
+          pendingPython.delete(id)
+          resolvePromise(result)
+        }
+        const onAbort = (): void => {
+          finish({ stdout: '', stderr: '', exitCode: 130 })
+        }
+        stopping.signal.addEventListener('abort', onAbort, { once: true })
+        pendingPython.set(id, (frame) => {
+          finish({ stdout: frame.stdout, stderr: frame.stderr, exitCode: frame.exitCode })
+        })
+        const exported = ctx.exportedEnv !== undefined
+          ? { ...ctx.exportedEnv }
+          : Object.fromEntries(ctx.env.entries())
+        const frame: PyExecFrame = {
+          t: 'py-exec',
+          id,
+          argv: [name, ...args],
+          cwd: ctx.cwd,
+          env: exported,
+          stdin: decodeByteStringUtf8(ctx.stdin),
+        }
+        scope.postMessage(frame)
+      })
+    },
+  })
+
+  const run = async (): Promise<void> => {
+    // Dynamic import keeps just-bash out of the Host Worker startup bundle and
+    // loads it as a separate lazy chunk only for shell execution.
+    const justBash = await import('just-bash/browser')
+    const excluded = new Set<string>(BROWSER_SHELL_EXCLUDED_COMMANDS)
+    const commands = justBash.getCommandNames()
+      .filter(name => !excluded.has(name)) as CommandName[]
+    const customCommands: CustomCommand[] = [
+      pythonCommand('python3'),
+      pythonCommand('python'),
+      unameCommand(),
+      whichCommand(),
+    ]
+    const bash = new justBash.Bash({
+      fs,
+      commands,
+      customCommands,
+      defenseInDepth: false,
+      executionLimits: { maxLoopIterations: 10_000 },
+    })
+
+    let commandLine: string
+    let argsOption: string[] | undefined
+    if (start.script !== undefined) {
+      commandLine = start.script
+    } else {
+      const [program = '', ...rest] = start.argv
+      commandLine = quoteSingle(program)
+      argsOption = rest
+    }
+    const options: ExecOptions = {
+      cwd: start.cwd,
+      env,
+      replaceEnv: true,
+      rawScript: true,
+      stdin: start.stdin,
+      signal: stopping.signal,
+      ...(argsOption === undefined ? {} : { args: argsOption }),
+    }
+    const result = await bash.exec(commandLine, options)
+    if (result.stdout !== '') scope.postMessage({ t: 'shell-out', stream: 'stdout', text: result.stdout })
+    if (result.stderr !== '') scope.postMessage({ t: 'shell-out', stream: 'stderr', text: result.stderr })
+    const code = stopping.signal.aborted && result.exitCode === 0 ? 130 : result.exitCode
+    scope.postMessage({ t: 'shell-exit', code })
+    scope.close()
   }
 
-  const options = {
-    cwd: start.cwd,
-    env: start.env,
-    stdin: start.stdin,
-    signal: stopping.signal,
-    fs,
-    onOutput: (stream: 'stdout' | 'stderr', text: string) => { scope.postMessage({ t: 'shell-out', stream, text }) },
-  }
-  const run = start.script === undefined
-    ? runShellProgram(start.argv, options)
-    : runShellCommand(start.script, options)
-  void run.then(
-    (outcome) => {
-      activeRuntime = undefined
-      scope.postMessage({ t: 'shell-exit', code: outcome.exitCode })
-      scope.close()
-    },
-    (error: unknown) => {
-      activeRuntime = undefined
-      scope.postMessage({ t: 'shell-out', stream: 'stderr', text: `bash: ${String(error)}\n` })
-      scope.postMessage({ t: 'shell-exit', code: 1 })
-      scope.close()
-    },
-  )
+  void run().catch((error: unknown) => {
+    scope.postMessage({
+      t: 'shell-out',
+      stream: 'stderr',
+      text: `bash: ${error instanceof Error ? error.message : String(error)}\n`,
+    })
+    scope.postMessage({ t: 'shell-exit', code: 1 })
+    scope.close()
+  })
 }

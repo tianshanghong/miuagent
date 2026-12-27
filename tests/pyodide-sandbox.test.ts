@@ -3,7 +3,6 @@ import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { setActiveVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/active.ts'
-import { standardPrograms } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/programs/index.ts'
 import { PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY } from '../src/generated/vfs-integrity.ts'
 import { expectedPyodideSha256, verifyPyodideResponse } from '../src/worker/fetch-guard.ts'
 import { applySecurityHeaders, HTML_CSP } from '../src/gateway/app.ts'
@@ -12,7 +11,7 @@ import {
   applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, installTmpAlias, normalizeTmpVfsPath,
   sanitizePyodideEnv, type PyodidePolicy, type PyodideVfs,
 } from '../src/worker/pyodide-host.ts'
-import { createChildProcessModule, parseLandlockPolicy, type PythonExecRequest, type PythonExecResult } from '../src/worker/shell-supervisor.ts'
+import { BROWSER_SHELL_COMMANDS, createChildProcessModule, parseLandlockPolicy, type PythonExecRequest, type PythonExecResult } from '../src/worker/shell-supervisor.ts'
 import { isDshWebShellStartFrame, runDshWebShellProcess } from '../src/worker/shell-child.ts'
 import { buildSandboxIframeHtml, buildSandboxSrcdoc, PyodideSandbox } from '../src/web/pyodide-sandbox.ts'
 import { buildPyodideWorkerSource } from '../src/web/pyodide-worker-source.ts'
@@ -614,8 +613,10 @@ describe('Pyodide asset loader and shell supervisor', () => {
     expect(killChild.kill('SIGKILL')).toBe(true)
     expect(killAborted).toBe(true)
     expect(secondWorker.terminated).toBe(true)
-    expect(standardPrograms().has('python')).toBe(true)
-    expect(standardPrograms().has('python3')).toBe(true)
+    expect(BROWSER_SHELL_COMMANDS.has('bash')).toBe(true)
+    expect(BROWSER_SHELL_COMMANDS.has('python')).toBe(false)
+    expect(BROWSER_SHELL_COMMANDS.has('python3')).toBe(false)
+    expect(BROWSER_SHELL_COMMANDS.has('uname')).toBe(false)
   })
 
   it('serves binary fs-call bytes with Landlock checks and allows /dsh/local under danger-full-access', async () => {
@@ -676,31 +677,78 @@ describe('Pyodide asset loader and shell supervisor', () => {
   })
 
   it('runs which python3 and pipeline/redirection through the shell child python programs', async () => {
-    const files = new Map<string, string>()
+    const vfs = new MemoryVfs()
+    vfs.mkdirSync('/dsh', { recursive: true })
     const pyExecs: Array<Record<string, unknown>> = []
     const events: Array<Record<string, unknown>> = []
+    const encoder = new TextEncoder()
+    const decoder = new TextDecoder()
     let listener: ((event: { data: unknown }) => void) | undefined
     let resolveExit: ((code: number) => void) | undefined
     const exit = new Promise<number>(resolvePromise => { resolveExit = resolvePromise })
     const emit = (data: unknown): void => { listener?.({ data }) }
-    const fsReply = (id: number, op: string, args: readonly unknown[], value?: unknown): void => {
+    const failure = (code: string, message: string): Error & { code: string } => {
+      const error = new Error(message) as Error & { code: string }
+      error.code = code
+      return error
+    }
+    const bytesOf = (value: unknown): Uint8Array => {
+      if (value instanceof Uint8Array) return value
+      if (value instanceof ArrayBuffer) return new Uint8Array(value)
+      return new Uint8Array(0)
+    }
+    const fsReply = (id: number, op: string, args: readonly unknown[]): void => {
       try {
-        let result = value
+        let result: unknown
         switch (op) {
-          case 'writeText': {
-            const [path, text, append] = args as [string, string, boolean?]
-            files.set(path, append === true ? `${files.get(path) ?? ''}${text}` : text)
+          case 'stat': {
+            const path = String(args[0])
+            if (path === '/dev/null') { result = { directory: false, size: 0, mtimeMs: 0, mode: 0o666 }; break }
+            if (!vfs.existsSync(path)) throw failure('ENOENT', `stat '${path}'`)
+            const stats = vfs.statSync(path)
+            result = { directory: stats.isDirectory(), size: stats.size, mtimeMs: stats.mtimeMs, mode: Number(stats.mode) & 0o777 }
             break
           }
-          case 'readText': result = files.get(args[0] as string); break
-          case 'stat': result = files.has(args[0] as string) ? { directory: false, size: 1, mtimeMs: 0 } : undefined; break
-          case 'list': result = []; break
-          case 'mkdir': case 'remove': case 'rename': break
+          case 'list': {
+            const path = String(args[0])
+            if (!vfs.existsSync(path)) throw failure('ENOENT', `list '${path}'`)
+            result = (vfs.readdirSync(path, { withFileTypes: true }) as Array<{ name: string; isDirectory(): boolean }>)
+              .map(entry => ({ name: entry.name, directory: entry.isDirectory() }))
+            break
+          }
+          case 'readBytes': {
+            const path = String(args[0])
+            if (path === '/dev/null') { result = new Uint8Array(0); break }
+            if (!vfs.existsSync(path)) throw failure('ENOENT', `read '${path}'`)
+            const data = vfs.readFileSync(path)
+            result = typeof data === 'string' ? encoder.encode(data) : data
+            break
+          }
+          case 'writeBytes': {
+            const path = String(args[0])
+            const bytes = bytesOf(args[1])
+            if (path === '/dev/null') { result = undefined; break }
+            if (args[2] === true) vfs.appendFileSync(path, bytes)
+            else vfs.writeFileSync(path, bytes)
+            break
+          }
+          case 'mkdir': vfs.mkdirSync(String(args[0]), { recursive: args[1] === true }); break
+          case 'remove': {
+            const options = (args[1] ?? {}) as { recursive?: boolean; force?: boolean }
+            vfs.rmSync(String(args[0]), { recursive: options.recursive === true, force: options.force === true })
+            break
+          }
+          case 'rename': vfs.renameSync(String(args[0]), String(args[1])); break
+          case 'chmod': vfs.chmodSync(String(args[0]), Number(args[1])); break
           default: throw new Error(`unexpected op ${op}`)
         }
         queueMicrotask(() => emit({ t: 'fs-reply', id, value: result }))
       } catch (error) {
-        queueMicrotask(() => emit({ t: 'fs-reply', id, failure: { message: String(error) } }))
+        const failureFrame = {
+          code: (error as { code?: string }).code ?? 'EIO',
+          message: error instanceof Error ? error.message : String(error),
+        }
+        queueMicrotask(() => emit({ t: 'fs-reply', id, failure: failureFrame }))
       }
     }
     const scope = {
@@ -728,11 +776,11 @@ describe('Pyodide asset loader and shell supervisor', () => {
       argv: [], cwd: '/dsh', env: {}, stdin: '',
     }, scope as never)
     expect(await exit).toBe(0)
-    expect(files.get('/dsh/which.txt')).toContain('python3')
+    expect(decoder.decode(vfs.readFileSync('/dsh/which.txt') as Uint8Array)).toContain('python3')
     expect(pyExecs).toHaveLength(1)
     expect(pyExecs[0]?.argv).toEqual(['python3', '-c', 'print(1)'])
     expect(pyExecs[0]?.stdin).toBe('hi\n')
-    expect(files.get('/dsh/out.txt')).toBe('PYS:hi\n')
+    expect(decoder.decode(vfs.readFileSync('/dsh/out.txt') as Uint8Array)).toBe('PYS:hi\n')
   })
 })
 

@@ -1083,12 +1083,12 @@ test('8. dual-sandbox Pyodide runs python3 from bash, verifies assets, blocks re
     const current = await readOpfs(page)
     return current.find(file => file.path === 'workspace/deepseek-harness/default-workspace/multiline.txt')?.text ?? ''
   }, { timeout: 20_000 }).toBe('L1\nL2\nTAIL')
-  // The built-in `wc -l` counts logical lines (including the unterminated
-  // final line), while the exact OPFS assertion proves the newline bytes.
+  // just-bash `wc -l` counts newline bytes only (2), while the exact OPFS
+  // assertion proves the unterminated final line was flushed without one.
   await expect.poll(async () => {
     const current = await readOpfs(page)
     return current.find(file => file.path === 'workspace/deepseek-harness/default-workspace/wc.txt')?.text.trim() ?? ''
-  }, { timeout: 20_000 }).toBe('3')
+  }, { timeout: 20_000 }).toBe('2')
 
   await sendMessage(page, 'run bash: python3 -c "print(\'CLEAN\')"')
   const cleanReply = page.getByText('Bash result:', { exact: false }).last()
@@ -1443,7 +1443,7 @@ test('13. enhanced shell commands work end-to-end in the browser Worker shell', 
     expect(text).toContain('e2e-dir/nested/deep.md')
     expect(text).not.toContain('e2e-dir/skip.md')
     expect(text).toContain('e2e-dir')
-    expect(text).toContain('diff is a shell builtin')
+    expect(text).toMatch(/diff is \S*diff/u)
     expect(text).toContain('uname')
     expect(text).toContain('Linux dsh-web-browser')
 
@@ -2055,3 +2055,118 @@ test('18. real PDF document_render resolves office skill, lazily loads same-orig
   }
 })
 
+
+test('19. just-bash full shell runs lazily with POSIX scripts, UTF-8 Python heredocs, UTF-8 gzip, executable scripts, Landlock denials, and Stop recovery', async ({ browser }) => {
+  test.setTimeout(240_000)
+  const shellContext = await browser.newContext()
+  const shellPage = await shellContext.newPage()
+  const errors: string[] = []
+  const external: string[] = []
+  const assetRequests: Array<{ url: string; status?: number }> = []
+  shellPage.on('pageerror', error => { errors.push(error.message) })
+  shellPage.on('request', request => {
+    const url = request.url()
+    if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) external.push(url)
+    if (/\/assets\/[^/]+\.js(?:\?.*)?$/u.test(url)) assetRequests.push({ url })
+  })
+  shellPage.on('response', response => {
+    const url = response.url()
+    if (!/\/assets\/[^/]+\.js(?:\?.*)?$/u.test(url)) return
+    const entry = assetRequests.find(item => item.url === url && item.status === undefined)
+    if (entry !== undefined) entry.status = response.status()
+  })
+  try {
+    await bootAutoWorkspace(shellPage)
+    const beforeShell = new Set(assetRequests.map(entry => entry.url))
+
+    // First shell use lazily fetches the just-bash browser chunk.
+    await sendMessage(shellPage, 'run bash: echo LAZY_SHELL_OK')
+    await expect(shellPage.getByText('Bash result:', { exact: false }).last())
+      .toContainText('LAZY_SHELL_OK', { timeout: 60_000 })
+    await expect.poll(() => assetRequests.filter(entry => !beforeShell.has(entry.url)).length, { timeout: 20_000 })
+      .toBeGreaterThan(0)
+    const lazyChunk = assetRequests.find(entry => !beforeShell.has(entry.url))
+    expect(lazyChunk?.status).toBe(200)
+
+    // Python heredoc preserves multi-line script indentation and Chinese UTF-8.
+    const heredoc = [
+      "run bash: python3 - <<'PY'",
+      'def main():',
+      '    print("你好，世界")',
+      '    total = sum(n for n in range(4))',
+      '    print(f"PY_HEREDOC_OK={total}")',
+      'main()',
+      'PY',
+    ].join('\n')
+    await sendMessage(shellPage, heredoc)
+    const pyReply = shellPage.getByText('Bash result:', { exact: false }).last()
+    await expect(pyReply).toContainText('你好，世界', { timeout: 120_000 })
+    await expect(pyReply).toContainText('PY_HEREDOC_OK=6')
+
+    // jq, awk, loops/conditionals, gzip round-trip checksum, and executable scripts.
+    const script = [
+      "cat <<'JSON' > data.json",
+      '{"name":"miu","nums":[10,20,30]}',
+      'JSON',
+      "printf 'a 10\\nb 20\\n' > nums.txt",
+      'echo "JQ=$(jq -r \'.name\' data.json)"',
+      'echo "AWK=$(awk \'{s+=$2} END {print s}\' nums.txt)"',
+      'sum=0; for n in 1 2 3 4; do sum=$((sum+n)); done',
+      'if [ "$sum" -eq 10 ]; then echo "LOOP_IF=10"; else echo LOOP_IF=BAD; fi',
+      'k=0; while [ "$k" -lt 3 ]; do k=$((k+1)); done; case "$k" in 3) echo CASE_OK;; *) echo CASE_BAD;; esac',
+      "printf 'gz payload\\n' > gz.txt",
+      'gzip -c gz.txt > gz.gz',
+      'H1=$(sha256sum gz.txt | cut -d" " -f1)',
+      'H2=$(gunzip -c gz.gz | sha256sum | cut -d" " -f1)',
+      'if [ "$H1" = "$H2" ]; then echo GZIP_CHECKSUM_OK; else echo GZIP_CHECKSUM_BAD; fi',
+      'zcat gz.gz',
+      "printf '#!/bin/bash\\necho SCRIPT_OK\\n' > run.sh",
+      'chmod +x run.sh',
+      './run.sh',
+      'test -x run.sh && echo EXEC_OK',
+    ].join('\n')
+    await sendMessage(shellPage, `run bash: ${script}`)
+    const toolReply = shellPage.getByText('Bash result:', { exact: false }).last()
+    await expect(toolReply).toContainText('EXEC_OK', { timeout: 120_000 })
+    const toolText = await toolReply.innerText()
+    expect(toolText).toContain('JQ=miu')
+    expect(toolText).toContain('AWK=30')
+    expect(toolText).toContain('LOOP_IF=10')
+    expect(toolText).toContain('CASE_OK')
+    expect(toolText).toContain('GZIP_CHECKSUM_OK')
+    expect(toolText).toContain('gz payload')
+    expect(toolText).toContain('SCRIPT_OK')
+    expect(toolText).not.toContain('BAD')
+
+    // Landlock keeps /dsh/home read-only even for shell redirections.
+    await sendMessage(shellPage, 'run bash: if echo pwn > /dsh/home/escape.txt 2>/dev/null; then echo ESCAPE_WROTE; else echo ESCAPE_BLOCKED; fi')
+    const landlockReply = shellPage.getByText('Bash result:', { exact: false }).last()
+    await expect(landlockReply).toContainText('ESCAPE_BLOCKED', { timeout: 60_000 })
+    expect(await landlockReply.innerText()).not.toContain('ESCAPE_WROTE')
+    await expect.poll(async () => {
+      const files = await readOpfs(shellPage)
+      return files.some(file => file.path === 'home/escape.txt')
+    }, { timeout: 10_000 }).toBe(false)
+
+    // The UI Stop button aborts a running shell command and the next turn recovers.
+    await sendMessage(shellPage, 'run bash: sleep 30; echo SHELL_NEVER')
+    const stopButton = shellPage.getByRole('button', { name: 'Stop generating' })
+    await expect(stopButton).toBeVisible({ timeout: 60_000 })
+    await shellPage.waitForTimeout(400)
+    await stopButton.click()
+    await expect(stopButton).toHaveCount(0, { timeout: 30_000 })
+    await shellPage.waitForTimeout(500)
+    await expect(shellPage.getByText('Bash result:', { exact: false }).filter({ hasText: 'SHELL_NEVER' })).toHaveCount(0)
+    await shellPage.getByRole('button', { name: 'New session' }).first().click()
+    await expect(shellPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 30_000 })
+    await sendMessage(shellPage, 'run bash: echo SHELL_RECOVERED')
+    await expect(shellPage.getByText('Bash result:', { exact: false }).last())
+      .toContainText('SHELL_RECOVERED', { timeout: 60_000 })
+
+    expect(external).toEqual([])
+    expect(errors).toEqual([])
+    expect(lazyChunk?.url).toContain('/assets/')
+  } finally {
+    await shellContext.close()
+  }
+})

@@ -13,17 +13,18 @@ import { registerProcess, releaseProcess, signalProcess } from '@deepseek-ai/dsh
 import { filesystemError, hostFileSystem } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/fs-access.ts'
 import { parseLandlockArguments } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/landlock.ts'
 import { virtualExecutable, type VirtualExecutableExit } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/virtual-executables.ts'
-import { standardPrograms } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/programs/index.ts'
-import type { ShellProgram } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/types.ts'
-import type { FilesystemOperation } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/process/protocol.ts'
 import type { ShellFileSystem } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/types.ts'
 import { DSH_ROOT } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/paths.ts'
 import { requireActiveVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/active.ts'
 import type { PyodideFsChange } from '../shared/protocol.ts'
-import { isReadablePath, isWritablePath, resolvePyodideGrants, resolvePosixPath, type PyodidePolicy } from './pyodide-host.ts'
+import {
+  isReadablePath, isWritablePath, normalizeTmpVfsPath, resolvePyodideGrants, resolvePosixPath, type PyodidePolicy,
+} from './pyodide-host.ts'
 import type { DshWebShellStartFrame, PyExecFrame, PyReplyFrame } from './shell-child.ts'
 import { runVirtualRipgrep, type VirtualRgVfs } from './virtual-rg.ts'
-import { registerExtendedShellPrograms } from './shell-programs.ts'
+import { BROWSER_SHELL_COMMANDS } from './browser-shell-commands.ts'
+export { BROWSER_SHELL_COMMANDS } from './browser-shell-commands.ts'
+import type { FilesystemRpcOperation } from './just-bash-fs.ts'
 
 const MODULE = 'node:child_process'
 
@@ -110,24 +111,6 @@ export function parseLandlockPolicy(program: string, args: readonly string[], cw
   }
   return { mode: 'landlock', cwd, readOnly: [], readWrite: [] }
 }
-
-// Host-side registration makes spawn('python3', ...) / spawnSync / which
-// recognize python as a known command; execution happens in the shell child.
-const hostPrograms = standardPrograms() as unknown as Map<string, ShellProgram>
-const hostPythonStub: ShellProgram = () => {
-  throw new Error('python must run inside the shell-child worker')
-}
-const hostPdfStub: ShellProgram = () => {
-  throw new Error('pdfinfo/pdftoppm must run through the host process layer')
-}
-for (const name of ['python', 'python3', 'rg', 'pdfinfo', 'pdftoppm']) {
-  if (!hostPrograms.has(name)) {
-    hostPrograms.set(name, name === 'rg'
-      ? () => { throw new Error('rg must be spawned through the host process layer') }
-      : name === 'pdfinfo' || name === 'pdftoppm' ? hostPdfStub : hostPythonStub)
-  }
-}
-registerExtendedShellPrograms(hostPrograms)
 
 type PendingReadableItem = { readonly text: string } | { readonly bytes: Uint8Array }
 
@@ -350,10 +333,18 @@ function spawnEnoent(program: string): NodeJS.ErrnoException {
   return error
 }
 
-function shellScriptOf(argv: readonly string[]): string | undefined {
+/** Take the direct-script fast path only for an exact `bash/sh -c SCRIPT` argv. */
+export function shellScriptOf(argv: readonly string[]): string | undefined {
+  if (argv.length !== 3) return undefined
   const [program, flag, script] = argv
-  if ((program !== 'bash' && program !== 'sh') || flag !== '-c') return undefined
-  return script ?? ''
+  if (program === undefined || script === undefined) return undefined
+  const name = baseName(program)
+  if ((name !== 'bash' && name !== 'sh') || flag !== '-c') return undefined
+  return script
+}
+
+function isKnownBrowserShellCommand(command: string): boolean {
+  return BROWSER_SHELL_COMMANDS.has(command) || command === 'python' || command === 'python3' || command === 'uname'
 }
 
 function positiveInt(value: string | undefined): number | undefined {
@@ -417,9 +408,14 @@ function parsePdfToPpmArgs(args: readonly string[]): { ok: true; options: PdfToP
 
 type RawShellFs = ReturnType<typeof requireActiveVfs> & {
   whenReadable?(path: string): Promise<void> | undefined
+  appendFileSync?(path: string, data: Uint8Array | string): void
 }
 
 const encoder = new TextEncoder()
+
+function normalizeRawPath(rawPath: string): string {
+  return normalizeTmpVfsPath(resolvePosixPath(rawPath, '/'))
+}
 
 function toUint8Array(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) return value.slice()
@@ -431,6 +427,7 @@ function toUint8Array(value: unknown): Uint8Array {
 }
 
 function assertRawPolicy(policy: PyodidePolicy, path: string, mode: 'read' | 'write'): void {
+  if (path === '/dev/null') return
   if (policy.mode !== 'landlock') return
   const grants = resolvePyodideGrants(policy)
   const allowed = mode === 'read'
@@ -439,8 +436,13 @@ function assertRawPolicy(policy: PyodidePolicy, path: string, mode: 'read' | 'wr
   if (!allowed) throw filesystemError('EACCES', mode, path)
 }
 
+function assertNotDevNull(path: string, syscall: string, rawPath: string): void {
+  if (path === '/dev/null') throw filesystemError('EACCES', syscall, rawPath)
+}
+
 async function readRawBytes(policy: PyodidePolicy, rawPath: string): Promise<Uint8Array> {
-  const path = resolvePosixPath(rawPath, '/')
+  const path = normalizeRawPath(rawPath)
+  if (path === '/dev/null') return new Uint8Array(0)
   assertRawPolicy(policy, path, 'read')
   const vfs = requireActiveVfs() as unknown as RawShellFs
   if (!vfs.existsSync(path)) throw filesystemError('ENOENT', 'read', path)
@@ -451,43 +453,113 @@ async function readRawBytes(policy: PyodidePolicy, rawPath: string): Promise<Uin
   return bytes.slice()
 }
 
-async function writeRawBytes(policy: PyodidePolicy, rawPath: string, value: unknown): Promise<void> {
-  const path = resolvePosixPath(rawPath, '/')
+async function writeRawBytes(policy: PyodidePolicy, rawPath: string, value: unknown, append = false): Promise<void> {
+  const path = normalizeRawPath(rawPath)
+  if (path === '/dev/null') return
   assertRawPolicy(policy, path, 'write')
   const vfs = requireActiveVfs() as unknown as RawShellFs
   if (vfs.existsSync(path) && vfs.statSync(path).isDirectory()) throw filesystemError('EISDIR', 'write', path)
   const parent = path.lastIndexOf('/') <= 0 ? '/' : path.slice(0, path.lastIndexOf('/'))
   if (parent !== '/' && !vfs.existsSync(parent)) throw filesystemError('ENOENT', 'write', path)
-  vfs.writeFileSync(path, toUint8Array(value))
+  const bytes = toUint8Array(value)
+  if (append) {
+    if (typeof vfs.appendFileSync === 'function') vfs.appendFileSync(path, bytes)
+    else {
+      const existing = vfs.existsSync(path) ? vfs.readFileSync(path) : undefined
+      const previous = existing === undefined
+        ? new Uint8Array(0)
+        : typeof existing === 'string' ? encoder.encode(existing) : new Uint8Array(existing)
+      const merged = new Uint8Array(previous.length + bytes.length)
+      merged.set(previous, 0)
+      merged.set(bytes, previous.length)
+      vfs.writeFileSync(path, merged)
+    }
+  } else {
+    vfs.writeFileSync(path, bytes)
+  }
 }
 
-async function serveFilesystemCall(
+/**
+ * Serve one of the eight binary shell filesystem RPC primitives with
+ * authoritative Landlock checks and virtual `/dev/null` handling.
+ */
+export async function serveFilesystemCall(
   fs: ShellFileSystem,
   policy: PyodidePolicy,
-  op: FilesystemOperation | 'readBytes' | 'writeBytes',
+  op: FilesystemRpcOperation | string,
   args: readonly unknown[],
 ): Promise<unknown> {
   switch (op) {
-    case 'stat': return await fs.stat(args[0] as string)
-    case 'list': return await fs.list(args[0] as string)
-    case 'readText': return await fs.readText(args[0] as string)
-    case 'writeText':
-      await fs.writeText(args[0] as string, args[1] as string, args[2] as boolean)
-      return undefined
-    case 'mkdir':
-      await fs.mkdir(args[0] as string, args[1] as boolean)
-      return undefined
-    case 'remove':
-      await fs.remove(args[0] as string, args[1] as { recursive: boolean; force: boolean })
-      return undefined
-    case 'rename':
-      await fs.rename(args[0] as string, args[1] as string)
-      return undefined
+    case 'stat': {
+      const rawPath = String(args[0] ?? '')
+      const path = normalizeRawPath(rawPath)
+      if (path === '/dev/null') return { directory: false, size: 0, mtimeMs: 0, mode: 0o666 }
+      assertRawPolicy(policy, path, 'read')
+      const stats = await fs.stat(path)
+      if (stats === undefined) throw filesystemError('ENOENT', 'stat', rawPath)
+      let mode: number | undefined
+      try {
+        const vfs = requireActiveVfs()
+        if (vfs.existsSync(path)) {
+          const vfsStats = vfs.statSync(path) as unknown as { mode?: number }
+          if (typeof vfsStats.mode === 'number') mode = vfsStats.mode & 0o777
+        }
+      } catch {
+        mode = undefined
+      }
+      return { ...stats, mode: mode ?? (stats.directory ? 0o755 : 0o644) }
+    }
+    case 'list': {
+      const rawPath = String(args[0] ?? '')
+      const path = normalizeRawPath(rawPath)
+      assertNotDevNull(path, 'scandir', rawPath)
+      assertRawPolicy(policy, path, 'read')
+      return await fs.list(path)
+    }
     case 'readBytes':
-      return await readRawBytes(policy, args[0] as string)
+      return await readRawBytes(policy, String(args[0] ?? ''))
     case 'writeBytes':
-      await writeRawBytes(policy, args[0] as string, args[1])
+      await writeRawBytes(policy, String(args[0] ?? ''), args[1], args[2] === true)
       return undefined
+    case 'mkdir': {
+      const rawPath = String(args[0] ?? '')
+      const path = normalizeRawPath(rawPath)
+      if (path === '/dev/null') throw filesystemError('EEXIST', 'mkdir', rawPath)
+      assertRawPolicy(policy, path, 'write')
+      await fs.mkdir(path, args[1] === true)
+      return undefined
+    }
+    case 'remove': {
+      const rawPath = String(args[0] ?? '')
+      const path = normalizeRawPath(rawPath)
+      assertNotDevNull(path, 'rm', rawPath)
+      assertRawPolicy(policy, path, 'write')
+      const options = (args[1] ?? {}) as { recursive?: boolean; force?: boolean }
+      await fs.remove(path, { recursive: options.recursive === true, force: options.force === true })
+      return undefined
+    }
+    case 'rename': {
+      const rawFrom = String(args[0] ?? '')
+      const rawTo = String(args[1] ?? '')
+      const from = normalizeRawPath(rawFrom)
+      const to = normalizeRawPath(rawTo)
+      assertNotDevNull(from, 'rename', rawFrom)
+      assertNotDevNull(to, 'rename', rawTo)
+      assertRawPolicy(policy, from, 'write')
+      assertRawPolicy(policy, to, 'write')
+      await fs.rename(from, to)
+      return undefined
+    }
+    case 'chmod': {
+      const rawPath = String(args[0] ?? '')
+      const path = normalizeRawPath(rawPath)
+      if (path === '/dev/null') return undefined
+      assertRawPolicy(policy, path, 'write')
+      const vfs = requireActiveVfs() as unknown as RawShellFs
+      if (!vfs.existsSync(path)) throw filesystemError('ENOENT', 'chmod', rawPath)
+      vfs.chmodSync(path, Number(args[1]) & 0o777)
+      return undefined
+    }
     default:
       throw new Error(`dsh-web shell: unknown filesystem op ${String(op)}`)
   }
@@ -689,7 +761,7 @@ export function createChildProcessModule(options: ChildProcessModuleOptions): Ch
         }
         const command = commandArgv[0] as string
         const script = shellScriptOf(commandArgv)
-        const known = script !== undefined || standardPrograms().has(command)
+        const known = script !== undefined || isKnownBrowserShellCommand(command)
         if (!known) {
           if (missingExecutable !== undefined) {
             emit('stdout', missingExecutable.stdout)
@@ -751,7 +823,7 @@ export function createChildProcessModule(options: ChildProcessModuleOptions): Ch
             return
           }
           if (frame.t === 'fs-call') {
-            void serveFilesystemCall(fs, policy, frame.op as FilesystemOperation | 'readBytes' | 'writeBytes', frame.args as readonly unknown[]).then(
+            void serveFilesystemCall(fs, policy, String(frame.op), frame.args as readonly unknown[]).then(
               (value) => { worker.postMessage({ t: 'fs-reply', id: frame.id, value }) },
               (error: unknown) => {
                 const failure = {
@@ -817,7 +889,7 @@ export function createChildProcessModule(options: ChildProcessModuleOptions): Ch
       const stderr = Buffer.from(result.stderr)
       return { pid: -1, status: result.exitCode, signal: null, stdout, stderr, output: [null, stdout, stderr] }
     }
-    const error = standardPrograms().has(program)
+    const error = isKnownBrowserShellCommand(program)
       ? new Error(`${MODULE}.spawnSync cannot run ${program} in the worker host: commands run asynchronously`)
       : spawnEnoent(program)
     return { pid: -1, status: null, signal: null, stdout: empty, stderr: empty, output: [null, empty, empty], error }

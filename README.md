@@ -20,6 +20,7 @@ miuAgent removes the installation and hosting friction of a local agent runtime 
 - **Open a URL and start working:** no installer, no account, and no separate backend process for the agent runtime.
 - **Your workspace stays on your device:** OPFS holds sessions, workspaces, and settings; backups are explicit `.tar.gz` archives.
 - **Real tools in the browser:** a Worker shell, a double-sandboxed Python 3.13 runtime with 32 pinned offline wheels loaded on demand, image reading, and browser-managed MCP connections.
+- **Full browser Bash shell (V2.6):** the Worker shell runs lazily loaded `just-bash` 3.6.5 with heredocs, conditionals/loops/case, arrays/functions, and Unix tooling (`awk`, `jq`, `sed`, `find`, `xargs`, `gzip`, `stat`), backed by a streaming fflate `node:zlib` shim, binary-safe 8-primitive Landlock filesystem RPC, and the preserved double-sandboxed `python3`/`python` path.
 - **Browser-native PDF rendering (V2.5):** `document_render` visually renders multi-page and CJK PDFs through same-origin, lazily loaded PDF.js behind virtual `pdfinfo` / `pdftoppm` commands — no CDN, no native Poppler binary, and zero first-screen PDF.js bytes.
 - **Portable between browsers and devices:** sessions and files can move through Local backup export/restore when you switch browsers or machines.
 
@@ -126,7 +127,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **12 Vitest files / 194 unit tests** (gateway, PDF renderer, OPFS, persistence, shell, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **18 Playwright browser scenarios** against a local mock upstream, including V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
+`npm test` runs **13 Vitest files / 205 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **19 Playwright browser scenarios** against a local mock upstream, including the V2.6 full Bash shell and V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, and verifies backup export/restore plus the companion extension bridge.
 

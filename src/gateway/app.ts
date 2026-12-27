@@ -560,7 +560,7 @@ function planMock(body: unknown): MockPlan {
     }
   }
   if (tools.some(tool => tool?.name === 'bash')) {
-    const bash = /run\s+bash:[ \t]*([^\r\n]+)/i.exec(promptText)
+    const bash = /run\s+bash:[ \t]*([\s\S]+?)(?:\r?\n<system-reminder>|$)/i.exec(promptText)
     if (bash !== null) {
       return {
         toolUse: {
