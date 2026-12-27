@@ -156,13 +156,14 @@
           <h2 id="extension-title">Companion Extension (Optional)</h2>
           <p class="block-intro">Most remote MCP servers with proper CORS headers work directly in miuAgent. Install the optional <strong>miuAgent Companion MCP Bridge</strong> (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests or runs on localhost / an intranet without CORS headers.</p>
           <div class="cta-row">
-            <a class="button button-primary" href="/downloads/miuagent-companion-v0.1.0.zip" download>Download Companion Extension (.zip)</a>
+            <a class="button button-primary" href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea" target="_blank" rel="noopener noreferrer">Install from Chrome Web Store</a>
+            <a class="button button-secondary" href="/downloads/miuagent-companion-v0.1.0.zip" download>Download Manual ZIP (.zip)</a>
             <a class="button button-secondary" href="https://github.com/tianshanghong/miuagent/tree/main/extension" target="_blank" rel="noopener noreferrer">Inspect Extension Source</a>
           </div>
           <ol class="steps">
-            <li>Download and unzip <code>miuagent-companion-v0.1.0.zip</code>.</li>
-            <li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>), enable <strong>Developer mode</strong>, click <strong>Load unpacked</strong>, and select the folder containing <code>manifest.json</code>.</li>
+            <li>Install <strong>miuAgent Companion MCP Bridge</strong> in one click from the <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea" target="_blank" rel="noopener noreferrer">Chrome Web Store</a>.</li>
             <li>Reload the miuAgent tab so the startup ping/pong can detect the extension.</li>
+            <li>Manual/offline fallback: unzip <code>miuagent-companion-v0.1.0.zip</code>, open <code>chrome://extensions</code> (or <code>edge://extensions</code>), enable <strong>Developer mode</strong>, click <strong>Load unpacked</strong>, and select the folder containing <code>manifest.json</code>.</li>
           </ol>
           <p class="note">The production extension only accepts messages from <code>https://miuagent.com</code>, omits cookies, blocks redirects, and refuses non-HTTP(S) schemes.</p>
           <p>Privacy: the companion extension collects, stores, or transmits no personal data, browsing history, or analytics; it only relays user-configured MCP requests from https://miuagent.com with credentials omitted.</p>

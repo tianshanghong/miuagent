@@ -156,13 +156,14 @@
           <h2 id="extension-title">伴生扩展（可选安装）</h2>
           <p class="block-intro">大多数正确返回 CORS 头的远端 MCP 服务器可直接在 miuAgent 中使用。仅当远端 MCP 阻止浏览器 CORS 请求，或位于无 CORS 头的 localhost / 内网时，才需要安装可选的 <strong>miuAgent Companion MCP Bridge</strong>（MV3、无额外权限、源码可审查）。</p>
           <div class="cta-row">
-            <a class="button button-primary" href="/downloads/miuagent-companion-v0.1.0.zip" download>下载伴生扩展（.zip）</a>
+            <a class="button button-primary" href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea" target="_blank" rel="noopener noreferrer">前往 Chrome 应用商店安装</a>
+            <a class="button button-secondary" href="/downloads/miuagent-companion-v0.1.0.zip" download>手动下载离线包（.zip）</a>
             <a class="button button-secondary" href="https://github.com/tianshanghong/miuagent/tree/main/extension" target="_blank" rel="noopener noreferrer">审查扩展源码</a>
           </div>
           <ol class="steps">
-            <li>下载并解压 <code>miuagent-companion-v0.1.0.zip</code>。</li>
-            <li>打开 <code>chrome://extensions</code>（或 <code>edge://extensions</code>），开启「开发者模式」，点击「加载已解压的扩展程序」，选择包含 <code>manifest.json</code> 的目录。</li>
+            <li>前往 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea" target="_blank" rel="noopener noreferrer">Chrome 应用商店</a>一键安装 <strong>miuAgent Companion MCP Bridge</strong>。</li>
             <li>刷新 miuAgent 标签页，页面启动时会通过 80ms ping/pong 自动检测扩展。</li>
+            <li>手动/离线备用方案：下载并解压 <code>miuagent-companion-v0.1.0.zip</code>，打开 <code>chrome://extensions</code>（或 <code>edge://extensions</code>），开启「开发者模式」，点击「加载已解压的扩展程序」，选择包含 <code>manifest.json</code> 的目录。</li>
           </ol>
           <p class="note">生产版扩展只接受来自 <code>https://miuagent.com</code> 的消息，不携带 Cookie、阻止重定向并拒绝非 HTTP(S) 协议。</p>
           <p>隐私说明：伴生扩展不收集、不存储也不上传任何个人数据、浏览历史或统计遥测，仅按用户配置中继来自 https://miuagent.com 的 MCP 请求且不携带 Cookie。</p>

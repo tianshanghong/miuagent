@@ -7,7 +7,8 @@
 - Landing (ZH): https://miuagent.com/zh
 - Launch app: https://miuagent.com/app
 - Source: https://github.com/tianshanghong/miuagent
-- Companion extension: https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
+- Companion extension (Chrome Web Store): https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
+- Companion extension (.zip fallback): https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
 
 ## Boundaries
 - Workspaces and sessions persist locally in browser OPFS; BYOK keys live in a private IndexedDB vault.

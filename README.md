@@ -9,7 +9,7 @@ https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 - **Live Workspace:** [Launch DeepSeek Harness Online (`miuagent.com/app`) →](https://miuagent.com/app)
 - **26s Live Demo (YouTube mirror):** [Watch on YouTube (`youtu.be/i_ubWpl35JY`) →](https://youtu.be/i_ubWpl35JY)
 - **Overview:** [miuAgent — Run DeepSeek Harness Online](https://miuagent.com/) · [DeepSeek Harness 网页版（中文）](https://miuagent.com/zh)
-- **Companion Extension (.zip):** [Download miuAgent Companion MCP Bridge](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip)
+- **Companion Extension:** [Install from Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [Manual .zip](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip)
 - **Source & License:** [GitHub (`tianshanghong/miuagent`)](https://github.com/tianshanghong/miuagent) · MIT
 
 <details>
@@ -69,7 +69,8 @@ The optional gateway proxy exists only to forward model requests and apply quota
 
 Most remote MCP servers that send proper CORS headers work directly with no extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests or runs on localhost / an intranet without CORS headers.
 
-- **Download:** https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
+- **Chrome Web Store (recommended):** https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
+- **Manual / offline download (.zip):** https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
 - **Source review:** [`extension/`](./extension)
 - **Production packaging:** `npm run pack:extension -- --origin=https://<your-domain>`
 
