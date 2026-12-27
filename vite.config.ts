@@ -30,6 +30,35 @@ function nodeZlibShim(): Plugin {
   }
 }
 
+/**
+ * Fail the build if any secondary worker chunk imports a worker entry chunk.
+ * WebKit does not deduplicate the root worker script URL against static ESM
+ * back-imports, re-evaluating the entry module and its top-level side effects.
+ */
+function assertNoWorkerEntryBackImport(): Plugin {
+  return {
+    name: 'dsh-assert-no-worker-entry-back-import',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      const entryFiles = new Set<string>()
+      for (const output of Object.values(bundle)) {
+        if (output.type === 'chunk' && output.isEntry) entryFiles.add(output.fileName)
+      }
+      for (const output of Object.values(bundle)) {
+        if (output.type !== 'chunk' || output.isEntry) continue
+        for (const dep of [...output.imports, ...output.dynamicImports]) {
+          if (entryFiles.has(dep)) {
+            this.error(
+              `Worker chunk "${output.fileName}" imports worker entry chunk "${dep}"; `
+              + 'WebKit re-evaluates module worker entry scripts on back-imports.',
+            )
+          }
+        }
+      }
+    },
+  }
+}
+
 /** Emit the app HTML entry at dist/public/app/index.html instead of its source-relative path. */
 function flattenHtmlEntry(): Plugin {
   return {
@@ -81,7 +110,7 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
-    plugins: () => [nodeZlibShim(), nodeModuleStub()],
+    plugins: () => [nodeZlibShim(), nodeModuleStub(), assertNoWorkerEntryBackImport()],
   },
   build: {
     outDir: resolve(root, 'dist/public'),

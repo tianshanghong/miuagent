@@ -776,7 +776,7 @@ export function createChildProcessModule(options: ChildProcessModuleOptions): Ch
         releaseSpawnBusy = options.beginBusy?.()
         const worker = options.createWorker !== undefined
           ? options.createWorker((globalThis as { location?: { href?: string } }).location?.href ?? '', { type: 'module' })
-          : new Worker((globalThis as { location: { href: string } }).location.href, { type: 'module' })
+          : new Worker(new URL('./shell-child-worker.ts', import.meta.url), { type: 'module' })
         const fs = filesystem ?? hostFileSystem()
         const stop = new AbortController()
         let processSettled = false

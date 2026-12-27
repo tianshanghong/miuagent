@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { setActiveVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/active.ts'
 import { filesystemError, hostFileSystem } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/shell/fs-access.ts'
@@ -276,6 +278,120 @@ describe('just-bash file content encoding', () => {
     expect(encodeFileContent(Buffer.from(bytes).toString('base64'), 'base64')).toEqual(bytes)
     expect(encodeFileContent(Buffer.from(bytes).toString('hex'), { encoding: 'hex' })).toEqual(bytes)
     expect(encodeFileContent('A\u00ff', 'ascii')).toEqual(new Uint8Array([65, 0x7f]))
+  })
+})
+
+describe('dedicated shell-child-worker entry and WebKit isolation guards', () => {
+  it('keeps the host and shell child worker entry graphs isolated and guarded', () => {
+    const indexSource = readFileSync(resolve(process.cwd(), 'src', 'worker', 'index.ts'), 'utf8')
+    expect(indexSource).not.toMatch(/from\s+['"]\.\/shell-child(?:\.ts)?['"]/u)
+    expect(indexSource).not.toContain('runDshWebShellProcess')
+    expect(indexSource).not.toContain('shellRole')
+    expect(indexSource).toMatch(/Symbol\.for\(['"]dsh-web\.host-worker\.booted['"]\)/u)
+
+    const workerSource = readFileSync(resolve(process.cwd(), 'src', 'worker', 'shell-child-worker.ts'), 'utf8')
+    expect(workerSource).toContain('dsh-web.shell-child-worker.booted')
+    expect(workerSource).not.toContain('@deepseek-ai/dsh-experimental-webworker-runtime')
+    expect(workerSource).not.toContain('installTimerGlobals')
+    expect(workerSource).not.toContain('installAsyncContextHooks')
+    expect(workerSource).toMatch(/from\s+['"]\.\/shell-child(?:\.ts)?['"]/u)
+
+    const supervisorSource = readFileSync(resolve(process.cwd(), 'src', 'worker', 'shell-supervisor.ts'), 'utf8')
+    expect(supervisorSource).toContain("new Worker(new URL('./shell-child-worker.ts', import.meta.url), { type: 'module' })")
+    const shellChildImports = [...supervisorSource.matchAll(/^import[^\n]*from ['"]\.\/shell-child\.ts['"]/gmu)].map(match => match[0])
+    expect(shellChildImports.length).toBeGreaterThan(0)
+    expect(shellChildImports.every(line => line.startsWith('import type '))).toBe(true)
+
+    const childSource = readFileSync(resolve(process.cwd(), 'src', 'worker', 'shell-child.ts'), 'utf8')
+    expect(childSource).toMatch(/^import \{[^\n]*\bBash\b[^\n]*\} from ['"]just-bash\/browser['"]/mu)
+    expect(childSource).not.toContain("await import('just-bash/browser')")
+
+    const viteSource = readFileSync(resolve(process.cwd(), 'vite.config.ts'), 'utf8')
+    expect(viteSource).toContain('assertNoWorkerEntryBackImport')
+    expect(viteSource).toMatch(/plugins:\s*\(\)\s*=>\s*\[[^\]]*assertNoWorkerEntryBackImport\(\)/u)
+  })
+
+  it('boots shell-child-worker once per realm, ignores duplicate starts, and leaves timers untouched', async () => {
+    const originalSelf = (globalThis as { self?: unknown }).self
+    const bootSymbol = Symbol.for('dsh-web.shell-child-worker.booted')
+    const symbolRecord = globalThis as Record<symbol, boolean | undefined>
+    delete symbolRecord[bootSymbol]
+    const listeners: Array<(event: { data: unknown }) => void> = []
+    let closed = 0
+    let stdout = ''
+    let stderr = ''
+    let resolveExit!: (code: number) => void
+    const exited = new Promise<number>(resolvePromise => { resolveExit = resolvePromise })
+    const emit = (data: unknown): void => {
+      queueMicrotask(() => { for (const listener of [...listeners]) listener({ data }) })
+    }
+    const scope = {
+      postMessage(frame: Record<string, unknown>): void {
+        if (frame.t === 'shell-out') {
+          if (frame.stream === 'stdout') stdout += String(frame.text)
+          else stderr += String(frame.text)
+          return
+        }
+        if (frame.t === 'shell-exit') {
+          resolveExit(Number(frame.code))
+          return
+        }
+        if (frame.t === 'fs-call') {
+          void Promise.resolve().then(() => handleFsCall(String(frame.op), frame.args as readonly unknown[])).then(
+            value => { emit({ t: 'fs-reply', id: frame.id, value }) },
+            (error: unknown) => {
+              emit({
+                t: 'fs-reply',
+                id: frame.id,
+                failure: {
+                  code: (error as { code?: string }).code ?? 'EIO',
+                  message: error instanceof Error ? error.message : String(error),
+                },
+              })
+            },
+          )
+        }
+      },
+      addEventListener(type: string, callback: (event: { data: unknown }) => void): void {
+        if (type === 'message') listeners.push(callback)
+      },
+      close(): void { closed += 1 },
+    }
+    ;(globalThis as { self?: unknown }).self = scope
+    const setTimeoutBefore = globalThis.setTimeout
+    const clearTimeoutBefore = globalThis.clearTimeout
+    try {
+      vi.resetModules()
+      await import('../src/worker/shell-child-worker.ts')
+      expect(listeners).toHaveLength(1)
+      expect(symbolRecord[bootSymbol]).toBe(true)
+
+      const first: DshWebShellStartFrame = {
+        t: 'dsh-web:shell-start',
+        script: 'echo ELF_OK',
+        argv: [],
+        cwd: CWD,
+        env: {},
+        stdin: '',
+      }
+      for (const listener of [...listeners]) listener({ data: first })
+      expect(await withTimeout(exited, 5000)).toBe(0)
+      expect(stdout).toBe('ELF_OK\n')
+      expect(stderr).toBe('')
+      expect(closed).toBe(1)
+
+      const second: DshWebShellStartFrame = { ...first, script: 'echo SECOND' }
+      for (const listener of [...listeners]) listener({ data: second })
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 50))
+      expect(closed).toBe(1)
+      expect(stdout).toBe('ELF_OK\n')
+      expect(globalThis.setTimeout).toBe(setTimeoutBefore)
+      expect(globalThis.clearTimeout).toBe(clearTimeoutBefore)
+    } finally {
+      delete symbolRecord[bootSymbol]
+      if (originalSelf === undefined) delete (globalThis as { self?: unknown }).self
+      else (globalThis as { self?: unknown }).self = originalSelf
+    }
   })
 })
 

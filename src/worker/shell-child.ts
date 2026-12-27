@@ -5,7 +5,7 @@ import '../shared/runtime-polyfills.ts'
  * just-bash's `IFileSystem`, and registers python/python3 (forwarded to the
  * Host's double-sandboxed Pyodide bridge) plus a fixed browser `uname`.
  */
-import type { CommandName, CustomCommand, ExecOptions, ResolvedCommandContext } from 'just-bash/browser'
+import { Bash, getCommandNames, type CommandName, type CustomCommand, type ExecOptions, type ResolvedCommandContext } from 'just-bash/browser'
 import { BROWSER_SHELL_EXCLUDED_COMMANDS } from './browser-shell-commands.ts'
 import { createJustBashFilesystem, type FilesystemRpcOperation } from './just-bash-fs.ts'
 
@@ -221,11 +221,8 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
   })
 
   const run = async (): Promise<void> => {
-    // Dynamic import keeps just-bash out of the Host Worker startup bundle and
-    // loads it as a separate lazy chunk only for shell execution.
-    const justBash = await import('just-bash/browser')
     const excluded = new Set<string>(BROWSER_SHELL_EXCLUDED_COMMANDS)
-    const commands = justBash.getCommandNames()
+    const commands = getCommandNames()
       .filter(name => !excluded.has(name)) as CommandName[]
     const customCommands: CustomCommand[] = [
       pythonCommand('python3'),
@@ -237,7 +234,7 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
       ...customCommands.map(cmd => cmd.name),
     ])
     const fs = createJustBashFilesystem(call, { virtualCommands })
-    const bash = new justBash.Bash({
+    const bash = new Bash({
       fs,
       commands,
       customCommands,

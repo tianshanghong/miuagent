@@ -1,8 +1,9 @@
 import '../shared/runtime-polyfills.ts'
 /**
- * Dedicated Host Worker: role split (host vs shell process), Web Locks
- * single-writer guard, OPFS hydrate/persist, BYOK vault isolation, VFS
- * integrity verification, quota credential injection, and the dsh worker host.
+ * Dedicated Host Worker: single host role with Web Locks single-writer guard,
+ * OPFS hydrate/persist, BYOK vault isolation, VFS integrity verification,
+ * quota credential injection, and the dsh worker host. Shell commands run in
+ * the separate shell-child-worker entry.
  */
 import '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/builtin_modules/implemented/buffer.ts'
 import { createWorkerHost, type WorkerHost } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/worker-host.ts'
@@ -30,7 +31,6 @@ import {
   sanitizePyodideEnv, type PyodideAssetLoader, type PyodidePolicy, type PyodideVfs,
 } from './pyodide-host.ts'
 import { QuotaClient } from './quota-client.ts'
-import { isDshWebShellStartFrame, runDshWebShellProcess } from './shell-child.ts'
 import { createChildProcessModule, type PdfExecResult, type PythonExecResult, type RunPdf, type RunPython } from './shell-supervisor.ts'
 import { createSqliteModuleFactory } from './sqlite-shim.ts'
 import {
@@ -38,10 +38,17 @@ import {
   type CredentialScrubState, type NamedRefEntry,
 } from './vault.ts'
 
-installAsyncContextHooks()
-installTimerGlobals()
-installCryptoGlobals()
-installBase64UrlSupport()
+const HOST_WORKER_BOOTED = Symbol.for('dsh-web.host-worker.booted')
+const globalRecord = globalThis as Record<symbol, boolean | undefined>
+const hostWorkerShouldBoot = !globalRecord[HOST_WORKER_BOOTED]
+
+if (hostWorkerShouldBoot) {
+  globalRecord[HOST_WORKER_BOOTED] = true
+  installAsyncContextHooks()
+  installTimerGlobals()
+  installCryptoGlobals()
+  installBase64UrlSupport()
+}
 
 const CREDENTIALS_PATH = '/dsh/home/.credentials.yaml'
 const decoder = new TextDecoder()
@@ -52,7 +59,6 @@ const extraByokOrigins = parseByokAllowedOrigins(
 
 let host: WorkerHost | undefined
 let initStarted = false
-let shellRole = false
 let persistence: OpfsPersistence | undefined
 let localMountHost: LocalMountHost | undefined
 let pyodideLoader: PyodideAssetLoader | undefined
@@ -617,39 +623,33 @@ const controlHandlers: WorkerControlHandlers = {
   onBackupImport: (frame) => { handleBackupImport(frame) },
 }
 
-self.addEventListener('message', (event: MessageEvent) => {
-  const data = event.data as (Record<string, unknown> & { t?: unknown }) | null
+if (hostWorkerShouldBoot) {
+  self.addEventListener('message', (event: MessageEvent) => {
+    const data = event.data as (Record<string, unknown> & { t?: unknown }) | null
 
-  // First: shell child role. Never touch Web Locks, OPFS, or fetch interception.
-  if (host === undefined && isDshWebShellStartFrame(data)) {
-    shellRole = true
-    runDshWebShellProcess(data, self)
-    return
-  }
-  if (shellRole) return
+    // Absolutely isolate every dsh-web:* control frame from the upstream tunnel
+    // and from the pre-host pending queue (including late/unknown controls).
+    if (dispatchWorkerControlFrame(data, controlHandlers)) return
 
-  // Absolutely isolate every dsh-web:* control frame from the upstream tunnel
-  // and from the pre-host pending queue (including late/unknown controls).
-  if (dispatchWorkerControlFrame(data, controlHandlers)) return
-
-  if (host === undefined && data !== null && typeof data === 'object' && data.t === 'init') {
-    if (initStarted) return
-    initStarted = true
-    if (typeof data.image !== 'string') {
-      throw new Error('dsh-web worker: init frame needs a string image url')
+    if (host === undefined && data !== null && typeof data === 'object' && data.t === 'init') {
+      if (initStarted) return
+      initStarted = true
+      if (typeof data.image !== 'string') {
+        throw new Error('dsh-web worker: init frame needs a string image url')
+      }
+      void handleInit({ image: data.image }).catch((error: unknown) => {
+        console.error('dsh-web worker: init failed', error)
+      })
+      return
     }
-    void handleInit({ image: data.image }).catch((error: unknown) => {
-      console.error('dsh-web worker: init failed', error)
-    })
-    return
-  }
 
-  if (host === undefined) {
-    pending.push(event.data)
-    return
-  }
-  const ready = host
-  runAtAsyncContextRoot(() => { ready.handleMessage(event.data) })
-})
+    if (host === undefined) {
+      pending.push(event.data)
+      return
+    }
+    const ready = host
+    runAtAsyncContextRoot(() => { ready.handleMessage(event.data) })
+  })
+}
 
 export type { PageToWorkerFrame }

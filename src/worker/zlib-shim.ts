@@ -7,6 +7,13 @@
 import { Buffer } from 'buffer'
 import { Gunzip, Gzip } from 'fflate'
 
+// just-bash's browser gzip command converts decompressed bytes through the
+// ambient Buffer global. Install the bundled Buffer in standalone workers
+// (such as shell-child-worker) where the Host Worker did not boot first.
+if ((globalThis as { Buffer?: unknown }).Buffer === undefined) {
+  Object.defineProperty(globalThis, 'Buffer', { value: Buffer, writable: true, configurable: true })
+}
+
 /** Node-compatible zlib constants used by just-bash's gzip command. */
 export const constants = {
   Z_NO_COMPRESSION: 0,

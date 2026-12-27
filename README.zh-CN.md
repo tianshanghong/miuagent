@@ -20,7 +20,7 @@ miuAgent 去掉了本地 Agent 运行时的安装与部署门槛，同时保留�
 - **打开网址即可开始：** 不需要安装器、不需要账号，也不需要单独启动 Agent 后端进程。
 - **工作区留在本机：** 会话、工作区与设置都保存在 OPFS 中，备份通过显式的 `.tar.gz` 文件完成。
 - **浏览器里的真实工具链：** Worker Shell、双层沙盒 Python 3.13（32 个锁定离线 wheel 按 import 需求懒加载）、图片读取能力以及浏览器侧管理的 MCP 连接。
-- **浏览器完整 Bash Shell（V2.6）：** Worker Shell 懒加载 `just-bash` 3.6.5，支持 heredoc、条件/循环/case、数组/函数以及 `awk`、`jq`、`sed`、`find`、`xargs`、`gzip`、`stat` 等 Unix 工具，并配套流式 fflate `node:zlib` shim、二进制安全的 8 原语 Landlock 文件系统 RPC，以及保留的 `python3`/`python` 双层沙盒通道。
+- **浏览器完整 Bash Shell（V2.6）：** 独立的懒加载 shell-child Worker 内联打包 `just-bash` 3.6.5，支持 heredoc、条件/循环/case、数组/函数以及 `awk`、`jq`、`sed`、`find`、`xargs`、`gzip`、`stat` 等 Unix 工具，并配套流式 fflate `node:zlib` shim、二进制安全的 8 原语 Landlock 文件系统 RPC，以及保留的 `python3`/`python` 双层沙盒通道。
 - **浏览器原生 PDF 渲染（V2.5）：** `document_render` 通过虚拟 `pdfinfo` / `pdftoppm` 桥接同源懒加载的 PDF.js，可直接视觉渲染多页与 CJK PDF——无外部 CDN、无原生 Poppler 二进制、首屏不加载任何 PDF.js 代码。
 - **跨浏览器与设备可迁移：** 通过 Local backup 导出/恢复即可在更换浏览器或设备时迁移会话与文件。
 
@@ -46,7 +46,7 @@ miuAgent 将信任边界明确分开：用户数据以浏览器本地存储为�
 
 ## 浏览器支持与能力边界
 
-- **运行时模型：** dsh 插件树与 Shell 运行在独立的浏览器 Web Worker 中，持久化由浏览器存储 API 完成，而不是 Node.js 文件系统。
+- **运行时模型：** dsh 插件树运行在独立的浏览器 Host Worker 中，Shell 命令按需拉起隔离的懒加载 shell-child Worker；持久化由浏览器存储 API 完成，而不是 Node.js 文件系统。
 - **桌面 Chromium（Chrome、Edge、Arc、Brave）：** 完整体验，包括通过 `showDirectoryPicker()` 挂载本机目录（`/dsh/local`）以及可选的伴生扩展。
 - **Safari / iOS / iPadOS（WebKit）与 Firefox：** 支持会话、OPFS 工作区、Worker Shell、Python 3.13 沙盒、远端 MCP（支持 CORS 或可用扩展时）与 `.tar.gz` 备份迁移；移动端使用内置 OPFS 工作区和上传附件，不支持 `/dsh/local`。
 - **浏览器运行时不可用的能力：** stdio MCP 服务器、原生桌面进程、需要 LibreOffice 的 Office 转换/重算（`document_convert` / `document_recalculate`）以及 LibreOffice 等原生二进制桌面工具。PDF `document_render` 已通过浏览器原生 Poppler 兼容桥接可用（懒加载 PDF.js worker、CJK cmaps 与标准字体均为同源静态资源）。
@@ -127,7 +127,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **13 个 Vitest 测试文件 / 210 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **19 条 Playwright 端到端场景**，包括 V2.6 完整 Bash Shell 以及 V2.5 的 32 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
+`npm test` 运行 **13 个 Vitest 测试文件 / 212 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **19 条 Playwright 端到端场景**，包括 V2.6 完整 Bash Shell 以及 V2.5 的 32 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线 wheel 加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复以及伴生扩展桥接。
 
