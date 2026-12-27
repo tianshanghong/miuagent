@@ -32,6 +32,7 @@ import {
 } from './pyodide-host.ts'
 import { QuotaClient } from './quota-client.ts'
 import { createChildProcessModule, type PdfExecResult, type PythonExecResult, type RunPdf, type RunPython } from './shell-supervisor.ts'
+import { createXtermHostModuleLoader, installBrowserTerminal, type TerminalVfs } from './browser-terminal.ts'
 import { createSqliteModuleFactory } from './sqlite-shim.ts'
 import {
   getByokApiKey, getNamedRefEntry, getNamedRefs, primeVault, processCredentialWrite, removeNamedRefsNow, setByokApiKeyNow,
@@ -96,6 +97,7 @@ function notify(frame: WorkerToPageFrame, transfer: Transferable[] = []): void {
 }
 
 const busyTracker = createBusyTracker(busy => { notify({ t: 'dsh-web:busy-state', busy }) })
+const xtermLoader = createXtermHostModuleLoader()
 
 // ── Host-side Python execution bridge ───────────────────────────────────────
 
@@ -145,6 +147,23 @@ const runPython: RunPython = async (request) => {
   request.signal.removeEventListener('abort', onAbort)
   return result
 }
+
+const TERMINAL_BRIDGE = Symbol.for('dsh-web.terminal-bridge')
+
+const terminalBridge = {
+  install: (subprocess: Parameters<typeof installBrowserTerminal>[0]) => installBrowserTerminal(subprocess, {
+    runPython,
+    beginBusy: () => busyTracker.begin(),
+    getVfs: () => {
+      const vfs = host?.vfs
+      if (vfs === undefined) throw new Error('dsh-web: VFS is not ready for the browser terminal')
+      return vfs as unknown as TerminalVfs
+    },
+    ensureXtermLoaded: xtermLoader.ensureLoaded,
+  }),
+}
+
+;(globalThis as Record<symbol, unknown>)[TERMINAL_BRIDGE] = terminalBridge
 
 function handlePyodideResult(frame: Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-result' }>): void {
   const pendingRun = pendingPyodideRuns.get(frame.runId)
@@ -530,6 +549,7 @@ async function bootHost(data: { image: string }, origin: string, realFetch: type
         runPdf,
         beginBusy: () => busyTracker.begin(),
       }) as unknown,
+      extraModules: xtermLoader.staticModules,
     }),
     staticModulePrefixes: REPLACED_PREFIXES,
     requestListener: whenRequestListener,

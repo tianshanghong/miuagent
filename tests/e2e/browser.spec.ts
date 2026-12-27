@@ -889,10 +889,22 @@ test('4. Settings write stores BYOK key in private IndexedDB and VFS credentials
   await assertPyodideUntouched(page)
 })
 
-test('5. Terminal entry is hidden and the ten official optional plugins are available', async () => {
-  // Terminal is unavailable in the browser sandbox and must not expose a broken entry.
-  await expect(page.getByRole('button', { name: /New terminal/i })).toHaveCount(0)
+test('5. Terminal entry is enabled and the ten official optional plugins are available', async () => {
+  // The right-sidebar terminal is available in the browser sandbox.
+  const expand = page.locator('[data-sidebar-right-expand="true"]')
+  if (await expand.isVisible().catch(() => false)) await expand.click()
+  const previousTabClose = page.locator('[data-rightbar-col] [data-dockkit-tab-close]').first()
+  if (await previousTabClose.isVisible().catch(() => false)) {
+    await previousTabClose.click()
+    await page.waitForTimeout(300)
+    if (await expand.isVisible().catch(() => false)) await expand.click()
+  }
+  await expect(page.getByRole('button', { name: /New terminal/i })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByRole('button', { name: 'Choose shell' })).toBeVisible()
   await expect(page.getByRole('tab', { name: /Terminal/i })).toHaveCount(0)
+  const collapse = page.locator('[data-sidebar-right-toggle="true"]')
+  if (await collapse.isVisible().catch(() => false)) await collapse.click()
+  await page.waitForTimeout(300)
 
   await page.getByRole('button', { name: 'Plugins' }).click()
   await page.waitForTimeout(1500)
@@ -1366,25 +1378,34 @@ test('11. first boot with no file writes preserves the empty default workspace a
 
     // Simulate an old browser with a stale platform patch in OPFS; hydrate must
     // ignore it and keep using the latest image cordis.patch.yml.
-    await freshPage.evaluate(async () => {
-      const root = await navigator.storage.getDirectory()
-      const home = await root.getDirectoryHandle('home', { create: true })
-      const handle = await home.getFileHandle('cordis.patch.yml', { create: true })
-      const writable = await handle.createWritable()
-      await writable.write('- id: ui-sidebar-terminal\n  disabled: false\n')
-      await writable.close()
-    })
+    await expect.poll(async () => await freshPage.evaluate(async () => {
+      try {
+        const root = await navigator.storage.getDirectory()
+        const home = await root.getDirectoryHandle('home', { create: true })
+        const handle = await home.getFileHandle('cordis.patch.yml', { create: true })
+        const writable = await handle.createWritable()
+        await writable.write('- id: ui-brand-official\n  disabled: false\n')
+        await writable.close()
+        return true
+      } catch (error) {
+        return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+      }
+    }), { timeout: 20_000 }).toBe(true)
 
     await freshPage.reload({ waitUntil: 'domcontentloaded' })
     await dismissPreviewIfPresent(freshPage, 5_000)
     await expect(freshPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
     await expect.poll(defaultWorkspaceDir, { timeout: 15_000 }).toBe(true)
-    await expect(freshPage.getByRole('button', { name: /New terminal/i })).toHaveCount(0)
-    await expect(freshPage.getByRole('tab', { name: /Terminal/i })).toHaveCount(0)
+    // The stale OPFS patch must not enable the official brand plugin.
+    await expect(freshPage.locator('[data-home-whale]')).toHaveCount(0)
+    await expect(freshPage.locator('[data-miuagent-brand="wordmark"]')).toBeVisible()
 
     await sendMessage(freshPage, 'ordinary hello after empty workspace reload')
     await expect(freshPage.getByText('Mock reply: ordinary hello after empty workspace reload', { exact: false }))
       .toBeVisible({ timeout: 60_000 })
+    const freshExpand = freshPage.locator('[data-sidebar-right-expand="true"]')
+    if (await freshExpand.isVisible().catch(() => false)) await freshExpand.click()
+    await expect(freshPage.getByRole('button', { name: /New terminal/i })).toBeVisible({ timeout: 20_000 })
     const pageText = await freshPage.locator('body').innerText()
     expect(pageText).not.toContain('working-directory')
     expect(pageText.toLowerCase()).not.toContain('directory does not exist')
@@ -1990,7 +2011,8 @@ test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero std
     }
     await expect.poll(async () => {
       const files = await readOpfs(wheelPage)
-      return files.some(file => file.path === 'workspace/deepseek-harness/default-workspace/chart.png')
+      const chart = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/chart.png')
+      return chart?.bytes.slice(0, 8).join(',') === '137,80,78,71,13,10,26,10'
     }, { timeout: 20_000 }).toBe(true)
     const files = await readOpfs(wheelPage)
     const chart = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/chart.png')
@@ -2198,5 +2220,105 @@ test('19. just-bash full shell runs lazily with POSIX scripts, UTF-8 Python here
     expect(lazyChunk?.url).toContain('/assets/')
   } finally {
     await shellContext.close()
+  }
+})
+
+test('20. right-sidebar browser terminal runs lazily with persistent shell, Python, credential guards, Ctrl+C recovery, and exit', async () => {
+  test.setTimeout(240_000)
+  const errorsBefore = pageErrors.length
+  const terminalAssetRequests: Array<{ url: string; status?: number }> = []
+  const isTerminalAsset = (url: string): boolean => /\/assets\/xterm-[^/]+\.js(?:\?.*)?$/u.test(url)
+  const onRequest = (request: import('@playwright/test').Request): void => {
+    if (isTerminalAsset(request.url())) terminalAssetRequests.push({ url: request.url() })
+  }
+  const onResponse = (response: import('@playwright/test').Response): void => {
+    const url = response.url()
+    if (!isTerminalAsset(url)) return
+    const entry = terminalAssetRequests.find(item => item.url === url && item.status === undefined)
+    if (entry !== undefined) entry.status = response.status()
+  }
+  page.on('request', onRequest)
+  page.on('response', onResponse)
+  try {
+    // No terminal lazy chunk is fetched until the terminal tab is opened.
+    expect(terminalAssetRequests).toHaveLength(0)
+    const expand = page.locator('[data-sidebar-right-expand="true"]')
+    if (await expand.isVisible().catch(() => false)) await expand.click()
+    await expect(page.getByRole('button', { name: /New terminal/i })).toBeVisible({ timeout: 20_000 })
+    expect(terminalAssetRequests).toHaveLength(0)
+    await page.getByRole('button', { name: /New terminal/i }).click()
+
+    const terminal = page.locator('[data-sidebar-terminal]')
+    const rows = terminal.locator('.xterm-rows')
+    const textarea = terminal.locator('.xterm-helper-textarea')
+    const screenText = async (): Promise<string> => await rows.innerText().catch(() => '')
+    const typeLine = async (line: string): Promise<void> => {
+      await textarea.focus()
+      await page.keyboard.type(line)
+      await page.keyboard.press('Enter')
+    }
+
+    await expect.poll(screenText, { timeout: 30_000 }).toContain('miuAgent browser terminal')
+    await expect.poll(screenText, { timeout: 30_000 }).toContain('$ ')
+    await expect.poll(() => terminalAssetRequests.length, { timeout: 10_000 }).toBe(1)
+    expect(terminalAssetRequests[0]?.url).toMatch(/\/assets\/xterm-[^/]+\.js/u)
+    expect(terminalAssetRequests[0]?.status).toBe(200)
+
+    // Keyboard commands update cwd/env persistently across command invocations.
+    await typeLine('cd /dsh/tmp && export TERM_PERSIST=yes')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('/dsh/tmp $')
+    await typeLine('echo "$PWD:$TERM_PERSIST"')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('/dsh/tmp:yes')
+    await typeLine('echo TERM_FILE > term.txt && cat term.txt')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('TERM_FILE')
+
+    // python3 runs through the same double-sandboxed Pyodide bridge.
+    await typeLine('python3 -c "print(6*7)"')
+    await expect.poll(screenText, { timeout: 120_000 }).toMatch(/\n42\n/u)
+
+    // Credentials expose only the sentinel; destructive writes stay denied.
+    await typeLine('cat /dsh/home/.credentials.yaml')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('DSH_VAULT_MANAGED')
+    expect(await screenText()).not.toContain('test-key-byok')
+    await typeLine('rm /dsh/home/.credentials.yaml')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('EACCES')
+    await typeLine('test -f /dsh/home/.credentials.yaml && echo CRED_STILL_HERE')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('CRED_STILL_HERE')
+
+    // Honest TUI boundary notice.
+    await typeLine('vim note.txt')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('interactive full-screen editors are not supported')
+
+    // A running shell loop holds busy state and Ctrl+C interrupts it cleanly.
+    await typeLine('while true; do sleep 1; done')
+    await expect.poll(async () => await page.evaluate(() => {
+      const event = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(event)
+      return event.defaultPrevented
+    }), { timeout: 20_000 }).toBe(true)
+    await textarea.focus()
+    await page.keyboard.press('Control+c')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('^C')
+    await expect.poll(screenText, { timeout: 20_000 }).toContain('/dsh/tmp $')
+    await expect.poll(async () => await page.evaluate(() => {
+      const event = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(event)
+      return event.defaultPrevented
+    }), { timeout: 20_000 }).toBe(false)
+
+    // exit reports the exited process state and the tab can be closed cleanly.
+    await typeLine('exit')
+    await expect(terminal.getByRole('status')).toContainText('Process exited (130)', { timeout: 20_000 })
+    const terminalTab = page.locator('[data-rightbar-col] [role="tab"]').filter({ hasText: 'bash' }).first()
+    await expect(terminalTab).toBeVisible()
+    await terminalTab.locator('[data-dockkit-tab-close]').click()
+    await expect(page.locator('[data-sidebar-terminal]')).toHaveCount(0)
+    await expect(page.locator('[data-rightbar-col] [role="tab"]').filter({ hasText: 'bash' })).toHaveCount(0)
+
+    expect(pageErrors.slice(errorsBefore)).toEqual([])
+    expect(externalRequests).toEqual([])
+  } finally {
+    page.off('request', onRequest)
+    page.off('response', onResponse)
   }
 })

@@ -123,6 +123,18 @@ export function isCredentialsPath(vfsPath: string, root = VFS_ROOT): boolean {
   }
 }
 
+/** Whether a VFS path is the platform home patch or an atomic-write temp/lock sibling. */
+export function isPlatformConfigPath(vfsPath: string, root = VFS_ROOT): boolean {
+  try {
+    return isPlatformConfigRelativePath(opfsPathFor(vfsPath, root))
+  } catch {
+    const normalized = vfsPath.replace(/\\/g, '/').replace(/\/+/g, '/')
+    const prefix = `${root.replace(/\/+$/, '')}/home/`
+    if (!normalized.startsWith(prefix)) return false
+    return isPlatformConfigRelativePath(`home/${normalized.slice(prefix.length)}`)
+  }
+}
+
 /** Gzip bytes with the platform CompressionStream. */
 export async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
   const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new CompressionStream('gzip'))

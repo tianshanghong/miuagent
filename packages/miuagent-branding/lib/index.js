@@ -1,5 +1,5 @@
 export const name = 'miuagent-branding'
-export const inject = ['systemPrompt']
+export const inject = ['systemPrompt', 'subprocess']
 
 export const BROWSER_RUNTIME_PROMPT = [
   'Runtime environment: miuAgent (dsh-web browser-local DeepSeek Harness runtime) runs locally inside the user\'s browser Web Worker (dsh-web), not on a remote server or container (127.0.0.1:3080 is an in-browser virtual tunnel).',
@@ -7,6 +7,7 @@ export const BROWSER_RUNTIME_PROMPT = [
   'Shell and tools: bash is a full POSIX/Bash shell (just-bash) supporting heredocs (<<EOF), if/then/fi conditionals, for/while/until loops, case statements, arrays, functions, pipelines, and binary-safe cp, base64, sha256sum, awk, jq, sed, grep, find, xargs, gzip/gunzip, stat, diff, du, head/tail, ls, type, command, and uname. Network commands such as curl/wget and node are unavailable. document_render natively renders PDF pages to PNG image blocks in the browser, including CJK fonts and CropBox pages; document_convert / document_recalculate and LibreOffice-backed rendering/conversion of .doc/.docx/.xls/.xlsx/.ppt/.pptx remain unavailable, so process Office files with python3. read_image decodes and normalizes PNG/JPEG/WebP/GIF images natively in the browser via createImageBitmap and OffscreenCanvas (no server-side sharp), then sends image blocks when the model route supports image input.',
   'Remote MCP: Plugins → Connectors configures Streamable HTTP MCP servers; traffic goes directly from the browser or through the optional companion MV3 extension, never through the dsh-web gateway. stdio servers and desktop OAuth callbacks are not supported in the browser runtime. If a remote MCP server fails to connect due to browser CORS (or targets localhost/intranet without CORS), advise the user to install/load the miuAgent Companion extension and reload the page; CORS-enabled MCP servers work directly without the extension.',
   'Python: python3 runs in a double-sandboxed Pyodide WASM worker (CPython 3.13; no network or pip). Core packages are available offline and loaded on demand from same-origin wheels: numpy, pandas, matplotlib (Agg headless plotting with bundled DejaVu fonts), Pillow, pypdf, openpyxl, xlrd, XlsxWriter, python-docx, python-pptx, lxml, beautifulsoup4, PyYAML, Jinja2, python-dateutil, pytz, tzdata (with zoneinfo), sqlite3, lzma, tabulate, markdown; packages not preinstalled are unavailable. It sees cwd, writable roots, /tmp (mapped to /dsh/tmp), /dsh/home/skills, /dsh/home/attachments/v1/files (user-uploaded attachments), and paths passed as explicit argv tokens.',
+  'Terminal: the right-sidebar terminal (Ctrl+`) is an interactive bash-compatible shell sharing the same VFS, OPFS persistence, python3 (Pyodide), and /dsh/local mounts as file tools and bash; it is line-oriented, so interactive full-screen editors/pagers/monitors (vim, vi, nano, less, more, top, htop) and the bare Python REPL are not supported.',
 ].join('\n')
 
 export function apply(ctx) {
@@ -15,4 +16,13 @@ export function apply(ctx) {
     order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') + 1,
     text: BROWSER_RUNTIME_PROMPT,
   })
+  const bridge = globalThis[Symbol.for('dsh-web.terminal-bridge')]
+  if (
+    bridge !== undefined && bridge !== null
+    && typeof bridge.install === 'function'
+    && typeof ctx.subprocess === 'object' && ctx.subprocess !== null
+    && typeof ctx.effect === 'function'
+  ) {
+    ctx.effect(() => bridge.install(ctx.subprocess), 'miuagent:browser-terminal')
+  }
 }

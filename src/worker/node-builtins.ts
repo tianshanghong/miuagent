@@ -79,6 +79,8 @@ export interface BrowserStaticModuleOptions {
   readonly sqliteFactory?: ModuleFactory
   /** Python-aware node:child_process factory; omitted keeps the runtime's default. */
   readonly childProcessFactory?: ModuleFactory
+  /** Additional Host static module factories, such as lazily loaded terminal packages. */
+  readonly extraModules?: Readonly<Record<string, ModuleFactory>>
 }
 
 /** Build the Host Worker's static module table with the browser workspace home override. */
@@ -114,5 +116,8 @@ export function createBrowserStaticModules(options: BrowserStaticModuleOptions =
   table['node:fs'] = fsFactory
   table['fs/promises'] = fsPromisesFactory
   table['node:fs/promises'] = fsPromisesFactory
+  for (const [id, factory] of Object.entries(options.extraModules ?? {})) {
+    table[id] = factory
+  }
   return table
 }

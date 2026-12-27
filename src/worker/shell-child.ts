@@ -16,6 +16,7 @@ export interface DshWebShellStartFrame {
   readonly cwd: string
   readonly env: Record<string, string>
   readonly stdin: string
+  readonly returnEnv?: boolean
 }
 
 export interface PyExecFrame {
@@ -264,7 +265,15 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
     if (result.stdout !== '') scope.postMessage({ t: 'shell-out', stream: 'stdout', text: result.stdout })
     if (result.stderr !== '') scope.postMessage({ t: 'shell-out', stream: 'stderr', text: result.stderr })
     const code = stopping.signal.aborted && result.exitCode === 0 ? 130 : result.exitCode
-    scope.postMessage({ t: 'shell-exit', code })
+    let returnedEnv: Record<string, string> | undefined
+    if (start.returnEnv === true) {
+      returnedEnv = {}
+      for (const [key, value] of Object.entries(result.env ?? {})) {
+        if (key === '?' || typeof value !== 'string' || value === undefined) continue
+        returnedEnv[key] = value
+      }
+    }
+    scope.postMessage({ t: 'shell-exit', code, ...(returnedEnv === undefined ? {} : { env: returnedEnv }) })
     scope.close()
   }
 

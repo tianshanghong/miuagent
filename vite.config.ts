@@ -31,6 +31,25 @@ function nodeZlibShim(): Plugin {
 }
 
 /**
+ * `@xterm/headless` declares `module: lib/xterm.mjs`, which is absent from the
+ * published package (the real ESM build is `lib-headless/xterm-headless.mjs`).
+ * Point both lazy xterm imports at their published ESM files explicitly.
+ */
+function xtermPackageResolve(): Plugin {
+  const targets: Record<string, string> = {
+    '@xterm/headless': resolve(root, 'node_modules/@xterm/headless/lib-headless/xterm-headless.mjs'),
+    '@xterm/addon-serialize': resolve(root, 'node_modules/@xterm/addon-serialize/lib/addon-serialize.mjs'),
+  }
+  return {
+    name: 'dsh-xterm-package-resolve',
+    enforce: 'pre',
+    resolveId(id) {
+      return targets[id]
+    },
+  }
+}
+
+/**
  * Fail the build if any secondary worker chunk imports a worker entry chunk.
  * WebKit does not deduplicate the root worker script URL against static ESM
  * back-imports, re-evaluating the entry module and its top-level side effects.
@@ -96,6 +115,13 @@ function pruneSqliteFallbackAssets(): Plugin {
   }
 }
 
+function xtermChunk(id: string): string | undefined {
+  if (id.includes('/node_modules/@xterm/headless/') || id.includes('/node_modules/@xterm/addon-serialize/')) {
+    return 'xterm'
+  }
+  return undefined
+}
+
 export default defineConfig({
   root,
   base: '/',
@@ -110,7 +136,12 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
-    plugins: () => [nodeZlibShim(), nodeModuleStub(), assertNoWorkerEntryBackImport()],
+    plugins: () => [nodeZlibShim(), nodeModuleStub(), xtermPackageResolve(), assertNoWorkerEntryBackImport()],
+    rollupOptions: {
+      output: {
+        manualChunks: xtermChunk,
+      },
+    },
   },
   build: {
     outDir: resolve(root, 'dist/public'),
@@ -120,6 +151,9 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       input: resolve(root, 'src/web/index.html'),
+      output: {
+        manualChunks: xtermChunk,
+      },
     },
   },
   server: {

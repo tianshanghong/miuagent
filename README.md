@@ -29,6 +29,7 @@ miuAgent removes the installation and hosting friction of a local agent runtime 
 - **Your workspace stays on your device:** OPFS holds sessions, workspaces, and settings; backups are explicit `.tar.gz` archives.
 - **Real tools in the browser:** a Worker shell, a double-sandboxed Python 3.13 runtime with 32 pinned offline wheels loaded on demand, image reading, and browser-managed MCP connections.
 - **Full browser Bash shell (V2.6):** a dedicated lazy-loaded shell-child Worker bundles `just-bash` 3.6.5 with heredocs, conditionals/loops/case, arrays/functions, and Unix tooling (`awk`, `jq`, `sed`, `find`, `xargs`, `gzip`, `stat`), backed by a streaming fflate `node:zlib` shim, binary-safe 8-primitive Landlock filesystem RPC, and the preserved double-sandboxed `python3`/`python` path.
+- **Right-sidebar interactive terminal (V2.7):** the upstream terminal UI is enabled with lazily loaded headless xterm, providing a line-oriented bash-compatible interactive shell (`Ctrl` + `` ` `` in supported web shortcuts) over the same VFS, OPFS, `python3` Pyodide bridge, and `/dsh/local` mounts, with persistent cwd/env, history, tab completion, paste, honest TUI/REPL boundary notices, and the same credentials/platform-config write guards.
 - **Browser-native PDF rendering (V2.5):** `document_render` visually renders multi-page and CJK PDFs through same-origin, lazily loaded PDF.js behind virtual `pdfinfo` / `pdftoppm` commands — no CDN, no native Poppler binary, and zero first-screen PDF.js bytes.
 - **Portable between browsers and devices:** sessions and files can move through Local backup export/restore when you switch browsers or machines.
 
@@ -61,7 +62,7 @@ The optional gateway proxy exists only to forward model requests and apply quota
 - **Runtime model:** the dsh plugin tree runs in a dedicated browser Host Worker, while shell commands boot an isolated lazy shell-child Worker; browser storage APIs provide persistence instead of a Node.js filesystem.
 - **Desktop Chromium (Chrome, Edge, Arc, Brave):** full experience including native local folder mounts (`/dsh/local` via `showDirectoryPicker()`) and the optional companion extension.
 - **Safari / iOS / iPadOS (WebKit) and Firefox:** sessions, OPFS workspaces, Worker shell, Python 3.13 sandbox, remote MCP (CORS or extension where supported), and `.tar.gz` backup transfer. Mobile browsers use the built-in OPFS workspace and file attachments instead of `/dsh/local`.
-- **Not available in the browser runtime:** stdio MCP servers, native desktop processes, LibreOffice-backed Office conversion/recalculation (`document_convert` / `document_recalculate`), and native binary desktop tools such as LibreOffice. PDF `document_render` is available through the browser-native Poppler-compatible bridge (lazy PDF.js worker, CJK cmaps, standard fonts, all same-origin).
+- **Not available in the browser runtime:** stdio MCP servers, native desktop processes, LibreOffice-backed Office conversion/recalculation (`document_convert` / `document_recalculate`), native binary desktop tools such as LibreOffice, interactive full-screen TUI programs (`vim`, `vi`, `nano`, `less`, `more`, `top`, `htop`), and the bare Python REPL in the line-oriented terminal. PDF `document_render` is available through the browser-native Poppler-compatible bridge (lazy PDF.js worker, CJK cmaps, standard fonts, all same-origin).
 - **Responsive usage:** on phones and tablets, use the built-in OPFS workspace, the attachment upload button, and Local backup `.tar.gz` export/import instead of mounting a desktop folder.
 
 ## Companion Extension (Optional)
@@ -139,7 +140,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **13 Vitest files / 215 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **19 Playwright browser scenarios** against a local mock upstream, including the V2.6 full Bash shell and V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
+`npm test` runs **14 Vitest files / 232 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **20 Playwright browser scenarios** against a local mock upstream, including the V2.7 right-sidebar terminal flow, V2.6 full Bash shell, and V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, and verifies backup export/restore plus the companion extension bridge.
 

@@ -22,6 +22,7 @@ import {
 } from './pyodide-host.ts'
 import type { DshWebShellStartFrame, PyExecFrame, PyReplyFrame } from './shell-child.ts'
 import { runVirtualRipgrep, type VirtualRgVfs } from './virtual-rg.ts'
+import { isCredentialsPath, isPlatformConfigPath } from './opfs.ts'
 import { BROWSER_SHELL_COMMANDS } from './browser-shell-commands.ts'
 export { BROWSER_SHELL_COMMANDS } from './browser-shell-commands.ts'
 import type { FilesystemRpcOperation } from './just-bash-fs.ts'
@@ -427,6 +428,9 @@ function toUint8Array(value: unknown): Uint8Array {
 }
 
 function assertRawPolicy(policy: PyodidePolicy, path: string, mode: 'read' | 'write'): void {
+  if (mode === 'write' && (isCredentialsPath(path) || isPlatformConfigPath(path))) {
+    throw filesystemError('EACCES', 'write', path)
+  }
   if (path === '/dev/null') return
   if (policy.mode !== 'landlock') return
   const grants = resolvePyodideGrants(policy)
@@ -562,6 +566,153 @@ export async function serveFilesystemCall(
     }
     default:
       throw new Error(`dsh-web shell: unknown filesystem op ${String(op)}`)
+  }
+}
+
+export interface ShellWorkerOutcome {
+  readonly exitCode: number
+  readonly env?: Record<string, string>
+}
+
+export interface ShellWorkerExecution {
+  readonly done: Promise<ShellWorkerOutcome>
+  interrupt(): void
+  destroy(): void
+}
+
+export interface ExecuteShellWorkerOptions {
+  readonly argv: readonly string[]
+  readonly script?: string | undefined
+  readonly cwd: string
+  readonly env: Record<string, string>
+  readonly stdin: string
+  readonly policy: PyodidePolicy
+  readonly runPython: RunPython
+  readonly filesystem?: ShellFileSystem
+  readonly beginBusy?: () => () => void
+  readonly createWorker?: (url: string, options: { type: 'module' }) => WorkerLike
+  readonly returnEnv?: boolean
+  readonly onOutput?: (stream: 'stdout' | 'stderr', text: string) => void
+}
+
+function normalizeOutcomeEnv(value: unknown): Record<string, string> | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const env: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key === '?' || typeof entry !== 'string') continue
+    env[key] = entry
+  }
+  return env
+}
+
+/** Execute one command in a dedicated shell-child Worker, sharing the Host RPC bridges. */
+export function executeShellWorker(options: ExecuteShellWorkerOptions): ShellWorkerExecution {
+  let resolveDone!: (outcome: ShellWorkerOutcome) => void
+  const done = new Promise<ShellWorkerOutcome>((resolvePromise) => { resolveDone = resolvePromise })
+  let settled = false
+  let releaseSpawnBusy: (() => void) | undefined
+  const releaseBusy = (): void => {
+    const release = releaseSpawnBusy
+    releaseSpawnBusy = undefined
+    release?.()
+  }
+
+  const worker = options.createWorker !== undefined
+    ? options.createWorker((globalThis as { location?: { href?: string } }).location?.href ?? '', { type: 'module' })
+    : new Worker(new URL('./shell-child-worker.ts', import.meta.url), { type: 'module' })
+  releaseSpawnBusy = options.beginBusy?.()
+  const stop = new AbortController()
+  const fs = options.filesystem ?? hostFileSystem()
+
+  const finish = (outcome: ShellWorkerOutcome): void => {
+    if (settled) return
+    settled = true
+    releaseBusy()
+    try { worker.terminate() } catch { /* already terminated */ }
+    resolveDone(outcome)
+  }
+
+  worker.addEventListener('message', (event: unknown) => {
+    const frame = (event as { data?: Record<string, unknown> }).data
+    if (frame === null || typeof frame !== 'object') return
+    if (frame.t === 'shell-out') {
+      const stream = frame.stream === 'stderr' ? 'stderr' : 'stdout'
+      options.onOutput?.(stream, typeof frame.text === 'string' ? frame.text : String(frame.text ?? ''))
+      return
+    }
+    if (frame.t === 'shell-exit') {
+      const env = normalizeOutcomeEnv(frame.env)
+      finish({ exitCode: Number(frame.code) || 0, ...(env === undefined ? {} : { env }) })
+      return
+    }
+    if (frame.t === 'py-exec') {
+      const pyFrame = frame as unknown as PyExecFrame
+      void options.runPython({
+        argv: pyFrame.argv,
+        cwd: pyFrame.cwd,
+        env: pyFrame.env,
+        stdin: pyFrame.stdin,
+        policy: options.policy,
+        signal: stop.signal,
+      }).then((result) => {
+        if (settled || stop.signal.aborted) return
+        const reply: PyReplyFrame = {
+          t: 'py-reply', id: pyFrame.id, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr,
+        }
+        worker.postMessage(reply)
+      }, (error: unknown) => {
+        if (settled || stop.signal.aborted) return
+        const reply: PyReplyFrame = {
+          t: 'py-reply', id: pyFrame.id, exitCode: 1, stdout: '',
+          stderr: `python3: ${error instanceof Error ? error.message : String(error)}\n`,
+        }
+        worker.postMessage(reply)
+      })
+      return
+    }
+    if (frame.t === 'fs-call') {
+      void serveFilesystemCall(fs, options.policy, String(frame.op), frame.args as readonly unknown[]).then(
+        (value) => { worker.postMessage({ t: 'fs-reply', id: frame.id, value }) },
+        (error: unknown) => {
+          const failure = {
+            code: (error as { code?: string }).code,
+            message: error instanceof Error ? error.message : String(error),
+          }
+          worker.postMessage({ t: 'fs-reply', id: frame.id, failure })
+        },
+      )
+    }
+  })
+  worker.addEventListener('error', (event: unknown) => {
+    const message = (event as { message?: string }).message ?? 'unknown error'
+    options.onOutput?.('stderr', `bash: process worker failed: ${message}\n`)
+    finish({ exitCode: 1 })
+  })
+
+  const start: DshWebShellStartFrame = {
+    t: 'dsh-web:shell-start',
+    ...(options.script === undefined ? {} : { script: options.script }),
+    argv: options.argv,
+    cwd: options.cwd,
+    env: options.env,
+    stdin: options.stdin,
+    ...(options.returnEnv === true ? { returnEnv: true } : {}),
+  }
+  worker.postMessage(start)
+  return {
+    done,
+    interrupt: () => {
+      if (settled) return
+      releaseBusy()
+      worker.postMessage({ t: 'shell-signal' })
+      stop.abort(new Error('SIGTERM'))
+    },
+    destroy: () => {
+      if (settled) return
+      releaseBusy()
+      stop.abort(new Error('SIGKILL'))
+      finish({ exitCode: 130 })
+    },
   }
 }
 
@@ -773,97 +924,33 @@ export function createChildProcessModule(options: ChildProcessModuleOptions): Ch
           return
         }
 
-        releaseSpawnBusy = options.beginBusy?.()
-        const worker = options.createWorker !== undefined
-          ? options.createWorker((globalThis as { location?: { href?: string } }).location?.href ?? '', { type: 'module' })
-          : new Worker(new URL('./shell-child-worker.ts', import.meta.url), { type: 'module' })
-        const fs = filesystem ?? hostFileSystem()
-        const stop = new AbortController()
-        let processSettled = false
-        const finish = (code: number): void => {
-          if (processSettled) return
-          processSettled = true
-          worker.terminate()
-          settle(code)
-        }
-        worker.addEventListener('message', (event: unknown) => {
-          const frame = (event as { data?: Record<string, unknown> }).data
-          if (frame === null || typeof frame !== 'object') return
-          if (frame.t === 'shell-out') {
-            emit(frame.stream as 'stdout' | 'stderr', frame.text as string)
-            return
-          }
-          if (frame.t === 'shell-exit') {
-            finish(frame.code as number)
-            return
-          }
-          if (frame.t === 'py-exec') {
-            const pyFrame = frame as unknown as PyExecFrame
-            void options.runPython({
-              argv: pyFrame.argv,
-              cwd: pyFrame.cwd,
-              env: pyFrame.env,
-              stdin: pyFrame.stdin,
-              policy,
-              signal: stop.signal,
-            }).then((result) => {
-              if (processSettled || stop.signal.aborted) return
-              const reply: PyReplyFrame = {
-                t: 'py-reply', id: pyFrame.id, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr,
-              }
-              worker.postMessage(reply)
-            }, (error: unknown) => {
-              if (processSettled || stop.signal.aborted) return
-              const reply: PyReplyFrame = {
-                t: 'py-reply', id: pyFrame.id, exitCode: 1, stdout: '',
-                stderr: `python3: ${error instanceof Error ? error.message : String(error)}\n`,
-              }
-              worker.postMessage(reply)
-            })
-            return
-          }
-          if (frame.t === 'fs-call') {
-            void serveFilesystemCall(fs, policy, String(frame.op), frame.args as readonly unknown[]).then(
-              (value) => { worker.postMessage({ t: 'fs-reply', id: frame.id, value }) },
-              (error: unknown) => {
-                const failure = {
-                  code: (error as { code?: string }).code,
-                  message: error instanceof Error ? error.message : String(error),
-                }
-                worker.postMessage({ t: 'fs-reply', id: frame.id, failure })
-              },
-            )
-          }
-        })
-        worker.addEventListener('error', (event: unknown) => {
-          const message = (event as { message?: string }).message ?? 'unknown error'
-          emit('stderr', `bash: process worker failed: ${message}\n`)
-          finish(1)
-        })
-
-        const start: DshWebShellStartFrame = {
-          t: 'dsh-web:shell-start',
-          script,
+        const execution = executeShellWorker({
           argv: commandArgv,
+          script,
           cwd,
           env: environmentOf(spawnOptions.env),
           stdin: child.stdin?.contents() ?? '',
-        }
-        worker.postMessage(start)
+          policy,
+          runPython: options.runPython,
+          filesystem: filesystem ?? hostFileSystem(),
+          ...(options.beginBusy === undefined ? {} : { beginBusy: options.beginBusy }),
+          ...(options.createWorker === undefined ? {} : { createWorker: options.createWorker }),
+          onOutput: emit,
+        })
         entry.process = {
           interrupt: () => {
-            if (processSettled) return
-            releaseBusy()
-            worker.postMessage({ t: 'shell-signal' })
-            stop.abort(new Error('SIGTERM'))
+            if (settled) return
+            execution.interrupt()
           },
           destroy: () => {
-            if (processSettled) return
-            releaseBusy()
-            stop.abort(new Error('SIGKILL'))
-            finish(130)
+            if (settled) return
+            execution.destroy()
           },
         }
+        void execution.done.then(
+          (outcome) => { if (!settled) settle(outcome.exitCode) },
+          (error: unknown) => { if (!settled) failSpawn(error instanceof Error ? error : new Error(String(error))) },
+        )
         if (entry.signal !== undefined) {
           if (entry.signal === 'SIGKILL') entry.process.destroy()
           else entry.process.interrupt()

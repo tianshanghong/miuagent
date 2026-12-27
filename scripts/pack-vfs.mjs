@@ -185,7 +185,6 @@ const overrides = [
     id: 'workspace-controller', config: { ...config, documentsDirectory: '/dsh/workspace' },
   })],
   ['harness-dev-context', () => ({ id: 'harness-dev-context', disabled: true })],
-  ['ui-sidebar-terminal', () => ({ id: 'ui-sidebar-terminal', disabled: true })],
   ['ui-brand-official', () => ({ id: 'ui-brand-official', disabled: true })],
 ]
 

@@ -412,11 +412,15 @@ describe('OPFS platform config exclusion and image runtime persona', () => {
           getSectionOrder: (key: string) => number
           section: (entry: { name: string; order: number; text: string }) => void
         }
+        subprocess?: unknown
+        effect?: (callback: () => unknown, name: string) => void
       }) => void
     }
     expect(plugin.name).toBe('miuagent-branding')
-    expect(plugin.inject).toEqual(['systemPrompt'])
+    expect(plugin.inject).toEqual(['systemPrompt', 'subprocess'])
     const registered: Array<{ name: string; order: number; text: string }> = []
+    const bridgeSymbol = Symbol.for('dsh-web.terminal-bridge')
+    delete (globalThis as Record<symbol, unknown>)[bridgeSymbol]
     plugin.apply({
       systemPrompt: {
         getSectionOrder: key => key === 'DEPLOYMENT_PERSONA_SUFFIX' ? 10200 : -1,
@@ -424,6 +428,34 @@ describe('OPFS platform config exclusion and image runtime persona', () => {
       },
     })
     expect(registered).toHaveLength(1)
+    const subprocess = { marker: true }
+    const effectNames: string[] = []
+    let disposed = false
+    ;(globalThis as Record<symbol, unknown>)[bridgeSymbol] = {
+      install: (target: unknown) => {
+        expect(target).toBe(subprocess)
+        return () => { disposed = true }
+      },
+    }
+    try {
+      plugin.apply({
+        systemPrompt: {
+          getSectionOrder: key => key === 'DEPLOYMENT_PERSONA_SUFFIX' ? 10200 : -1,
+          section: entry => { registered.push(entry) },
+        },
+        subprocess,
+        effect: (callback, name) => {
+          effectNames.push(name)
+          const cleanup = callback()
+          expect(typeof cleanup).toBe('function')
+          ;(cleanup as () => void)()
+        },
+      })
+    } finally {
+      delete (globalThis as Record<symbol, unknown>)[bridgeSymbol]
+    }
+    expect(effectNames).toEqual(['miuagent:browser-terminal'])
+    expect(disposed).toBe(true)
     expect(registered[0]?.name).toBe('miuagent:runtime-environment')
     expect(registered[0]?.order).toBe(10201)
     const promptText = registered[0]?.text ?? ''
@@ -435,6 +467,7 @@ describe('OPFS platform config exclusion and image runtime persona', () => {
       'LibreOffice', 'document_render',
       'CJK', 'CropBox', 'numpy', 'pandas', 'matplotlib', 'pypdf', 'openpyxl', 'python-docx',
       '/dsh/home/attachments/v1/files', '/dsh/tmp',
+      'Terminal:', 'Ctrl+`', 'right-sidebar terminal',
     ]) {
       expect(promptText, token).toContain(token)
     }
