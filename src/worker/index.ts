@@ -26,6 +26,7 @@ import {
 } from './node-builtins.ts'
 import { gzipBytes, isCredentialsPath, openOpfs, snapshotVfsToTarGz, type OpfsPersistence } from './opfs.ts'
 import { LocalMountHost } from './local-mount-host.ts'
+import { checkSkillExists, installSkillToVfs } from './skill-installer.ts'
 import {
   applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, installTmpAlias, resolvePyodideGrants,
   sanitizePyodideEnv, type PyodideAssetLoader, type PyodidePolicy, type PyodideVfs,
@@ -356,6 +357,79 @@ function handleBackupImport(frame: Extract<PageToWorkerFrame, { t: 'dsh-web:back
   })()
 }
 
+function handleSkillExists(frame: Extract<PageToWorkerFrame, { t: 'dsh-web:skill-exists' }>): void {
+  const reqId = typeof frame.reqId === 'number' ? frame.reqId : -1
+  const name = typeof frame.name === 'string' ? frame.name : ''
+  const vfs = host?.vfs
+  if (vfs === undefined) {
+    notify({
+      t: 'dsh-web:skill-exists-result', reqId, exists: false, existingFiles: [],
+      error: 'Host storage is not ready yet',
+    })
+    return
+  }
+  try {
+    const result = checkSkillExists(vfs, name)
+    notify({
+      t: 'dsh-web:skill-exists-result',
+      reqId,
+      exists: result.exists,
+      existingFiles: result.existingFiles,
+    })
+  } catch (error) {
+    notify({
+      t: 'dsh-web:skill-exists-result', reqId, exists: false, existingFiles: [],
+      error: backupErrorText(error),
+    })
+  }
+}
+
+function handleSkillInstall(frame: Extract<PageToWorkerFrame, { t: 'dsh-web:skill-install' }>): void {
+  const reqId = typeof frame.reqId === 'number' ? frame.reqId : -1
+  const vfs = host?.vfs
+  if (vfs === undefined) {
+    notify({
+      t: 'dsh-web:skill-install-result', reqId, ok: false,
+      code: 'VFS_ERROR', error: 'Host storage is not ready yet',
+    })
+    return
+  }
+  const result = installSkillToVfs(vfs, {
+    name: typeof frame.name === 'string' ? frame.name : '',
+    files: Array.isArray(frame.files) ? frame.files : [],
+    overwrite: frame.overwrite === true,
+  })
+  if (!result.ok) {
+    notify({
+      t: 'dsh-web:skill-install-result',
+      reqId,
+      ok: false,
+      code: result.code,
+      error: result.error,
+    })
+    return
+  }
+  void (async () => {
+    try {
+      await persistence?.flush()
+      notify({
+        t: 'dsh-web:skill-install-result',
+        reqId,
+        ok: true,
+        installedFiles: result.installedFiles,
+      })
+    } catch (error) {
+      notify({
+        t: 'dsh-web:skill-install-result',
+        reqId,
+        ok: false,
+        code: 'VFS_ERROR',
+        error: backupErrorText(error),
+      })
+    }
+  })()
+}
+
 // ── Credentials & persistence wiring ────────────────────────────────────────
 
 function isProfilePatchPath(path: string): boolean {
@@ -641,6 +715,8 @@ const controlHandlers: WorkerControlHandlers = {
   onPdfResult: (frame) => { handlePdfResult(frame) },
   onBackupExport: (reqId) => { handleBackupExport(reqId) },
   onBackupImport: (frame) => { handleBackupImport(frame) },
+  onSkillExists: (frame) => { handleSkillExists(frame) },
+  onSkillInstall: (frame) => { handleSkillInstall(frame) },
 }
 
 if (hostWorkerShouldBoot) {

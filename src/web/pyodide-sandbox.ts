@@ -157,6 +157,8 @@ export class PyodideSandbox {
     readonly generation: SandboxGeneration
     readonly iframeReqId: number
     readonly files: readonly string[]
+    /** Snapshot of cache hits taken when the mixed request was issued. */
+    readonly cached: ReadonlyMap<string, Uint8Array>
   }>()
 
   constructor(options: PyodideSandboxOptions) {
@@ -269,14 +271,23 @@ export class PyodideSandbox {
       return
     }
     const files = [...new Set(message.files as string[])]
-    const missing = files.filter(file => !this.cachedWheels.has(file))
+    const cached = new Map<string, Uint8Array>()
+    const missing: string[] = []
+    for (const file of files) {
+      const hit = this.getCachedWheel(file)
+      if (hit !== undefined) cached.set(file, hit)
+      else missing.push(file)
+    }
     if (missing.length === 0) {
-      this.postWheelBundle(generation, reqId, files)
+      this.postWheelBundle(generation, reqId, files, cached)
       return
     }
     this.hostWheelReqSeq += 1
     const hostReqId = this.hostWheelReqSeq
-    this.pendingHostWheelReqs.set(hostReqId, { generation, iframeReqId: reqId, files })
+    // Snapshot already-cached hits so a late response from an older generation
+    // that triggers LRU eviction while this request is in flight cannot make
+    // the batch miss an item that was present when the request started.
+    this.pendingHostWheelReqs.set(hostReqId, { generation, iframeReqId: reqId, files, cached })
     this.postToWorker({ t: 'dsh-web:pyodide-request-wheels', reqId: hostReqId, files: missing })
   }
 
@@ -297,9 +308,12 @@ export class PyodideSandbox {
       for (const [file, bytes] of incoming) this.cacheWheel(file, bytes)
       return
     }
-    // Deliver from this response's complete bytes before LRU insertion/eviction,
-    // so an oversized batch cannot evict a member of the same response.
-    this.postWheelBundle(pending.generation, pending.iframeReqId, pending.files, incoming)
+    // Deliver from the snapshot of cache hits plus this response's complete
+    // bytes before LRU insertion/eviction, so neither an oversized batch nor a
+    // late response from an older generation can evict a member of this batch.
+    const supplied = new Map(pending.cached)
+    for (const [file, bytes] of incoming) supplied.set(file, bytes)
+    this.postWheelBundle(pending.generation, pending.iframeReqId, pending.files, supplied)
     for (const [file, bytes] of incoming) this.cacheWheel(file, bytes)
   }
 

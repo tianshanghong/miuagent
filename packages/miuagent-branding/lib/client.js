@@ -234,7 +234,8 @@ window.__ModuleLoader__.load({
     var FOOTER_FALLBACK = {
       'footer.tagline': 'Local-first in your browser',
       'footer.about': 'About',
-      'footer.extension': 'Companion Extension'
+      'footer.extension': 'Companion Extension',
+      'footer.cloudSandbox': 'Cloud Sandbox Pro'
     }
     var FOOTER_HREF_FALLBACK = {
       aboutHref: '/',
@@ -250,6 +251,12 @@ window.__ModuleLoader__.load({
     }
     function HeroFrame(props) {
       var isHero = props !== null && props !== undefined && props.hero === true
+      var tagline = footerText(props, 'footer.tagline')
+      var heroLocale = tagline === DICTIONARIES.zh['footer.tagline'] ? 'zh' : 'en'
+      var skillBridge = typeof window !== 'undefined' ? window.__DSH_SKILL_RUNNER__ : undefined
+      var cloudSandboxUrl = skillBridge && typeof skillBridge.earlyAccessUrl === 'function'
+        ? skillBridge.earlyAccessUrl('cloud_sandbox', heroLocale)
+        : ''
       return React.createElement('div', {
         className: 'miu-hero-frame',
         'data-miuagent-brand': 'hero-frame'
@@ -260,10 +267,17 @@ window.__ModuleLoader__.load({
         className: 'miu-hero-footer',
         'data-miuagent-brand': 'hero-footer'
       },
-      'miuAgent · ' + footerText(props, 'footer.tagline') + ' · ',
+      'miuAgent · ' + tagline + ' · ',
       React.createElement('a', { href: footerHref(props, 'aboutHref'), target: '_blank', rel: 'noopener noreferrer' }, footerText(props, 'footer.about')),
       ' · ',
-      React.createElement('a', { href: footerHref(props, 'extensionHref'), target: '_blank', rel: 'noopener noreferrer' }, footerText(props, 'footer.extension'))) : null)
+      React.createElement('a', { href: footerHref(props, 'extensionHref'), target: '_blank', rel: 'noopener noreferrer' }, footerText(props, 'footer.extension')),
+      cloudSandboxUrl ? ' · ' : null,
+      cloudSandboxUrl ? React.createElement('a', {
+        href: cloudSandboxUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        'data-miuagent-brand': 'hero-cloud-sandbox'
+      }, footerText(props, 'footer.cloudSandbox')) : null) : null)
     }
     var BACKUP_FALLBACK = {
       'backup.title': 'Local backup',
@@ -435,7 +449,9 @@ window.__ModuleLoader__.load({
         var value = t(key)
         return typeof value === 'string' && value !== key ? value : (DICTIONARIES.en[key] || key)
       }
-      var ackHook = React.useState(function () { return isWelcomeAcknowledged() })
+      var skillBridge = typeof window !== 'undefined' ? window.__DSH_SKILL_RUNNER__ : undefined
+      var pendingSkillLaunch = Boolean(skillBridge && typeof skillBridge.hasPendingLaunch === 'function' && skillBridge.hasPendingLaunch())
+      var ackHook = React.useState(function () { return pendingSkillLaunch || isWelcomeAcknowledged() })
       var acknowledged = ackHook[0]
       var setAcknowledged = ackHook[1]
       var inertRef = React.useRef(null)
@@ -454,6 +470,7 @@ window.__ModuleLoader__.load({
       }
       React.useEffect(function () {
         if (acknowledged) {
+          if (pendingSkillLaunch) acknowledgeWelcome()
           completeOnce()
           return function () {}
         }
@@ -551,6 +568,7 @@ window.__ModuleLoader__.load({
         'footer.tagline': 'Local-first in your browser',
         'footer.about': 'About',
         'footer.extension': 'Companion Extension',
+        'footer.cloudSandbox': 'Cloud Sandbox Pro',
         'backup.title': 'Local backup',
         'backup.description': 'Export or restore all sessions, workspaces, and settings (.tar.gz). API keys, MCP secrets, and mounted /dsh/local folders are not included.',
         'backup.export': 'Export backup',
@@ -580,6 +598,7 @@ window.__ModuleLoader__.load({
         'footer.tagline': '浏览器本地运行',
         'footer.about': '关于',
         'footer.extension': '伴生扩展',
+        'footer.cloudSandbox': 'Cloud Sandbox Pro',
         'backup.title': '本地备份',
         'backup.description': '导出或恢复全部会话、工作区与设置（.tar.gz）。不包含 API Key、MCP 密钥及本地挂载目录 /dsh/local。',
         'backup.export': '导出备份',
@@ -674,6 +693,63 @@ window.__ModuleLoader__.load({
           locale: 'miuagent.branding'
         }, WelcomeModal)
       })
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['uiWorkspace', 'workspaces'], function (scope) {
+          var bridge = typeof window !== 'undefined' ? window.__DSH_SKILL_RUNNER__ : undefined
+          if (!bridge || typeof bridge.registerSessionOpener !== 'function') return
+          function readReadyWorkspaceId() {
+            try {
+              var snapshot = scope.workspaces && scope.workspaces.list
+                ? scope.workspaces.list.getSnapshot()
+                : undefined
+              if (snapshot && snapshot.phase === 'ready' && snapshot.items && snapshot.items.length > 0) {
+                return snapshot.items[0].workspaceId
+              }
+            } catch (error) {
+              return undefined
+            }
+            return undefined
+          }
+          function openSkillSession(prompt) {
+            return new Promise(function (resolve) {
+              var deadline = Date.now() + 10000
+              function attempt() {
+                var workspaceId = readReadyWorkspaceId()
+                if (workspaceId !== undefined) {
+                  try {
+                    scope.uiWorkspace.startSession(workspaceId, {
+                      prompt: prompt,
+                      whenDraftExists: 'replace'
+                    })
+                  } catch (error) {
+                    console.warn('miuAgent: failed to open skill session', error)
+                  }
+                  resolve()
+                  return
+                }
+                if (Date.now() >= deadline) {
+                  try {
+                    scope.uiWorkspace.startSession(undefined, {
+                      prompt: prompt,
+                      whenDraftExists: 'replace'
+                    })
+                  } catch (error) {
+                    console.warn('miuAgent: failed to open skill session after timeout', error)
+                  }
+                  resolve()
+                  return
+                }
+                setTimeout(attempt, 100)
+              }
+              attempt()
+            })
+          }
+          var unregister = bridge.registerSessionOpener(openSkillSession)
+          if (typeof scope.effect === 'function' && typeof unregister === 'function') {
+            scope.effect(function () { return unregister }, 'miuagent-branding: skill session opener')
+          }
+        })
+      }
     }
     return { inject: ['slots', 'theme', 'locale'], apply: apply }
   }

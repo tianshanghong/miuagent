@@ -2504,3 +2504,302 @@ test('20. right-sidebar browser terminal runs lazily with persistent shell, Pyth
     page.off('response', onResponse)
   }
 })
+
+test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomically, injects <skill_content> without reload, and handles conflicts/errors/ephemeral mode', async ({ browser }) => {
+  test.setTimeout(480_000)
+  const skillContext = await browser.newContext()
+  const skillPage = await skillContext.newPage()
+  const pageErrorsSkill: string[] = []
+  const externalRequestsSkill: string[] = []
+  const apiCalls: string[] = []
+  const rawCalls: string[] = []
+  const skillRequests: string[] = []
+  const anthropicRequests: string[] = []
+  const quotaRequests: string[] = []
+  const anthropicBodies: string[] = []
+
+  const skillV1 = '---\nname: invoice-demo\ndescription: Demo invoice helper skill for E2E\n---\n# Invoice Demo\n\nSKILL_INVOICE_MARKER_V1\n'
+  const skillV2 = '---\nname: invoice-demo\ndescription: Demo invoice helper skill v2\n---\n# Invoice Demo v2\n\nSKILL_INVOICE_MARKER_V2\n'
+  const helperV1 = 'print("helper-v1")\n'
+  const templateV1 = 'Hello {{ name }}\n'
+  const v2Script = 'print("v2")\n'
+  let demoVersion: 1 | 2 = 1
+  const corsHeaders = {
+    'access-control-allow-origin': '*',
+    'content-type': 'application/json; charset=utf-8',
+  }
+  const textHeaders = {
+    'access-control-allow-origin': '*',
+    'content-type': 'text/plain; charset=utf-8',
+  }
+  const jsonFulfill = (route: import('@playwright/test').Route, status: number, body: unknown) =>
+    route.fulfill({ status, headers: corsHeaders, body: JSON.stringify(body) })
+
+  const trackPage = (target: Page): void => {
+    target.on('pageerror', error => { pageErrorsSkill.push(error.message) })
+    target.on('request', request => {
+      const url = request.url()
+      if (url.includes('/anthropic/')) {
+        anthropicRequests.push(url)
+        if (request.method() === 'POST' && url.includes('/messages')) {
+          const raw = request.postData()
+          if (raw !== null) anthropicBodies.push(raw)
+        }
+      }
+      if (url.includes('/_quota/')) quotaRequests.push(url)
+      if (url.includes('/_skill/')) skillRequests.push(url)
+      if (/^https?:/u.test(url)) {
+        const origin = new URL(url).origin
+        if (origin !== BASE_URL && origin !== 'https://api.github.com' && origin !== 'https://raw.githubusercontent.com') {
+          externalRequestsSkill.push(url)
+        }
+      }
+    })
+  }
+  trackPage(skillPage)
+
+  await skillContext.route('https://api.github.com/**', async (route) => {
+    const url = new URL(route.request().url())
+    apiCalls.push(url.href)
+    if (url.pathname.startsWith('/repos/demo/missing/')) {
+      await jsonFulfill(route, 404, { message: 'Not Found' })
+      return
+    }
+    if (url.pathname.startsWith('/repos/demo/offline/')) {
+      await route.abort('failed')
+      return
+    }
+    if (url.pathname === '/repos/demo/repo/contents/skills/invoice-demo') {
+      const entries = demoVersion === 1
+        ? [
+          { name: 'SKILL.md', type: 'file', size: Buffer.byteLength(skillV1), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/SKILL.md?ref=main' },
+          { name: 'helper.py', type: 'file', size: Buffer.byteLength(helperV1), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/helper.py?ref=main' },
+          { name: 'templates', type: 'dir', size: 0, url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/templates?ref=main' },
+          { name: 'preview.png', type: 'file', size: 16, url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/preview.png?ref=main' },
+        ]
+        : [
+          { name: 'SKILL.md', type: 'file', size: Buffer.byteLength(skillV2), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/SKILL.md?ref=main' },
+          { name: 'v2.py', type: 'file', size: Buffer.byteLength(v2Script), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/v2.py?ref=main' },
+          { name: 'preview.png', type: 'file', size: 16, url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/preview.png?ref=main' },
+        ]
+      await jsonFulfill(route, 200, entries)
+      return
+    }
+    if (url.pathname === '/repos/demo/repo/contents/skills/invoice-demo/templates' && demoVersion === 1) {
+      await jsonFulfill(route, 200, [
+        { name: 'out.j2', type: 'file', size: Buffer.byteLength(templateV1), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/templates/out.j2?ref=main' },
+      ])
+      return
+    }
+    await jsonFulfill(route, 404, { message: 'Not Found' })
+  })
+
+  await skillContext.route('https://raw.githubusercontent.com/**', async (route) => {
+    const url = new URL(route.request().url())
+    rawCalls.push(url.href)
+    const suffix = url.pathname.replace('/demo/repo/main/skills/invoice-demo/', '')
+    if (suffix === 'SKILL.md') {
+      await route.fulfill({ status: 200, headers: textHeaders, body: demoVersion === 1 ? skillV1 : skillV2 })
+      return
+    }
+    if (suffix === 'helper.py' && demoVersion === 1) {
+      await route.fulfill({ status: 200, headers: textHeaders, body: helperV1 })
+      return
+    }
+    if (suffix === 'templates/out.j2' && demoVersion === 1) {
+      await route.fulfill({ status: 200, headers: textHeaders, body: templateV1 })
+      return
+    }
+    if (suffix === 'v2.py' && demoVersion === 2) {
+      await route.fulfill({ status: 200, headers: textHeaders, body: v2Script })
+      return
+    }
+    await route.fulfill({ status: 404, headers: textHeaders, body: 'not found' })
+  })
+
+  const ghUrl = `${APP_URL}?gh=demo/repo/main/skills/invoice-demo`
+  const launchDialog = skillPage.locator('[data-miuagent-skill-launch="dialog"]')
+  const installButton = skillPage.locator('[data-miuagent-skill-launch="install"]')
+  const composer = skillPage.locator('[data-composer-input="true"]')
+  const readSkillOpfs = async (target: Page): Promise<Array<{ path: string; text: string }>> => {
+    const files = await readOpfs(target)
+    return files.filter(file => file.path.startsWith('home/skills/invoice-demo/'))
+  }
+
+  try {
+    // 1. Direct launch: the modal opens fast while the Worker boots in parallel;
+    // WelcomeModal is suppressed and zero model/quota/skill-backend/write traffic occurs.
+    const navStarted = Date.now()
+    await skillPage.goto(ghUrl, { waitUntil: 'commit' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    expect(Date.now() - navStarted).toBeLessThan(5_000)
+    await expect(skillPage.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="title"]')).toHaveText('invoice-demo')
+    await expect(launchDialog).toContainText('Demo invoice helper skill for E2E')
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="source-link"]'))
+      .toHaveAttribute('href', 'https://github.com/demo/repo/tree/main/skills/invoice-demo')
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="skipped-notice"]'))
+      .toContainText('Skipped 1 non-text file(s): preview.png')
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="files-summary"]')).toContainText('3 files')
+    await expect(launchDialog).toContainText('helper.py')
+    await expect(launchDialog).toContainText('templates/out.j2')
+    expect(apiCalls.length).toBeGreaterThanOrEqual(1)
+    expect(rawCalls.some(url => url.endsWith('/skills/invoice-demo/SKILL.md'))).toBe(true)
+    expect(rawCalls.some(url => url.includes('preview.png'))).toBe(false)
+    expect(rawCalls.some(url => url.includes('download_url'))).toBe(false)
+    await expect(composer).toBeVisible({ timeout: 60_000 })
+    await expect(skillPage.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
+    expect(await readSkillOpfs(skillPage)).toEqual([])
+    expect(anthropicRequests).toEqual([])
+    expect(quotaRequests).toEqual([])
+    expect(skillRequests).toEqual([])
+    expect(externalRequestsSkill).toEqual([])
+
+    // 2. Cancel clears ?gh= and performs zero writes.
+    await launchDialog.locator('[data-miuagent-skill-launch="cancel"]').click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    expect(await readSkillOpfs(skillPage)).toEqual([])
+    expect(anthropicRequests).toEqual([])
+    expect(quotaRequests).toEqual([])
+
+    // 3. Reopen and install; the prefill is NOT auto-sent, then a real send
+    // injects <skill_content> via the native VFS watcher without any reload.
+    await skillPage.goto(ghUrl, { waitUntil: 'domcontentloaded' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    await expect(installButton).toBeEnabled({ timeout: 60_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="conflict"]')).toHaveCount(0)
+    await installButton.click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    await expect(composer).toBeVisible({ timeout: 60_000 })
+    await expect.poll(async () => (await composer.innerText()).trim(), { timeout: 30_000 }).toBe('/invoice-demo')
+    await skillPage.waitForTimeout(400)
+    expect(anthropicRequests).toEqual([])
+    expect(quotaRequests).toEqual([])
+
+    await composer.click()
+    await skillPage.keyboard.press('End')
+    await skillPage.keyboard.type(' run')
+    const sendButton = skillPage.getByRole('button', { name: 'Send message' })
+    await expect(sendButton).toBeEnabled({ timeout: 15_000 })
+    await sendButton.click()
+    await expect.poll(() => anthropicBodies.length, { timeout: 30_000 }).toBeGreaterThan(0)
+    expect(anthropicBodies.some(body => body.includes('<skill_content name=') && body.includes('invoice-demo'))).toBe(true)
+    expect(anthropicBodies.some(body => body.includes('SKILL_INVOICE_MARKER_V1'))).toBe(true)
+    await expect(skillPage.getByText('Mock reply:', { exact: false }).last()).toBeVisible({ timeout: 60_000 })
+
+    // 4. Reload: OPFS retains all installed files, and the "/" skill completer
+    // discovers invoice-demo after the native VFS watcher/catalog warm-up.
+    await skillPage.reload({ waitUntil: 'domcontentloaded' })
+    await expect(composer).toBeVisible({ timeout: 60_000 })
+    await expect(skillPage.locator('[data-miuagent-skill-launch="dialog"]')).toHaveCount(0)
+    await expect.poll(async () => {
+      const files = await readSkillOpfs(skillPage)
+      return files.map(file => file.path.replace('home/skills/invoice-demo/', '')).sort()
+    }, { timeout: 30_000 }).toEqual(['SKILL.md', 'helper.py', 'templates/out.j2'])
+    const persisted = await readSkillOpfs(skillPage)
+    expect(persisted.find(file => file.path.endsWith('/SKILL.md'))?.text).toContain('SKILL_INVOICE_MARKER_V1')
+    expect(persisted.find(file => file.path.endsWith('/helper.py'))?.text).toBe(helperV1)
+    expect(persisted.find(file => file.path.endsWith('/templates/out.j2'))?.text).toBe(templateV1)
+
+    await composer.fill('')
+    await composer.click()
+    await skillPage.keyboard.type('/invoice')
+    const triggerMenu = skillPage.locator('[data-trigger-menu]')
+    await expect(triggerMenu).toBeVisible({ timeout: 30_000 })
+    await expect(triggerMenu.getByRole('option').filter({ hasText: 'invoice-demo' }).first())
+      .toBeVisible({ timeout: 20_000 })
+    await skillPage.keyboard.press('Escape')
+
+    // 5. Reopen with a v2 bundle that removes helper.py and adds v2.py:
+    // overwrite confirmation is required, and the old file tree is fully removed.
+    demoVersion = 2
+    await skillPage.goto(ghUrl, { waitUntil: 'domcontentloaded' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    const conflict = launchDialog.locator('[data-miuagent-skill-launch="conflict"]')
+    await expect(conflict).toBeVisible({ timeout: 60_000 })
+    await expect(conflict).toContainText('helper.py')
+    await expect(installButton).toBeDisabled()
+    const overwriteCheckbox = launchDialog.locator('[data-miuagent-skill-launch="overwrite-checkbox"]')
+    await expect(overwriteCheckbox).not.toBeChecked()
+    await overwriteCheckbox.check()
+    await expect(installButton).toBeEnabled()
+    await installButton.click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    await expect(composer).toBeVisible({ timeout: 60_000 })
+    await expect.poll(async () => {
+      const files = await readSkillOpfs(skillPage)
+      return files.map(file => file.path.replace('home/skills/invoice-demo/', '')).sort()
+    }, { timeout: 30_000 }).toEqual(['SKILL.md', 'v2.py'])
+    const overwritten = await readSkillOpfs(skillPage)
+    expect(overwritten.find(file => file.path.endsWith('/SKILL.md'))?.text).toContain('SKILL_INVOICE_MARKER_V2')
+    expect(overwritten.find(file => file.path.endsWith('/v2.py'))?.text).toBe(v2Script)
+    expect(overwritten.some(file => file.path.endsWith('/helper.py'))).toBe(false)
+    expect(overwritten.some(file => file.path.includes('/templates/'))).toBe(false)
+
+    // 6. 404 and network failure render the bilingual-safe error card with a
+    // plain-text drag-and-drop fallback and no file upload input.
+    await skillPage.goto(`${APP_URL}?gh=demo/missing/main`, { waitUntil: 'commit' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="error"]')).toBeVisible({ timeout: 30_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="error"]')).toContainText('not found on GitHub')
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="error-fallback"]'))
+      .toContainText('drag them into the chat box')
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="retry"]')).toBeVisible()
+    await expect(launchDialog.locator('input[type="file"]')).toHaveCount(0)
+    expect(await launchDialog.locator('input').count()).toBe(0)
+    expect(new URL(skillPage.url()).searchParams.get('gh')).toBe('demo/missing/main')
+    await launchDialog.locator('[data-miuagent-skill-launch="close"]').click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+
+    await skillPage.goto(`${APP_URL}?gh=demo/offline/main`, { waitUntil: 'commit' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="error"]')).toContainText('Could not reach GitHub', { timeout: 30_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="error-fallback"]'))
+      .toContainText('drag them into the chat box')
+    await expect(launchDialog.locator('input[type="file"]')).toHaveCount(0)
+    await launchDialog.locator('[data-miuagent-skill-launch="close"]').click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+
+    // 7. Ephemeral / no-OPFS fallback: the card shows a temporary-mode notice,
+    // still installs into memory, and opens a prefilled working session.
+    await skillPage.close()
+    const oposOverride = `(() => { try { const s = navigator && navigator.storage; if (s) { Object.defineProperty(s, 'getDirectory', { configurable: true, value: function () { return Promise.reject(new DOMException('blocked in private mode', 'SecurityError')); } }); } } catch (e) {} })();`
+    await skillContext.route('**/assets/*.js', async (route) => {
+      const response = await route.fetch()
+      const body = await response.text()
+      await route.fulfill({ response, body: `${oposOverride}\n${body}` })
+    })
+    const ephemeralPage = await skillContext.newPage()
+    trackPage(ephemeralPage)
+    demoVersion = 1
+    await ephemeralPage.goto(ghUrl, { waitUntil: 'domcontentloaded' })
+    const ephemeralDialog = ephemeralPage.locator('[data-miuagent-skill-launch="dialog"]')
+    await expect(ephemeralDialog).toBeVisible({ timeout: 15_000 })
+    await expect(ephemeralDialog.locator('[data-miuagent-skill-launch="ephemeral-notice"]'))
+      .toBeVisible({ timeout: 60_000 })
+    await expect(ephemeralDialog.locator('[data-miuagent-skill-launch="ephemeral-notice"]'))
+      .toContainText('Temporary mode')
+    const ephemeralInstall = ephemeralDialog.locator('[data-miuagent-skill-launch="install"]')
+    await expect(ephemeralInstall).toBeEnabled({ timeout: 60_000 })
+    await ephemeralInstall.click()
+    await expect(ephemeralDialog).toHaveCount(0)
+    expect(new URL(ephemeralPage.url()).searchParams.has('gh')).toBe(false)
+    const ephemeralComposer = ephemeralPage.locator('[data-composer-input="true"]')
+    await expect(ephemeralComposer).toBeVisible({ timeout: 60_000 })
+    await expect.poll(async () => (await ephemeralComposer.innerText()).trim(), { timeout: 30_000 }).toBe('/invoice-demo')
+    await expect(ephemeralPage.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
+    const ephemeralBanner = ephemeralPage.locator('#dsh-web-banner')
+    await expect(ephemeralBanner).toContainText('temporary memory', { timeout: 30_000 })
+
+    expect(skillRequests).toEqual([])
+    expect(externalRequestsSkill).toEqual([])
+    expect(pageErrorsSkill).toEqual([])
+  } finally {
+    await skillContext.close()
+  }
+})

@@ -8,9 +8,11 @@ import {
   createUiLocaleController, detectBrowserLocale, formatDismissNoticeLabel, formatEphemeralModeBanner,
   formatLocalMountDiskFailure, formatLocalMountRootReadError, formatLocalMountStaleFile,
   formatLocalMountUnmountedWarning, formatLocalMountUnsafeDirDelete, formatLockConflictBanner,
-  formatMcpCorsBanner, formatMcpCorsGuideLabel, formatQuotaExhaustedBanner, normalizeUiLocale,
+  formatMcpCorsBanner, formatMcpCorsGuideLabel, formatQuotaExhaustedBanner,
+  formatQuotaExhaustedEarlyAccessLabel, normalizeUiLocale,
   type LocalMountDiskAction, type UiLocale,
 } from '../src/web/i18n.ts'
+import { buildEarlyAccessUrl } from '../src/shared/early-access.ts'
 
 type Child = unknown
 interface VNode {
@@ -89,6 +91,10 @@ describe('host shell bilingual i18n', () => {
     expect(formatEphemeralModeBanner('zh')).toBe('当前浏览器环境不支持 OPFS（如无痕模式或锁定模式），已降级为临时内存运行，刷新后数据不会保留。')
     expect(formatQuotaExhaustedBanner('en')).toBe('Daily free quota exhausted. Open Settings → Models and enter your own DeepSeek API key to continue.')
     expect(formatQuotaExhaustedBanner('zh')).toBe('免费额度已用完，请点击 Settings → Models 填入你自己的 DeepSeek API Key 继续使用。')
+    expect(formatQuotaExhaustedEarlyAccessLabel('en')).toBe('Join early access for managed credits →')
+    expect(formatQuotaExhaustedEarlyAccessLabel('zh')).toBe('预约多模型额度包 →')
+    expect(buildEarlyAccessUrl('managed_credits', 'en')).toBe('https://tally.so/r/zEeaJg?interest=managed_credits')
+    expect(buildEarlyAccessUrl('managed_credits', 'zh')).toBe('https://tally.so/r/M159dl?interest=managed_credits')
     expect(formatMcpCorsBanner('https://mcp.example', 'en')).toBe('Remote MCP (https://mcp.example) does not allow browser CORS. Install and enable the miuAgent Companion extension, then reload (CORS-enabled MCP servers need no extension).')
     expect(formatMcpCorsBanner('https://mcp.example', 'zh')).toBe('远程 MCP（https://mcp.example）未开放浏览器 CORS，无法直连。请安装并启用 miuAgent 伴生扩展后刷新页面（支持 CORS 的 MCP 无需扩展）。')
     expect(formatMcpCorsGuideLabel('en')).toBe('Setup guide →')
@@ -127,6 +133,7 @@ describe('miuagent-branding local client plugin', () => {
   it('registers the Warm Editorial Paper tokens, 5 public slots, brand DOM and style cleanup', () => {
     const manifest = JSON.parse(readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'package.json'), 'utf8')) as { dsh?: { client?: { inject?: string[] } } }
     expect(manifest.dsh?.client?.inject).toContain('@deepseek-ai/dsh-client-locale')
+    expect(manifest.dsh?.client?.inject).toContain('@deepseek-ai/dsh-client-ui-workspace')
     const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
     expect(source).not.toMatch(/^\s*(?:import|export)\s/mu)
 
@@ -695,7 +702,7 @@ describe('packed miuAgent brand assets', () => {
         path: 'index.html',
         lang: 'en',
         title: 'Run DeepSeek Harness Online in Your Browser — miuAgent',
-        description: 'Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools.',
+        description: 'Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP.',
         canonical: 'https://miuagent.com/',
         extra: [
           'Not affiliated with DeepSeek',
@@ -709,7 +716,7 @@ describe('packed miuAgent brand assets', () => {
         path: 'zh/index.html',
         lang: 'zh-Hans',
         title: 'DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent',
-        description: 'miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：无需安装 Node.js、无需注册登录，支持 OPFS 持久化工作区、Python 3.13 双层沙盒、BYOK 密钥隔离与远端 MCP。',
+        description: 'miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。',
         canonical: 'https://miuagent.com/zh',
         extra: [
           '立即打开工作台',
@@ -873,5 +880,160 @@ describe('packed miuAgent brand assets', () => {
       expect(png.readUInt32BE(16)).toBe(size)
       expect(png.readUInt32BE(20)).toBe(size)
     }
+  })
+})
+
+describe('miuagent-branding V2.9 Skill Runner bridge', () => {
+  it('suppresses WelcomeModal during pending launch, renders bilingual Cloud Sandbox Pro footer link, and registers the session opener', async () => {
+    const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
+    expect(source).not.toMatch(/^\s*(?:import|export)\s/mu)
+    expect(source).not.toContain('tally.so')
+    const pluginIndex = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'index.js'), 'utf8')
+    expect(pluginIndex).not.toContain('tally.so')
+    expect(pluginIndex).not.toContain('__DSH_SKILL_RUNNER__')
+    expect(pluginIndex).not.toContain('buildEarlyAccessUrl')
+
+    let registration: { factory?: (req: (id: string) => unknown) => { inject: string[]; apply: (ctx: unknown) => void } } | undefined
+    let opener: ((prompt: string) => unknown) | undefined
+    const storage = new Map<string, string>()
+    const rootElement = { inert: false }
+    const styleNodes: Array<{ setAttribute(name: string, value: string): void; getAttribute(name: string): string | undefined; remove(): void }> = []
+    const windowMock = {
+      __ModuleLoader__: { load(entry: typeof registration) { registration = entry } },
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => { storage.set(key, value) },
+      },
+      __DSH_SKILL_RUNNER__: {
+        hasPendingLaunch: () => true,
+        earlyAccessUrl: (interest: 'managed_credits' | 'cloud_sandbox', locale?: 'en' | 'zh') =>
+          buildEarlyAccessUrl(interest, locale ?? 'en'),
+        registerSessionOpener: (fn: (prompt: string) => unknown) => {
+          opener = fn
+          return () => { opener = undefined }
+        },
+      },
+    }
+    const documentMock = {
+      body: { tagName: 'BODY' },
+      head: { appendChild(node: (typeof styleNodes)[number]) { styleNodes.push(node); return node } },
+      getElementById(id: string) { return id === 'root' ? rootElement : null },
+      createElement(tag: string) {
+        return {
+          tagName: tag.toUpperCase(),
+          attributes: {} as Record<string, string>,
+          textContent: '',
+          setAttribute(name: string, value: string) { this.attributes[name] = value },
+          getAttribute(name: string) { return this.attributes[name] },
+          remove() {},
+        }
+      },
+    }
+    new Function('window', 'document', source)(windowMock, documentMock)
+    const createElement = (type: unknown, props: Record<string, unknown> | null, ...children: Child[]): VNode => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity),
+    })
+    const React = {
+      createElement,
+      Fragment: 'Fragment',
+      useState(initial: unknown) {
+        return [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}]
+      },
+      useRef(initial: unknown) { return { current: initial } },
+      useEffect(effect: () => void | (() => void)) { effect() },
+    }
+    const plugin = registration!.factory!((id: string) => {
+      if (id === 'react') return React
+      throw new Error(`unexpected require: ${id}`)
+    })
+    const slots = new Map<string, { component: (props: Record<string, unknown>) => unknown }>()
+    let injectedDeps: string[] | undefined
+    const startCalls: unknown[][] = []
+    const ctx = {
+      theme: { overrideTokens() { return () => {} } },
+      locale: {
+        register() { return () => {} },
+        getLocale() { return { active: 'en' } },
+        subscribe() { return () => {} },
+      },
+      effect(callback: () => void | (() => void)) {
+        const cleanup = callback()
+        return () => { cleanup?.() }
+      },
+      slots: {
+        inject(_name: string, callback: () => unknown) { return callback() },
+        register(options: Record<string, unknown>, component: (props: Record<string, unknown>) => unknown) {
+          slots.set(String(options.name), { component })
+          return () => {}
+        },
+      },
+      inject(deps: string[], callback: (scope: unknown) => void) {
+        injectedDeps = deps
+        callback({
+          effect(callback2: () => void | (() => void)) {
+            const cleanup = callback2()
+            return () => { cleanup?.() }
+          },
+          uiWorkspace: {
+            startSession(...args: unknown[]) { startCalls.push(args) },
+          },
+          workspaces: {
+            list: {
+              getSnapshot: () => ({ phase: 'ready', items: [{ workspaceId: 'ws-1' }] }),
+            },
+          },
+        })
+      },
+    }
+    plugin.apply(ctx)
+    expect(injectedDeps).toEqual(['uiWorkspace', 'workspaces'])
+    expect(opener).toBeDefined()
+    expect(plugin.inject).toEqual(['slots', 'theme', 'locale'])
+    await opener!('/invoice-demo ')
+    expect(startCalls).toEqual([['ws-1', { prompt: '/invoice-demo ', whenDraftExists: 'replace' }]])
+
+    const handle = opener!
+    await handle('/invoice-demo ')
+    expect(startCalls).toHaveLength(2)
+
+    const frame = slots.get('conversation.hero.frame')!.component
+    const enTree = frame({ hero: true, children: 'X' }) as VNode
+    const enCloud = findAll(enTree, node => node.props['data-miuagent-brand'] === 'hero-cloud-sandbox')
+    expect(enCloud).toHaveLength(1)
+    expect(enCloud[0]?.props.href).toBe('https://tally.so/r/zEeaJg?interest=cloud_sandbox')
+    expect(textOf(enCloud[0])).toBe('Cloud Sandbox Pro')
+    expect(enCloud[0]?.props.target).toBe('_blank')
+    expect(enCloud[0]?.props.rel).toBe('noopener noreferrer')
+
+    const zhTree = frame({
+      hero: true,
+      children: 'Y',
+      t: (key: string) => ({
+        'footer.tagline': '浏览器本地运行',
+        'footer.about': '关于',
+        'footer.extension': '伴生扩展',
+        'footer.cloudSandbox': 'Cloud Sandbox Pro',
+        aboutHref: '/zh',
+        extensionHref: '/zh#extension',
+      } as Record<string, string>)[key] ?? key,
+    }) as VNode
+    const zhCloud = findAll(zhTree, node => node.props['data-miuagent-brand'] === 'hero-cloud-sandbox')
+    expect(zhCloud).toHaveLength(1)
+    expect(zhCloud[0]?.props.href).toBe('https://tally.so/r/M159dl?interest=cloud_sandbox')
+
+    const welcomeSlot = slots.get('settings.onboarding')!
+    let completed = 0
+    const welcome = welcomeSlot.component({
+      t: (key: string) => key,
+      complete: () => { completed += 1 },
+    })
+    expect(welcome).toBeNull()
+    expect(completed).toBe(1)
+    expect(storage.get('miuagent.welcomeVersion')).toBe('2026-12-25.1')
+
+    expect(styleNodes).toHaveLength(1)
+    expect(styleNodes[0]?.getAttribute('data-plugin')).toBe('miuagent-branding')
   })
 })

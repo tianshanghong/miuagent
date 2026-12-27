@@ -83,6 +83,10 @@ export function formatQuotaExhaustedBanner(locale: UiLocale): string {
     : 'Daily free quota exhausted. Open Settings → Models and enter your own DeepSeek API key to continue.'
 }
 
+export function formatQuotaExhaustedEarlyAccessLabel(locale: UiLocale): string {
+  return locale === 'zh' ? '预约多模型额度包 →' : 'Join early access for managed credits →'
+}
+
 export function formatMcpCorsBanner(origin: string, locale: UiLocale = detectBrowserLocale()): string {
   return locale === 'zh'
     ? `远程 MCP（${origin}）未开放浏览器 CORS，无法直连。请安装并启用 miuAgent 伴生扩展后刷新页面（支持 CORS 的 MCP 无需扩展）。`

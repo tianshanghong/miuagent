@@ -29,64 +29,85 @@ export interface PyodideReplayDecision {
 
 export const PYODIDE_MAX_REPLAYS = 2
 
-const PYODIDE_MISSING_EXCEPTIONS = new Set(['ModuleNotFoundError', 'ImportError', 'CompressionError', 'FeatureNotFound'])
-
-function uniqueReplayNames(values: readonly string[] | undefined): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  if (!Array.isArray(values)) return out
-  for (const value of values) {
-    if (typeof value !== 'string' || value === '' || seen.has(value)) continue
-    seen.add(value)
-    out.push(value)
-  }
-  return out
-}
-
-function replayCandidateTerms(candidate: string, packageByImport?: Readonly<Record<string, string>>): string[] {
-  const terms = new Set<string>()
-  const add = (value: string): void => {
-    if (value === '') return
-    terms.add(value)
-    terms.add(value.replace(/_/gu, '-'))
-    terms.add(value.replace(/-/gu, '_'))
-  }
-  add(candidate)
-  const pkg = packageByImport?.[candidate]
-  if (typeof pkg === 'string') add(pkg)
-  if (candidate === 'python_calamine' || candidate === 'python-calamine') terms.add('calamine')
-  if (candidate.startsWith('python_') && candidate.length > 7) terms.add(candidate.slice(7))
-  return [...terms]
-}
-
-function replayMessageMentionsTerm(message: string, term: string): boolean {
-  if (message === '' || term === '') return false
-  const escaped = term.replace(/[.*+?^$(){}|[\]\\]/gu, '\\$&')
-  return new RegExp('(?:^|[^A-Za-z0-9_])' + escaped + '(?:$|[^A-Za-z0-9_])', 'iu').test(message)
-}
-
+/**
+ * Pure replay classifier. Keep this function self-contained: its exact source
+ * is embedded into the classic blob Worker by function.toString(), so the Page
+ * tests and the Worker execute one single copy and cannot drift.
+ */
 export function classifyPyodideReplay(state: PyodideReplayState): PyodideReplayDecision {
+  const missingExceptions = new Set(['ModuleNotFoundError', 'ImportError', 'CompressionError', 'FeatureNotFound'])
   const loaded = new Set(Array.isArray(state.loadedImports) ? state.loadedImports : [])
-  const userMissed = uniqueReplayNames(state.userMissed).filter(name => !loaded.has(name))
+  const userMissed: string[] = []
+  const userSeen = new Set<string>()
+  if (Array.isArray(state.userMissed)) {
+    for (const value of state.userMissed) {
+      if (typeof value !== 'string' || value === '' || loaded.has(value) || userSeen.has(value)) continue
+      userSeen.add(value)
+      userMissed.push(value)
+    }
+  }
   if (userMissed.length > 0) return { targets: userMissed, rule: 'user' }
   const exitCode = Number.isFinite(state.exitCode) ? state.exitCode : 1
   if (exitCode === 0) return { targets: [], rule: 'none' }
   const excType = typeof state.excType === 'string' ? state.excType : ''
   if (excType === '') return { targets: [], rule: 'none' }
-  const libMissed = uniqueReplayNames(state.libMissed).filter(name => !loaded.has(name))
-  const persisted = uniqueReplayNames(state.persistedOptional).filter(name => !loaded.has(name))
-  const candidates = uniqueReplayNames([...libMissed, ...persisted])
+
+  const libMissed: string[] = []
+  const libSeen = new Set<string>()
+  if (Array.isArray(state.libMissed)) {
+    for (const value of state.libMissed) {
+      if (typeof value !== 'string' || value === '' || loaded.has(value) || libSeen.has(value)) continue
+      libSeen.add(value)
+      libMissed.push(value)
+    }
+  }
+  const candidates: string[] = [...libMissed]
+  const candidateSeen = new Set<string>(libMissed)
+  if (Array.isArray(state.persistedOptional)) {
+    for (const value of state.persistedOptional) {
+      if (typeof value !== 'string' || value === '' || loaded.has(value) || candidateSeen.has(value)) continue
+      candidateSeen.add(value)
+      candidates.push(value)
+    }
+  }
   const excMsg = typeof state.excMsg === 'string' ? state.excMsg : ''
   if (candidates.length > 0 && excMsg !== '') {
-    const matched = candidates.filter((candidate) => {
-      for (const term of replayCandidateTerms(candidate, state.packageByImport)) {
-        if (replayMessageMentionsTerm(excMsg, term)) return true
+    const matched: string[] = []
+    for (const candidate of candidates) {
+      const terms: string[] = []
+      let term = candidate
+      if (term !== '' && terms.indexOf(term) < 0) terms.push(term)
+      const underscoreTerm = candidate.replace(/_/gu, '-')
+      if (underscoreTerm !== '' && terms.indexOf(underscoreTerm) < 0) terms.push(underscoreTerm)
+      const hyphenTerm = candidate.replace(/-/gu, '_')
+      if (hyphenTerm !== '' && terms.indexOf(hyphenTerm) < 0) terms.push(hyphenTerm)
+      const pkg = state.packageByImport?.[candidate]
+      if (typeof pkg === 'string' && pkg !== '' && terms.indexOf(pkg) < 0) terms.push(pkg)
+      const pkgHyphen = typeof pkg === 'string' ? pkg.replace(/_/gu, '-') : ''
+      if (pkgHyphen !== '' && terms.indexOf(pkgHyphen) < 0) terms.push(pkgHyphen)
+      const pkgUnderscore = typeof pkg === 'string' ? pkg.replace(/-/gu, '_') : ''
+      if (pkgUnderscore !== '' && terms.indexOf(pkgUnderscore) < 0) terms.push(pkgUnderscore)
+      if (candidate === 'python_calamine' || candidate === 'python-calamine') {
+        if (terms.indexOf('calamine') < 0) terms.push('calamine')
       }
-      return false
-    })
+      if (candidate.startsWith('python_') && candidate.length > 7) {
+        const short = candidate.slice(7)
+        if (terms.indexOf(short) < 0) terms.push(short)
+      }
+      let hit = false
+      for (const word of terms) {
+        if (word === '') continue
+        const escaped = word.replace(/[.*+?^$(){}|[\]\\]/gu, '\\$&')
+        if (new RegExp('(?:^|[^A-Za-z0-9_])' + escaped + '(?:$|[^A-Za-z0-9_])', 'iu').test(excMsg)) {
+          hit = true
+          break
+        }
+      }
+      if (hit) matched.push(candidate)
+    }
     if (matched.length > 0) return { targets: matched, rule: 'library' }
   }
-  if (PYODIDE_MISSING_EXCEPTIONS.has(excType) && libMissed.length > 0) {
+  if (missingExceptions.has(excType) && libMissed.length > 0) {
     return { targets: libMissed, rule: 'library' }
   }
   return { targets: [], rule: 'none' }
@@ -95,10 +116,6 @@ export function classifyPyodideReplay(state: PyodideReplayState): PyodideReplayD
 export function decidePyodideReplay(state: PyodideReplayState): string[] {
   return classifyPyodideReplay(state).targets
 }
-
-export const resolveReplayTargets = decidePyodideReplay
-export const computeReplayTargets = decidePyodideReplay
-export const resolvePyodideReplayTargets = decidePyodideReplay
 
 const PYTHON_RUNNER = String.raw`
 import sys, os, types, traceback, runpy, json, importlib
@@ -382,8 +399,8 @@ def __dsh_collect_probe_report():
     persisted = set()
     for caller_pkg, misses in list(__dsh_optional_probes.items()):
         try:
-            if not __dsh_pkg_is_pure(caller_pkg):
-                continue
+            # Persist swallowed optional probes for both pure-Python and mixed
+            # C-extension packages while the caller package remains resident.
             if not any(name == caller_pkg or name.startswith(caller_pkg + '.') for name in __dsh_sys.modules):
                 continue
             for import_name in misses:
@@ -479,72 +496,8 @@ let wheelReqSeq = 0;
 const pendingWheelWaiters = new Map();
 
 
-const MAX_REPLAYS = 2;
-const MISSING_DEPENDENCY_EXCEPTIONS = ['ModuleNotFoundError', 'ImportError', 'CompressionError', 'FeatureNotFound'];
-
-function uniqueReplayNames(values) {
-  const out = [];
-  const seen = new Set();
-  if (!Array.isArray(values)) return out;
-  for (let i = 0; i < values.length; i++) {
-    const value = values[i];
-    if (typeof value !== 'string' || value === '' || seen.has(value)) continue;
-    seen.add(value);
-    out.push(value);
-  }
-  return out;
-}
-
-function replayCandidateTerms(candidate, packageByImport) {
-  const terms = new Set();
-  function add(value) {
-    if (!value) return;
-    terms.add(value);
-    terms.add(value.replace(/_/g, '-'));
-    terms.add(value.replace(/-/g, '_'));
-  }
-  add(candidate);
-  const pkg = packageByImport && packageByImport[candidate];
-  if (typeof pkg === 'string') add(pkg);
-  if (candidate === 'python_calamine' || candidate === 'python-calamine') terms.add('calamine');
-  if (candidate.indexOf('python_') === 0 && candidate.length > 7) terms.add(candidate.slice(7));
-  return Array.from(terms);
-}
-
-function replayMessageMentionsTerm(message, term) {
-  if (!message || !term) return false;
-  const escaped = term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
-  return new RegExp('(?:^|[^A-Za-z0-9_])' + escaped + '(?:$|[^A-Za-z0-9_])', 'i').test(message);
-}
-
-function classifyPyodideReplay(state) {
-  const loaded = new Set(Array.isArray(state.loadedImports) ? state.loadedImports : []);
-  const userMissed = uniqueReplayNames(state.userMissed).filter(function (name) { return !loaded.has(name); });
-  if (userMissed.length > 0) return { targets: userMissed, rule: 'user' };
-  const exitCode = Number.isFinite(state.exitCode) ? state.exitCode : 1;
-  if (exitCode === 0) return { targets: [], rule: 'none' };
-  const excType = typeof state.excType === 'string' ? state.excType : '';
-  if (excType === '') return { targets: [], rule: 'none' };
-  const libMissed = uniqueReplayNames(state.libMissed).filter(function (name) { return !loaded.has(name); });
-  const persisted = uniqueReplayNames(state.persistedOptional).filter(function (name) { return !loaded.has(name); });
-  const candidates = uniqueReplayNames(libMissed.concat(persisted));
-  const excMsg = typeof state.excMsg === 'string' ? state.excMsg : '';
-  if (candidates.length > 0 && excMsg !== '') {
-    const matched = candidates.filter(function (candidate) {
-      const terms = replayCandidateTerms(candidate, state.packageByImport);
-      for (let i = 0; i < terms.length; i++) {
-        if (replayMessageMentionsTerm(excMsg, terms[i])) return true;
-      }
-      return false;
-    });
-    if (matched.length > 0) return { targets: matched, rule: 'library' };
-  }
-  if (MISSING_DEPENDENCY_EXCEPTIONS.indexOf(excType) !== -1 && libMissed.length > 0) {
-    return { targets: libMissed, rule: 'library' };
-  }
-  return { targets: [], rule: 'none' };
-}
-
+const MAX_REPLAYS = __PYODIDE_MAX_REPLAYS__;
+const classifyPyodideReplay = (__REPLAY_CLASSIFIER_JS__);
 function decidePyodideReplay(state) {
   return classifyPyodideReplay(state).targets;
 }
@@ -1262,5 +1215,7 @@ export function buildPyodideWorkerSource(): string {
     .split('__PYTHON_RUNNER_JSON__').join(JSON.stringify(PYTHON_RUNNER))
     .split('__PYTHON_PREFLIGHT_JSON__').join(JSON.stringify(PYTHON_PREFLIGHT))
     .split('__PYTHON_PROBE_JSON__').join(JSON.stringify(PYTHON_PROBE))
+    .split('__REPLAY_CLASSIFIER_JS__').join(classifyPyodideReplay.toString())
+    .split('__PYODIDE_MAX_REPLAYS__').join(String(PYODIDE_MAX_REPLAYS))
     .split('__PYODIDE_WASM_UNAVAILABLE_JSON__').join(JSON.stringify(PYODIDE_WASM_UNAVAILABLE_MESSAGE))
 }

@@ -12,7 +12,7 @@
     "build:typecheck": "tsc --noEmit",
     "build": "npm run build:typecheck && npm run build:web",
     "start": "node --import tsx/esm src/gateway/entry-node.ts",
-    "test": "vitest run tests/gateway.test.ts tests/opfs-and-pow.test.ts tests/sqlite-shim.test.ts tests/pyodide-sandbox.test.ts tests/local-mount.test.ts tests/virtual-rg.test.ts tests/sharp-shim.test.ts tests/shell-programs.test.ts tests/mcp-remote.test.ts tests/branding.test.ts tests/runtime-polyfills.test.ts tests/pdf-renderer.test.ts tests/zlib-shim.test.ts tests/browser-terminal.test.ts",
+    "test": "vitest run tests/gateway.test.ts tests/opfs-and-pow.test.ts tests/sqlite-shim.test.ts tests/pyodide-sandbox.test.ts tests/local-mount.test.ts tests/virtual-rg.test.ts tests/sharp-shim.test.ts tests/shell-programs.test.ts tests/mcp-remote.test.ts tests/branding.test.ts tests/runtime-polyfills.test.ts tests/pdf-renderer.test.ts tests/zlib-shim.test.ts tests/browser-terminal.test.ts tests/skill-runner.test.ts",
     "test:e2e": "playwright test tests/e2e/browser.spec.ts",
     "deploy:cf:dry": "wrangler deploy --dry-run",
     "deploy:cf": "npm run pack:vfs && npm run pack:extension && npm run build && wrangler deploy",

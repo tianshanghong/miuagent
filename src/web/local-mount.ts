@@ -774,6 +774,11 @@ export class LocalMountManager {
     }
   }
 
+  /** Whether any local folder is currently mounted under `/dsh/local`. */
+  hasMountedFolders(): boolean {
+    return this.mounts.size > 0
+  }
+
   /** Single-flight incremental disk scan for all active mounts. */
   syncAll(): Promise<void> {
     if (this.syncPromise !== undefined) return this.syncPromise

@@ -759,7 +759,7 @@ export const HTML_CSP = [
   "style-src 'self' 'unsafe-inline' blob:",
   "img-src 'self' data: blob:",
   "font-src 'self' data: blob:",
-  "connect-src 'self' https://api.deepseek.com blob:",
+  "connect-src 'self' https://api.deepseek.com https://api.github.com https://raw.githubusercontent.com blob:",
   "worker-src 'self' blob:",
   "child-src 'self' blob:",
   "frame-src 'self' blob:",

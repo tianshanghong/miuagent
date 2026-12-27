@@ -1421,4 +1421,49 @@ describe('PyodideSandbox wheel cache and generation isolation', () => {
     expect(batchHarness.frame.workerMessages.some(message => message.t === 'dsh-web:pyodide-wheels-error')).toBe(false)
   })
 
+  it('snapshots partial cache hits so a late response from an older generation cannot evict them mid-request', async () => {
+    const [a, b, c, d] = ['wheels/a.whl', 'wheels/b.whl', 'wheels/c.whl', 'wheels/d.whl'] as const
+    const bytes = (value: number): Uint8Array => new Uint8Array([value, value, value, value])
+    const payloads: Record<string, Uint8Array> = { [a]: bytes(1), [b]: bytes(2), [c]: bytes(3), [d]: bytes(4) }
+    const harness = await createSandboxHarness({ maxWheelCacheBytes: 8 })
+
+    // Prime the page cache with A (4 bytes).
+    harness.frame.workerPort?.postMessage({ t: 'dsh-web:pyodide-request-wheels', reqId: 1, files: [a] })
+    await expect.poll(() => harness.posted.find(frame => frame.t === 'dsh-web:pyodide-request-wheels')).toBeDefined()
+    const firstReq = harness.posted.find(frame => frame.t === 'dsh-web:pyodide-request-wheels') as Extract<
+      PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }>
+    harness.sandbox.handleWorkerFrame({
+      t: 'dsh-web:pyodide-wheels', reqId: firstReq.reqId, wheels: { [a]: payloads[a]!.slice().buffer },
+    })
+    await expect.poll(() => harness.frame.workerMessages.some(message =>
+      message.t === 'dsh-web:pyodide-wheels' && message.reqId === 1)).toBe(true)
+
+    // Mixed request hits A and asks the Host only for B; A is snapshotted now.
+    harness.frame.workerPort?.postMessage({ t: 'dsh-web:pyodide-request-wheels', reqId: 2, files: [a, b] })
+    await expect.poll(() => harness.posted.filter(frame => frame.t === 'dsh-web:pyodide-request-wheels')).toHaveLength(2)
+    const secondReq = harness.posted.filter(frame =>
+      frame.t === 'dsh-web:pyodide-request-wheels')[1] as Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }>
+    expect(secondReq.files).toEqual([b])
+
+    // Late/unknown wheel responses from older work evict A from the 8-byte LRU.
+    harness.sandbox.handleWorkerFrame({
+      t: 'dsh-web:pyodide-wheels', reqId: 901, wheels: { [c]: payloads[c]!.slice().buffer },
+    })
+    harness.sandbox.handleWorkerFrame({
+      t: 'dsh-web:pyodide-wheels', reqId: 902, wheels: { [d]: payloads[d]!.slice().buffer },
+    })
+
+    // The mixed response delivers B plus the snapshotted A with no cache miss.
+    harness.sandbox.handleWorkerFrame({
+      t: 'dsh-web:pyodide-wheels', reqId: secondReq.reqId, wheels: { [b]: payloads[b]!.slice().buffer },
+    })
+    await expect.poll(() => harness.frame.workerMessages.some(message =>
+      message.t === 'dsh-web:pyodide-wheels' && message.reqId === 2)).toBe(true)
+    expect(harness.frame.workerMessages.some(message => message.t === 'dsh-web:pyodide-wheels-error')).toBe(false)
+    const reply = harness.frame.workerMessages.find(message =>
+      message.t === 'dsh-web:pyodide-wheels' && message.reqId === 2) as { wheels: Record<string, ArrayBuffer> }
+    expect(new Uint8Array(reply.wheels[a] as ArrayBuffer)).toEqual(payloads[a])
+    expect(new Uint8Array(reply.wheels[b] as ArrayBuffer)).toEqual(payloads[b])
+  })
+
 })

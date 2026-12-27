@@ -5,6 +5,8 @@ import { connectWorkerHost } from '@deepseek-ai/dsh-experimental-webworker-runti
 import DshWorker from '../worker/index.ts?worker'
 import { VFS_INTEGRITY } from '../generated/vfs-integrity.ts'
 import { isDshWebControlFrame, type PageToWorkerFrame, type WorkerToPageFrame } from '../shared/protocol.ts'
+import { buildEarlyAccessUrl, type EarlyAccessInterest, type EarlyAccessLocale } from '../shared/early-access.ts'
+import type { SkillRunnerController } from './skill-runner.ts'
 import { LocalMountManager } from './local-mount.ts'
 import { PyodideSandbox } from './pyodide-sandbox.ts'
 import { createPdfPageRenderer } from './pdf-renderer.ts'
@@ -14,7 +16,7 @@ import { LocalBackupClient, type LocalBackupBridge } from './local-backup.ts'
 import {
   createUiLocaleController, formatDismissNoticeLabel, formatEphemeralModeBanner,
   formatLockConflictBanner, formatLocalMountUnmountedWarning, formatMcpCorsBanner,
-  formatMcpCorsGuideLabel, formatQuotaExhaustedBanner,
+  formatMcpCorsGuideLabel, formatQuotaExhaustedBanner, formatQuotaExhaustedEarlyAccessLabel,
   type UiLocale, type UiLocaleBridge,
 } from './i18n.ts'
 
@@ -41,6 +43,35 @@ interface ActiveBanner {
 const uiLocale = createUiLocaleController()
 ;(window as Window & { __DSH_UI_LOCALE__?: UiLocaleBridge }).__DSH_UI_LOCALE__ = {
   sync: (activeLocale: string) => { uiLocale.sync(activeLocale) },
+}
+
+interface SkillRunnerWindowBridge {
+  hasPendingLaunch(): boolean
+  earlyAccessUrl(interest: EarlyAccessInterest, locale?: EarlyAccessLocale): string
+  registerSessionOpener(opener: (prompt: string) => void | Promise<void>): () => void
+}
+
+const initialGhRaw = new URLSearchParams(window.location.search).get('gh')?.trim() ?? ''
+let skillLaunchPending = initialGhRaw !== ''
+let sessionOpener: ((prompt: string) => void | Promise<void>) | undefined
+const sessionOpenerListeners = new Set<() => void>()
+let skillController: SkillRunnerController | undefined
+let workerConnected = false
+const notifySessionOpenerListeners = (): void => {
+  for (const listener of [...sessionOpenerListeners]) listener()
+}
+;(window as Window & { __DSH_SKILL_RUNNER__?: SkillRunnerWindowBridge }).__DSH_SKILL_RUNNER__ = {
+  hasPendingLaunch: () => skillLaunchPending,
+  earlyAccessUrl: (interest, locale) => buildEarlyAccessUrl(interest, locale ?? uiLocale.getLocale()),
+  registerSessionOpener: (opener) => {
+    sessionOpener = opener
+    notifySessionOpenerListeners()
+    return () => {
+      if (sessionOpener !== opener) return
+      sessionOpener = undefined
+      notifySessionOpenerListeners()
+    }
+  },
 }
 let activeBanner: ActiveBanner | undefined
 
@@ -208,11 +239,50 @@ const localBackup = new LocalBackupClient({
   },
 })
 
+if (initialGhRaw !== '') {
+  void import('./skill-runner.ts').then(({ SkillRunnerController: Controller }) => {
+    if (skillController !== undefined) return
+    const controller = new Controller({
+      rawGh: initialGhRaw,
+      env: {
+        getLocale: () => uiLocale.getLocale(),
+        subscribeLocale: listener => uiLocale.subscribe(listener),
+        hasMountedFolders: () => localMount.hasMountedFolders(),
+        isEphemeral: () => localBackup.isEphemeral(),
+        earlyAccessUrl: (interest, locale) => buildEarlyAccessUrl(interest, locale ?? uiLocale.getLocale()),
+        postToWorker: frame => { worker.postMessage(frame) },
+        clearGhFromUrl: () => {
+          const url = new URL(window.location.href)
+          url.searchParams.delete('gh')
+          window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+        },
+        hasSessionOpener: () => sessionOpener !== undefined,
+        subscribeSessionOpener: listener => {
+          sessionOpenerListeners.add(listener)
+          return () => { sessionOpenerListeners.delete(listener) }
+        },
+        openSkillSession: async (prompt: string) => {
+          if (sessionOpener === undefined) throw new Error('Skill session opener is not registered')
+          await sessionOpener(prompt)
+        },
+        onPendingChange: pending => { skillLaunchPending = pending },
+      },
+    })
+    skillController = controller
+    controller.mount()
+    if (workerConnected) controller.markWorkerReady()
+  }).catch((error: unknown) => {
+    console.error('dsh-web: failed to load the skill runner', error)
+  })
+}
+
 worker.addEventListener('message', (event: MessageEvent) => {
   const data = event.data as { t?: unknown; ok?: unknown; message?: unknown; origin?: unknown; root?: unknown; busy?: unknown } | null
   if (data === null || typeof data !== 'object' || typeof data.t !== 'string') return
+  if (skillController !== undefined && skillController.handleWorkerFrame(data)) return
   if (data.t === 'dsh-web:ephemeral-mode') {
     localBackup.markEphemeral()
+    skillController?.refresh()
     showBanner('ephemeral-mode', locale => ({ message: formatEphemeralModeBanner(locale) }), { dismissible: true })
     return
   }
@@ -282,7 +352,13 @@ worker.addEventListener('message', (event: MessageEvent) => {
     return
   }
   if (data.t === 'dsh-web:quota-exhausted') {
-    showBanner('quota-exhausted', locale => ({ message: formatQuotaExhaustedBanner(locale) }), { dismissible: true })
+    showBanner('quota-exhausted', locale => ({
+      message: formatQuotaExhaustedBanner(locale),
+      link: {
+        label: formatQuotaExhaustedEarlyAccessLabel(locale),
+        href: buildEarlyAccessUrl('managed_credits', locale),
+      },
+    }), { dismissible: true })
     return
   }
   if (data.t === 'dsh-web:lock-conflict') {
@@ -327,6 +403,8 @@ try {
   // the Host Worker before the boot init frame is sent.
   await mcpBridge.initialize()
   const { tunnel } = await connectWorkerHost(tunnelWorker, { image })
+  workerConnected = true
+  skillController?.markWorkerReady()
   // The session export client uses raw window.fetch / <a download>; route only
   // its same-origin export routes through the Worker tunnel.
   installTunnelBridge(tunnel, {

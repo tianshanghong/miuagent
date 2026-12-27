@@ -130,6 +130,14 @@ export type PageToWorkerFrame =
   }
   | { readonly t: 'dsh-web:backup-export'; readonly reqId: number }
   | { readonly t: 'dsh-web:backup-import'; readonly reqId: number; readonly bytes: ArrayBuffer }
+  | { readonly t: 'dsh-web:skill-exists'; readonly reqId: number; readonly name: string }
+  | {
+    readonly t: 'dsh-web:skill-install'
+    readonly reqId: number
+    readonly name: string
+    readonly files: readonly { readonly path: string; readonly content: string }[]
+    readonly overwrite?: boolean
+  }
   | {
     readonly t: 'dsh-web:pyodide-result'
     readonly runId: number
@@ -169,6 +177,21 @@ export type WorkerToPageFrame =
     readonly fileCount?: number
     readonly dirCount?: number
     readonly error?: string
+  }
+  | {
+    readonly t: 'dsh-web:skill-exists-result'
+    readonly reqId: number
+    readonly exists: boolean
+    readonly existingFiles: readonly string[]
+    readonly error?: string
+  }
+  | {
+    readonly t: 'dsh-web:skill-install-result'
+    readonly reqId: number
+    readonly ok: boolean
+    readonly code?: string
+    readonly error?: string
+    readonly installedFiles?: readonly string[]
   }
   | {
     readonly t: 'dsh-web:mcp-fetch-start'
