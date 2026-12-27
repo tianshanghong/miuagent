@@ -12,7 +12,7 @@ import {
 import {
   BROWSER_SHELL_COMMANDS, serveFilesystemCall, shellScriptOf,
 } from '../src/worker/shell-supervisor.ts'
-import { encodeFileContent } from '../src/worker/just-bash-fs.ts'
+import { createJustBashFilesystem, encodeFileContent } from '../src/worker/just-bash-fs.ts'
 import type { PyodidePolicy } from '../src/worker/pyodide-host.ts'
 
 let vfs: MemoryVfs
@@ -151,6 +151,7 @@ interface ShellOptions {
   readonly env?: Record<string, string>
   readonly stdin?: string
   readonly onPyExec?: (frame: PyExecFrame, reply: (reply: Omit<PyReplyFrame, 't' | 'id'>) => void) => void
+  readonly onFsCall?: (op: string, args: readonly unknown[]) => void
 }
 
 interface RunningShell {
@@ -189,7 +190,10 @@ function startShell(script: string | undefined, options: ShellOptions = {}): Run
         return
       }
       if (frame.t === 'fs-call') {
-        void Promise.resolve().then(() => handleFsCall(String(frame.op), frame.args as readonly unknown[])).then(
+        const op = String(frame.op)
+        const args = frame.args as readonly unknown[]
+        options.onFsCall?.(op, args)
+        void Promise.resolve().then(() => handleFsCall(op, args)).then(
           value => { emit({ t: 'fs-reply', id: frame.id, value }) },
           (error: unknown) => {
             emit({
@@ -487,6 +491,241 @@ describe('binary-safe filesystem adapter and shell tools', () => {
     expect(result.exitCode).toBe(0)
     const text = new TextDecoder().decode(vfs.readFileSync(`${CWD}/out.txt`) as Uint8Array)
     expect(text).toBe('NEW\n')
+  })
+})
+
+describe('virtual read-only /usr and /bin command tree', () => {
+  it('lists virtual dirs, runs absolute commands, and supports native which and compgen', async () => {
+    const listing = await runShell([
+      'echo USR',
+      'ls /usr',
+      'echo USRBIN',
+      'ls /usr/bin',
+      'echo BIN',
+      'ls /bin',
+    ].join('\n'))
+    expect(listing.exitCode).toBe(0)
+    expect(listing.stderr).toBe('')
+    const sections = new Map<string, string[]>()
+    let current = ''
+    for (const line of listing.stdout.split('\n')) {
+      if (line === 'USR' || line === 'USRBIN' || line === 'BIN') {
+        current = line
+        sections.set(current, [])
+      } else if (line !== '') {
+        sections.get(current)?.push(line)
+      }
+    }
+    expect(sections.get('USR')).toEqual(['bin'])
+    const usrBin = sections.get('USRBIN') ?? []
+    const bin = sections.get('BIN') ?? []
+    expect(usrBin).toEqual([...usrBin].sort())
+    expect(bin).toEqual([...bin].sort())
+    expect(usrBin).toEqual(bin)
+    for (const name of ['jq', 'awk', 'python3', 'uname', 'which']) expect(usrBin, name).toContain(name)
+    for (const name of ['tar', 'sqlite3', 'yq', 'xan']) expect(usrBin, name).not.toContain(name)
+
+    const shell = startShell([
+      "printf '{\"a\":\"ABS_JQ\"}\\n' > abs.json",
+      "/usr/bin/jq -r '.a' abs.json",
+      '/usr/bin/uname -sr',
+      "/bin/sh -c 'echo BIN_SH_OK'",
+      "/usr/bin/python3 -c 'print(1)'",
+    ].join('\n'), {
+      onPyExec: (_frame, reply) => { reply({ exitCode: 0, stdout: 'PY_ABS_OK\n', stderr: '' }) },
+    })
+    const absolute = await shell.done
+    expect(absolute.exitCode).toBe(0)
+    expect(absolute.stderr).toBe('')
+    expect(absolute.stdout).toContain('ABS_JQ\n')
+    expect(absolute.stdout).toContain('Linux dsh-web-browser\n')
+    expect(absolute.stdout).toContain('BIN_SH_OK\n')
+    expect(absolute.stdout).toContain('PY_ABS_OK\n')
+    expect(shell.pyExecs[0]?.argv).toEqual(['python3', '-c', 'print(1)'])
+
+    const which = await runShell([
+      'echo JQ=$(which jq)',
+      'echo PY=$(which python3)',
+      'echo ALL_BEGIN',
+      'which -a jq',
+      'echo ALL_END',
+      'which -s jq; echo SILENT_RC=$?',
+      'which no_such_cmd; echo MISSING_RC=$?',
+    ].join('\n'))
+    expect(which.exitCode).toBe(0)
+    expect(which.stdout).toContain('JQ=/usr/bin/jq\n')
+    expect(which.stdout).toContain('PY=/usr/bin/python3\n')
+    expect(which.stdout).toMatch(/ALL_BEGIN\n\/usr\/bin\/jq\n\/bin\/jq\nALL_END/u)
+    expect(which.stdout).toContain('SILENT_RC=0\n')
+    expect(which.stdout).toContain('MISSING_RC=1\n')
+    const silent = await runShell('which -s jq')
+    expect(silent.exitCode).toBe(0)
+    expect(silent.stdout).toBe('')
+    expect((await runShell('which no_such_cmd')).exitCode).toBe(1)
+
+    const compgen = await runShell('compgen -A command')
+    expect(compgen.exitCode).toBe(0)
+    const commands = compgen.stdout.trim().split('\n')
+    for (const name of ['jq', 'awk', 'python3', 'uname']) expect(commands, name).toContain(name)
+  })
+
+  it('intercepts virtual paths in memory with zero Host RPC and correct virtual errors', async () => {
+    const calls: Array<{ op: string; args: readonly unknown[] }> = []
+    const virtualCommands = new Set(['jq', 'awk', 'python3', 'uname', 'which', 'bash', 'sh'])
+    const fs = createJustBashFilesystem(async (op, args) => {
+      calls.push({ op, args })
+      return handleFsCall(op, args)
+    }, { virtualCommands })
+
+    const dirStat = {
+      isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o755, size: 0, mtime: new Date(0),
+    }
+    await expect(fs.stat('/usr')).resolves.toEqual(dirStat)
+    await expect(fs.lstat('/usr/bin')).resolves.toEqual(dirStat)
+    await expect(fs.stat('/bin')).resolves.toEqual(dirStat)
+    expect(await fs.readdir('/usr')).toEqual(['bin'])
+    expect(await fs.readdir('/usr/bin')).toEqual([...virtualCommands].sort())
+    expect(await fs.readdir('/bin')).toEqual([...virtualCommands].sort())
+    expect(await fs.readdirWithFileTypes!('/usr')).toEqual([
+      { name: 'bin', isFile: false, isDirectory: true, isSymbolicLink: false },
+    ])
+    expect(await fs.readdirWithFileTypes!('/usr/bin')).toEqual(
+      [...virtualCommands].sort().map(name => ({
+        name, isFile: true, isDirectory: false, isSymbolicLink: false,
+      })),
+    )
+
+    const stubBytes = new TextEncoder().encode('#!/bin/bash\n# Built-in command: jq\n')
+    const stubStat = {
+      isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o755,
+      size: stubBytes.byteLength, mtime: new Date(0),
+    }
+    for (const path of ['/usr/bin/jq', '/bin/jq']) {
+      await expect(fs.stat(path)).resolves.toEqual(stubStat)
+      await expect(fs.lstat(path)).resolves.toEqual(stubStat)
+      expect(await fs.exists(path)).toBe(true)
+      expect(await fs.readFileBuffer(path)).toEqual(stubBytes)
+      expect(await fs.readFile(path)).toBe('#!/bin/bash\n# Built-in command: jq\n')
+      const latin1 = await fs.readFileBytes!(path)
+      expect([...latin1 as unknown as string].map(char => char.charCodeAt(0))).toEqual([...stubBytes])
+      expect(await fs.realpath(path)).toBe(path)
+    }
+    expect(await fs.exists('/usr')).toBe(true)
+    expect(await fs.exists('/usr/bin')).toBe(true)
+    expect(await fs.realpath('/usr')).toBe('/usr')
+    expect(await fs.realpath('/usr/bin')).toBe('/usr/bin')
+    expect(await fs.exists('/usr/bin/missing')).toBe(false)
+    expect(await fs.exists('/bin/missing')).toBe(false)
+    expect(await fs.exists('/usr/lib')).toBe(false)
+
+    for (const path of ['/usr/bin/missing', '/bin/missing', '/usr/lib']) {
+      await expect(fs.stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.lstat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.readFileBuffer(path)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.readdir(path)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.realpath(path)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.readlink(path)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+    await expect(fs.readdir('/usr/bin/jq')).rejects.toMatchObject({ code: 'ENOTDIR' })
+    await expect(fs.stat('/usr/bin/jq/sub')).rejects.toMatchObject({ code: 'ENOTDIR' })
+    await expect(fs.lstat('/bin/jq/sub')).rejects.toMatchObject({ code: 'ENOTDIR' })
+    await expect(fs.readFileBuffer('/usr/bin/jq/sub')).rejects.toMatchObject({ code: 'ENOTDIR' })
+    await expect(fs.realpath('/usr/bin/jq/sub')).rejects.toMatchObject({ code: 'ENOTDIR' })
+    await expect(fs.readFileBuffer('/usr')).rejects.toMatchObject({ code: 'EISDIR' })
+    await expect(fs.readFile('/usr/bin')).rejects.toMatchObject({ code: 'EISDIR' })
+    await expect(fs.readlink('/usr/bin/jq')).rejects.toMatchObject({ code: 'EINVAL' })
+    await expect(fs.readlink('/bin')).rejects.toMatchObject({ code: 'EINVAL' })
+    expect(calls).toEqual([])
+  })
+
+  it('rejects every virtual mutation with EACCES and zero Host RPC while allowing virtual-source copies', async () => {
+    const calls: Array<{ op: string; args: readonly unknown[] }> = []
+    const virtualCommands = new Set(['jq'])
+    const fs = createJustBashFilesystem(async (op, args) => {
+      calls.push({ op, args })
+      return handleFsCall(op, args)
+    }, { virtualCommands })
+    const now = new Date(0)
+    const rejected = [
+      () => fs.writeFile('/usr/bin/evil', 'x'),
+      () => fs.writeFile('/usr/lib/evil', 'x'),
+      () => fs.appendFile('/bin/jq', 'x'),
+      () => fs.createExclusive!('/usr/bin/new', { mode: 0o644 }),
+      () => fs.createExclusive!('/bin/new-dir', { mode: 0o755, directory: true }),
+      () => fs.mkdir('/usr/bin/sub'),
+      () => fs.rm('/usr/bin/jq'),
+      () => fs.chmod('/bin/jq', 0o777),
+      () => fs.utimes('/usr/bin/jq', now, now),
+      () => fs.mv('/usr/bin/jq', `${CWD}/x`),
+      () => fs.mv(`${CWD}/lines.txt`, '/bin/jq'),
+      () => fs.cp(`${CWD}/lines.txt`, '/usr/bin/lines.txt'),
+      () => fs.cp('/usr/bin/jq', '/bin/evil'),
+    ]
+    for (const attempt of rejected) await expect(attempt()).rejects.toMatchObject({ code: 'EACCES' })
+    expect(calls).toEqual([])
+
+    await fs.cp('/usr/bin/jq', `${CWD}/copied-jq`)
+    expect(new TextDecoder().decode(vfs.readFileSync(`${CWD}/copied-jq`) as Uint8Array))
+      .toBe('#!/bin/bash\n# Built-in command: jq\n')
+    expect(calls.some(call => call.args.some(arg =>
+      typeof arg === 'string' && (arg === '/usr' || arg.startsWith('/usr/') || arg === '/bin' || arg.startsWith('/bin/')))))
+      .toBe(false)
+  })
+
+  it('keeps default passthrough unchanged when virtualCommands is omitted or empty', async () => {
+    const calls: Array<{ op: string; args: readonly unknown[] }> = []
+    const call = async (op: string, args: readonly unknown[]): Promise<unknown> => {
+      calls.push({ op, args })
+      if (op === 'stat') return { directory: false, size: 7, mtimeMs: 123, mode: 0o600 }
+      return undefined
+    }
+    const defaultFs = createJustBashFilesystem(call as never)
+    const first = await defaultFs.stat('/usr/bin/jq')
+    expect(first).toMatchObject({ isFile: true, isDirectory: false, mode: 0o600, size: 7 })
+    expect(calls).toHaveLength(1)
+    const emptyFs = createJustBashFilesystem(call as never, { virtualCommands: new Set() })
+    await expect(emptyFs.stat('/usr/bin/jq')).resolves.toMatchObject({ size: 7 })
+    expect(calls).toHaveLength(2)
+  })
+
+  it('executes virtual shell commands with no virtual Host fs-call RPC and rejects shell mutations', async () => {
+    const calls: Array<{ op: string; args: readonly unknown[] }> = []
+    const virtualPath = (value: unknown): boolean => typeof value === 'string' && (
+      value === '/usr' || value.startsWith('/usr/') || value === '/bin' || value.startsWith('/bin/')
+    )
+    const record = (op: string, args: readonly unknown[]): void => { calls.push({ op, args }) }
+    const probe = await runShell([
+      'ls /usr/bin',
+      'which jq',
+      '/usr/bin/uname -sr',
+      'stat /usr/bin/jq',
+    ].join('\n'), { onFsCall: record })
+    expect(probe.exitCode).toBe(0)
+    expect(probe.stderr).toBe('')
+    expect(probe.stdout).toContain('jq')
+    expect(probe.stdout).toContain('/usr/bin/jq')
+    expect(probe.stdout).toContain('Linux dsh-web-browser')
+    expect(calls.filter(call => call.args.some(virtualPath))).toEqual([])
+
+    calls.length = 0
+    const mutations = [
+      'echo x > /usr/bin/evil',
+      'rm /usr/bin/jq',
+      'chmod 777 /usr/bin/jq',
+      'mkdir /usr/bin/sub',
+      `mv /usr/bin/jq ${CWD}/x`,
+      'cp lines.txt /usr/bin/lines.txt',
+      'touch /bin/evil',
+    ]
+    for (const command of mutations) {
+      const rejected = await runShell(command, { onFsCall: record })
+      expect(rejected.exitCode, command).not.toBe(0)
+      expect(rejected.stderr, command).not.toBe('')
+    }
+    expect(calls.filter(call => call.args.some(virtualPath))).toEqual([])
+    expect(vfs.existsSync(`${CWD}/x`)).toBe(false)
+    expect(vfs.existsSync('/usr')).toBe(false)
+    expect(vfs.existsSync('/bin')).toBe(false)
   })
 })
 

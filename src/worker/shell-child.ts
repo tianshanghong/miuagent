@@ -140,38 +140,6 @@ function unameCommand(): CustomCommand {
 }
 
 
-function whichCommand(): CustomCommand {
-  return {
-    name: 'which',
-    async execute(args: readonly string[], ctx: ResolvedCommandContext) {
-      const silent = args.includes('-s') || args.includes('--silent')
-      const names = args.filter(arg => !arg.startsWith('-'))
-      if (names.length === 0) return { stdout: '', stderr: '', exitCode: 1 }
-      const registered = new Set(ctx.getRegisteredCommands?.() ?? [])
-      const pathDirs = (ctx.env.get('PATH') ?? '/usr/bin:/bin').split(':').filter(dir => dir !== '')
-      let stdout = ''
-      let exitCode = 0
-      for (const name of names) {
-        let found: string | undefined
-        if (registered.has(name)) {
-          found = `/usr/bin/${name}`
-        } else {
-          for (const dir of pathDirs) {
-            const candidate = ctx.fs.resolvePath(dir, name)
-            if (await ctx.fs.exists(candidate)) { found = candidate; break }
-          }
-        }
-        if (found === undefined) {
-          exitCode = 1
-          continue
-        }
-        if (!silent) stdout += `${found}\n`
-      }
-      return { stdout, stderr: '', exitCode }
-    },
-  }
-}
-
 /** Run one dsh-web shell command in this child Worker, then close. */
 export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWebShellScope): void {
   const pendingFs = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>()
@@ -213,7 +181,6 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
     return await reply
   }
 
-  const fs = createJustBashFilesystem(call)
   const env = environmentWithPath(start.env)
 
   const pythonCommand = (name: 'python' | 'python3'): CustomCommand => ({
@@ -264,8 +231,12 @@ export function runDshWebShellProcess(start: DshWebShellStartFrame, scope: DshWe
       pythonCommand('python3'),
       pythonCommand('python'),
       unameCommand(),
-      whichCommand(),
     ]
+    const virtualCommands = new Set<string>([
+      ...commands,
+      ...customCommands.map(cmd => cmd.name),
+    ])
+    const fs = createJustBashFilesystem(call, { virtualCommands })
     const bash = new justBash.Bash({
       fs,
       commands,

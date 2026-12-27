@@ -127,7 +127,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **13 Vitest files / 205 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **19 Playwright browser scenarios** against a local mock upstream, including the V2.6 full Bash shell and V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
+`npm test` runs **13 Vitest files / 210 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **19 Playwright browser scenarios** against a local mock upstream, including the V2.6 full Bash shell and V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, and verifies backup export/restore plus the companion extension bridge.
 

@@ -193,11 +193,102 @@ function toFsStat(value: unknown, path: string): FsStat {
   }
 }
 
+export interface JustBashFilesystemOptions {
+  readonly virtualCommands?: ReadonlySet<string>
+}
+
+type VirtualPathInfo =
+  | { readonly kind: 'dir'; readonly path: '/usr' | '/usr/bin' | '/bin' }
+  | { readonly kind: 'stub'; readonly name: string; readonly path: string }
+  | { readonly kind: 'error'; readonly code: 'ENOENT' | 'ENOTDIR' }
+
+const EMPTY_VIRTUAL_COMMANDS: ReadonlySet<string> = new Set()
+
+function classifyVirtualPath(normalized: string, commands: ReadonlySet<string>): VirtualPathInfo | undefined {
+  if (normalized === '/usr') return { kind: 'dir', path: '/usr' }
+  if (normalized === '/usr/bin') return { kind: 'dir', path: '/usr/bin' }
+  if (normalized === '/bin') return { kind: 'dir', path: '/bin' }
+  if (normalized.startsWith('/usr/')) {
+    const rest = normalized.slice('/usr/'.length)
+    if (!rest.startsWith('bin/')) return { kind: 'error', code: 'ENOENT' }
+    const tail = rest.slice('bin/'.length)
+    const slash = tail.indexOf('/')
+    if (slash === -1) {
+      return commands.has(tail)
+        ? { kind: 'stub', name: tail, path: normalized }
+        : { kind: 'error', code: 'ENOENT' }
+    }
+    const first = tail.slice(0, slash)
+    return commands.has(first)
+      ? { kind: 'error', code: 'ENOTDIR' }
+      : { kind: 'error', code: 'ENOENT' }
+  }
+  if (normalized.startsWith('/bin/')) {
+    const tail = normalized.slice('/bin/'.length)
+    const slash = tail.indexOf('/')
+    if (slash === -1) {
+      return commands.has(tail)
+        ? { kind: 'stub', name: tail, path: normalized }
+        : { kind: 'error', code: 'ENOENT' }
+    }
+    const first = tail.slice(0, slash)
+    return commands.has(first)
+      ? { kind: 'error', code: 'ENOTDIR' }
+      : { kind: 'error', code: 'ENOENT' }
+  }
+  return undefined
+}
+
+function virtualStubBytes(name: string): Uint8Array {
+  return textEncoder.encode(`#!/bin/bash\n# Built-in command: ${name}\n`)
+}
+
+function virtualDirStat(): FsStat {
+  return {
+    isFile: false,
+    isDirectory: true,
+    isSymbolicLink: false,
+    mode: 0o755,
+    size: 0,
+    mtime: new Date(0),
+  }
+}
+
+function virtualStubStat(name: string): FsStat {
+  return {
+    isFile: true,
+    isDirectory: false,
+    isSymbolicLink: false,
+    mode: 0o755,
+    size: virtualStubBytes(name).byteLength,
+    mtime: new Date(0),
+  }
+}
+
 export class JustBashFilesystem implements IFileSystem {
-  constructor(private readonly callRpc: FilesystemRpcCall) {}
+  private readonly virtualCommands: ReadonlySet<string>
+
+  constructor(private readonly callRpc: FilesystemRpcCall, options?: JustBashFilesystemOptions) {
+    this.virtualCommands = options?.virtualCommands ?? EMPTY_VIRTUAL_COMMANDS
+  }
 
   private canonical(base: string, path: string): string {
     return mapTmpAlias(normalizePath(base, path))
+  }
+
+  private virtualPath(path: string): VirtualPathInfo | undefined {
+    if (this.virtualCommands.size === 0) return undefined
+    return classifyVirtualPath(normalizePath('/', path), this.virtualCommands)
+  }
+
+  private assertMutablePath(path: string, syscall: string): void {
+    if (this.virtualPath(path) !== undefined) throw fsError('EACCES', syscall, path)
+  }
+
+  private virtualStatOrThrow(info: VirtualPathInfo, path: string, syscall: string): FsStat {
+    if (info.kind === 'error') throw fsError(info.code, syscall, path)
+    if (info.kind === 'dir') return virtualDirStat()
+    return virtualStubStat(info.name)
   }
 
   resolvePath(base: string, path: string): string {
@@ -209,16 +300,22 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async stat(path: string): Promise<FsStat> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) return this.virtualStatOrThrow(virtual, path, 'stat')
     const value = await this.callRpc('stat', [this.canonical('/', path)])
     return toFsStat(value, path)
   }
 
   async lstat(path: string): Promise<FsStat> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) return this.virtualStatOrThrow(virtual, path, 'lstat')
     const value = await this.callRpc('stat', [this.canonical('/', path)])
     return toFsStat(value, path)
   }
 
   async exists(path: string): Promise<boolean> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) return virtual.kind !== 'error'
     try {
       await this.stat(path)
       return true
@@ -228,6 +325,12 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async readFileBuffer(path: string): Promise<Uint8Array> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) {
+      if (virtual.kind === 'error') throw fsError(virtual.code, 'read', path)
+      if (virtual.kind === 'dir') throw fsError('EISDIR', 'read', path)
+      return virtualStubBytes(virtual.name)
+    }
     const value = await this.callRpc('readBytes', [this.canonical('/', path)])
     return bytesFromRpc(value)
   }
@@ -242,18 +345,21 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async writeFile(path: string, content: FileContent, options?: WriteFileOptions | BufferEncoding): Promise<void> {
+    this.assertMutablePath(path, 'write')
     const target = this.canonical('/', path)
     const bytes = encodeFileContent(content, options)
     await this.callRpc('writeBytes', [target, bytes, false])
   }
 
   async appendFile(path: string, content: FileContent, options?: WriteFileOptions | BufferEncoding): Promise<void> {
+    this.assertMutablePath(path, 'write')
     const target = this.canonical('/', path)
     const bytes = encodeFileContent(content, options)
     await this.callRpc('writeBytes', [target, bytes, true])
   }
 
   async createExclusive(path: string, options: CreateExclusiveOptions): Promise<void> {
+    this.assertMutablePath(path, 'open')
     let exists = true
     try {
       await this.stat(path)
@@ -269,15 +375,37 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async mkdir(path: string, options?: MkdirOptions): Promise<void> {
+    this.assertMutablePath(path, 'mkdir')
     await this.callRpc('mkdir', [this.canonical('/', path), options?.recursive === true])
   }
 
   async readdir(path: string): Promise<string[]> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) {
+      if (virtual.kind === 'error') throw fsError(virtual.code, 'scandir', path)
+      if (virtual.kind === 'stub') throw fsError('ENOTDIR', 'scandir', path)
+      if (virtual.path === '/usr') return ['bin']
+      return [...this.virtualCommands].sort()
+    }
     const value = await this.callRpc('list', [this.canonical('/', path)]) as Array<{ name: string }>
     return value.map(entry => entry.name)
   }
 
   async readdirWithFileTypes(path: string): Promise<DirentEntry[]> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) {
+      if (virtual.kind === 'error') throw fsError(virtual.code, 'scandir', path)
+      if (virtual.kind === 'stub') throw fsError('ENOTDIR', 'scandir', path)
+      if (virtual.path === '/usr') {
+        return [{ name: 'bin', isFile: false, isDirectory: true, isSymbolicLink: false }]
+      }
+      return [...this.virtualCommands].sort().map(name => ({
+        name,
+        isFile: true,
+        isDirectory: false,
+        isSymbolicLink: false,
+      }))
+    }
     const value = await this.callRpc('list', [this.canonical('/', path)]) as Array<{ name: string; directory: boolean }>
     return value.map(entry => ({
       name: entry.name,
@@ -288,6 +416,7 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async rm(path: string, options?: RmOptions): Promise<void> {
+    this.assertMutablePath(path, 'rm')
     await this.callRpc('remove', [this.canonical('/', path), {
       recursive: options?.recursive === true,
       force: options?.force === true,
@@ -295,6 +424,7 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async cp(src: string, dest: string, options?: CpOptions): Promise<void> {
+    this.assertMutablePath(dest, 'cp')
     const source = this.canonical('/', src)
     const target = this.canonical('/', dest)
     if (source === target) throw fsError('EINVAL', 'cp', src, `EINVAL: cannot copy '${src}' onto itself, '${dest}'`)
@@ -323,6 +453,8 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async mv(src: string, dest: string): Promise<void> {
+    this.assertMutablePath(src, 'rename')
+    this.assertMutablePath(dest, 'rename')
     const source = this.canonical('/', src)
     const target = this.canonical('/', dest)
     if (source === target) return
@@ -334,35 +466,53 @@ export class JustBashFilesystem implements IFileSystem {
   }
 
   async chmod(path: string, mode: number): Promise<void> {
+    this.assertMutablePath(path, 'chmod')
     await this.callRpc('chmod', [this.canonical('/', path), mode])
   }
 
   async utimes(path: string, _atime: Date, _mtime: Date): Promise<void> {
+    this.assertMutablePath(path, 'utimes')
     await this.stat(path)
   }
 
   async realpath(path: string): Promise<string> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) {
+      if (virtual.kind === 'error') throw fsError(virtual.code, 'realpath', path)
+      return normalizePath('/', path)
+    }
     const resolved = this.canonical('/', path)
     await this.stat(resolved)
     return resolved
   }
 
   async symlink(_target: string, linkPath: string): Promise<void> {
+    this.assertMutablePath(linkPath, 'symlink')
     throw fsError('ENOTSUP', 'symlink', linkPath, `ENOTSUP: symbolic links are not supported, symlink '${linkPath}'`)
   }
 
   async link(existingPath: string, newPath: string): Promise<void> {
+    this.assertMutablePath(existingPath, 'link')
+    this.assertMutablePath(newPath, 'link')
     await this.lstat(existingPath)
     if (await this.exists(newPath)) throw fsError('EEXIST', 'link', newPath)
     throw fsError('ENOTSUP', 'link', newPath, `ENOTSUP: hard links are not supported, link '${newPath}'`)
   }
 
   async readlink(path: string): Promise<string> {
+    const virtual = this.virtualPath(path)
+    if (virtual !== undefined) {
+      if (virtual.kind === 'error') throw fsError(virtual.code, 'readlink', path)
+      throw fsError('EINVAL', 'readlink', path, `EINVAL: invalid argument, readlink '${path}'`)
+    }
     await this.lstat(path)
     throw fsError('EINVAL', 'readlink', path, `EINVAL: invalid argument, readlink '${path}'`)
   }
 }
 
-export function createJustBashFilesystem(callRpc: FilesystemRpcCall): IFileSystem {
-  return new JustBashFilesystem(callRpc)
+export function createJustBashFilesystem(
+  callRpc: FilesystemRpcCall,
+  options?: JustBashFilesystemOptions,
+): IFileSystem {
+  return new JustBashFilesystem(callRpc, options)
 }

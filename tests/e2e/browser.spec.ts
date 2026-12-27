@@ -2124,6 +2124,11 @@ test('19. just-bash full shell runs lazily with POSIX scripts, UTF-8 Python here
       'chmod +x run.sh',
       './run.sh',
       'test -x run.sh && echo EXEC_OK',
+      'echo VIRT_LS_BEGIN; ls /usr/bin; echo VIRT_LS_END',
+      'echo VIRT_WHICH_BEGIN; which -a jq; echo VIRT_WHICH_END',
+      'echo VIRT_COMPGEN_BEGIN; compgen -A command | grep -E "^(jq|awk|python3|uname)$"; echo VIRT_COMPGEN_END',
+      'echo VIRT_UNAME=$(/usr/bin/uname -sr)',
+      'if echo x > /usr/bin/evil 2>/dev/null; then echo VIRT_WROTE; else echo VIRT_BLOCKED; fi',
     ].join('\n')
     await sendMessage(shellPage, `run bash: ${script}`)
     const toolReply = shellPage.getByText('Bash result:', { exact: false }).last()
@@ -2136,6 +2141,17 @@ test('19. just-bash full shell runs lazily with POSIX scripts, UTF-8 Python here
     expect(toolText).toContain('GZIP_CHECKSUM_OK')
     expect(toolText).toContain('gz payload')
     expect(toolText).toContain('SCRIPT_OK')
+    const virtualLs = /VIRT_LS_BEGIN([\s\S]*?)VIRT_LS_END/u.exec(toolText)?.[1] ?? ''
+    expect(virtualLs).toContain('jq')
+    expect(virtualLs).toContain('python3')
+    const virtualWhich = /VIRT_WHICH_BEGIN([\s\S]*?)VIRT_WHICH_END/u.exec(toolText)?.[1] ?? ''
+    expect(virtualWhich).toContain('/usr/bin/jq')
+    expect(virtualWhich).toContain('/bin/jq')
+    const virtualCompgen = /VIRT_COMPGEN_BEGIN([\s\S]*?)VIRT_COMPGEN_END/u.exec(toolText)?.[1] ?? ''
+    for (const name of ['jq', 'awk', 'python3', 'uname']) expect(virtualCompgen).toContain(name)
+    expect(toolText).toContain('VIRT_UNAME=Linux dsh-web-browser')
+    expect(toolText).toContain('VIRT_BLOCKED')
+    expect(toolText).not.toContain('VIRT_WROTE')
     expect(toolText).not.toContain('BAD')
 
     // Landlock keeps /dsh/home read-only even for shell redirections.

@@ -127,7 +127,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **13 个 Vitest 测试文件 / 205 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **19 条 Playwright 端到端场景**，包括 V2.6 完整 Bash Shell 以及 V2.5 的 32 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
+`npm test` 运行 **13 个 Vitest 测试文件 / 210 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **19 条 Playwright 端到端场景**，包括 V2.6 完整 Bash Shell 以及 V2.5 的 32 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线 wheel 加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复以及伴生扩展桥接。
 
