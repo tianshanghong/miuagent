@@ -12,7 +12,7 @@
 import type {
   PageToWorkerFrame, PyodideAssetBundle, PyodideFsChange, PyodideSnapshotFile, WorkerToPageFrame,
 } from '../shared/protocol.ts'
-import { buildPyodideWorkerSource } from './pyodide-worker-source.ts'
+import { buildPyodideWorkerSource, PYODIDE_WASM_UNAVAILABLE_MESSAGE } from './pyodide-worker-source.ts'
 
 export const PYODIDE_SANDBOX_CSP = [
   "default-src 'none'",
@@ -463,6 +463,7 @@ export class PyodideSandbox {
     const cancelled = (): boolean => this.cancelledRuns.has(frame.runId)
     this.active = { runId: frame.runId, frame, cancelled }
     try {
+      if (typeof WebAssembly === 'undefined') throw new Error(PYODIDE_WASM_UNAVAILABLE_MESSAGE)
       const assets = await this.ensureAssets()
       if (cancelled()) return
       const generation = await this.ensureGeneration(assets)

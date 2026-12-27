@@ -904,6 +904,59 @@ interface FakeSandboxFrame {
   remove(): void
 }
 
+
+describe('Pyodide WebAssembly availability guard', () => {
+  it('fails fast with zero asset requests and a clear message when WebAssembly is unavailable', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'WebAssembly')
+    Object.defineProperty(globalThis, 'WebAssembly', { value: undefined, configurable: true, writable: true })
+    const posted: PageToWorkerFrame[] = []
+    let createdIframes = 0
+    const documentStub = {
+      createElement() {
+        createdIframes += 1
+        throw new Error('iframe creation must not happen without WebAssembly')
+      },
+    }
+    try {
+      const sandbox = new PyodideSandbox({
+        postToWorker: frame => { posted.push(frame) },
+        document: documentStub as unknown as Document,
+        window: {} as Window,
+      })
+      sandbox.handleWorkerFrame({
+        t: 'dsh-web:pyodide-exec',
+        runId: 7,
+        argv: ['python3', '-c', 'print(1)'],
+        cwd: '/dsh',
+        env: {},
+        stdin: '',
+        snapshot: [],
+        writableRoots: [],
+      })
+      await expect.poll(() => posted.some(frame => frame.t === 'dsh-web:pyodide-result'), { timeout: 1000 }).toBe(true)
+      const result = posted.find(frame => frame.t === 'dsh-web:pyodide-result') as Extract<
+        PageToWorkerFrame, { t: 'dsh-web:pyodide-result' }>
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr).toContain('WebAssembly')
+      expect(result.stderr).toContain('Lockdown Mode')
+      expect(result.stderr).toContain('Safari')
+      expect(posted.some(frame => frame.t === 'dsh-web:pyodide-request-assets')).toBe(false)
+      expect(posted.some(frame => frame.t === 'dsh-web:pyodide-request-wheels')).toBe(false)
+      expect(createdIframes).toBe(0)
+    } finally {
+      if (original === undefined) delete (globalThis as { WebAssembly?: unknown }).WebAssembly
+      else Object.defineProperty(globalThis, 'WebAssembly', original)
+    }
+  })
+
+  it('adds a worker-side WebAssembly availability fallback to the generated worker source', () => {
+    const source = buildPyodideWorkerSource()
+    expect(source).toMatch(/typeof WebAssembly === 'undefined'/)
+    expect(source).toContain('Lockdown Mode')
+    expect(source).toContain('Safari')
+  })
+})
+
 describe('PyodideSandbox wheel cache and generation isolation', () => {
   it('caches a late host wheel response without delivering it to the dead generation, then serves a new generation from cache', async () => {
     const listeners = new Set<(event: MessageEvent) => void>()

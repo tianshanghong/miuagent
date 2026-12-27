@@ -4,12 +4,20 @@ English | [简体中文](./README.zh-CN.md)
 
 miuAgent is a **zero-install**, **browser-local** workspace that runs the full DeepSeek Harness (`dsh`) agent runtime **online** inside a dedicated Web Worker — no account, no Node.js install, and no remote workspace server. Try it immediately with the built-in daily free allowance (no sign-up or API key required), then switch to your own DeepSeek API key (BYOK) anytime for heavier use.
 
-[![miuAgent — DeepSeek Harness online browser workspace](./public/workspace-preview.png)](https://miuagent.com/app)
+https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 
 - **Live Workspace:** [Launch DeepSeek Harness Online (`miuagent.com/app`) →](https://miuagent.com/app)
+- **26s Live Demo (YouTube mirror):** [Watch on YouTube (`youtu.be/i_ubWpl35JY`) →](https://youtu.be/i_ubWpl35JY)
 - **Overview:** [miuAgent — Run DeepSeek Harness Online](https://miuagent.com/) · [DeepSeek Harness 网页版（中文）](https://miuagent.com/zh)
 - **Companion Extension (.zip):** [Download miuAgent Companion MCP Bridge](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip)
 - **Source & License:** [GitHub (`tianshanghong/miuagent`)](https://github.com/tianshanghong/miuagent) · MIT
+
+<details>
+<summary>Static workspace screenshot</summary>
+
+[![miuAgent — DeepSeek Harness online browser workspace](./public/workspace-preview.png)](https://miuagent.com/app)
+
+</details>
 
 > miuAgent is an independent open-source project. Not affiliated with DeepSeek.
 
@@ -41,6 +49,10 @@ miuAgent keeps trust boundaries explicit: browser storage is the source of truth
 - **Origin-bound MCP & SSRF = 0:** Each MCP credential is pinned to the configured server origin. The gateway only proxies DeepSeek-native endpoints and never fetches arbitrary third-party URLs on the user's behalf.
 - **Double-sandboxed Python 3.13:** Pyodide runs in a WASM worker nested inside a strict `sandbox="allow-scripts"` iframe with Landlock-style path grants, file/size quotas, and no network access. 32 pinned official wheels (numpy, pandas, matplotlib, Pillow, pypdf, openpyxl, xlrd, XlsxWriter, python-docx, python-pptx, lxml, beautifulsoup4, PyYAML, Jinja2, python-dateutil, pytz, tzdata, sqlite3, lzma, tabulate, markdown, and dependencies) are served same-origin with SHA-256 verification and loaded only when a Python AST import preflight needs them; pure stdlib runs fetch zero wheels.
 - **Stateless zero-logging gateway & safe backups:** The gateway forwards model traffic without logging prompts, bodies, or API keys. Local backup export/restore in Settings → General → Data management excludes API keys, MCP secrets, platform config, and mounted `/dsh/local` folders.
+
+**25s Key Vault Isolation Proof** ([YouTube mirror](https://youtu.be/6p6nefIu_SQ)) — bash only sees `__DSH_VAULT_MANAGED__`, Python is blocked from `.credentials.yaml`, and `.tar.gz` exports strip all secrets:
+
+https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
 The optional gateway proxy exists only to forward model requests and apply quota limits for anonymous usage. It does not store sessions, workspace files, or prompts, and it can be self-hosted with your own credentials or replaced by direct BYOK usage.
 
@@ -127,7 +139,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **13 Vitest files / 212 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **19 Playwright browser scenarios** against a local mock upstream, including the V2.6 full Bash shell and V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
+`npm test` runs **13 Vitest files / 215 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, Pyodide sandbox, MCP bridge, branding, and runtime polyfills). `npm run test:e2e` runs **19 Playwright browser scenarios** against a local mock upstream, including the V2.6 full Bash shell and V2.5's 32-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, and verifies backup export/restore plus the companion extension bridge.
 

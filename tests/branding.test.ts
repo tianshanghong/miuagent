@@ -85,8 +85,8 @@ describe('host shell bilingual i18n', () => {
   it('formats every shell banner and local-mount notice in English and Chinese', () => {
     expect(formatLockConflictBanner('en')).toBe('Another tab is already running miuAgent. Loading is paused to prevent local data conflicts. Close the other tab and reload.')
     expect(formatLockConflictBanner('zh')).toBe('检测到另一个标签页正在运行 miuAgent，为防止本地数据冲突已暂停加载，请关闭其他标签页后刷新。')
-    expect(formatEphemeralModeBanner('en')).toBe('Browser storage (OPFS) is unavailable in this window (e.g. private browsing). Running in temporary memory; data will not persist after reload.')
-    expect(formatEphemeralModeBanner('zh')).toBe('当前浏览器环境不支持 OPFS（如无痕模式），已降级为临时内存运行，刷新后数据不会保留。')
+    expect(formatEphemeralModeBanner('en')).toBe('Browser storage (OPFS) is unavailable in this window (e.g. private browsing or Lockdown Mode). Running in temporary memory; data will not persist after reload.')
+    expect(formatEphemeralModeBanner('zh')).toBe('当前浏览器环境不支持 OPFS（如无痕模式或锁定模式），已降级为临时内存运行，刷新后数据不会保留。')
     expect(formatQuotaExhaustedBanner('en')).toBe('Daily free quota exhausted. Open Settings → Models and enter your own DeepSeek API key to continue.')
     expect(formatQuotaExhaustedBanner('zh')).toBe('免费额度已用完，请点击 Settings → Models 填入你自己的 DeepSeek API Key 继续使用。')
     expect(formatMcpCorsBanner('https://mcp.example', 'en')).toBe('Remote MCP (https://mcp.example) does not allow browser CORS. Install and enable the miuAgent Companion extension, then reload (CORS-enabled MCP servers need no extension).')

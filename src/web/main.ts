@@ -49,8 +49,10 @@ function ensureBannerStyle(): void {
   const style = document.createElement('style')
   style.id = 'dsh-web-banner-style'
   style.textContent = [
-    '#dsh-web-banner{background:#F9EAE3;color:#7C2D12;border-bottom:1px solid #E8C5B5;}',
+    '#dsh-web-banner{background:#F9EAE3;color:#7C2D12;border-bottom:1px solid #E8C5B5;flex:0 0 auto;}',
     '#dsh-web-banner a{color:inherit;font-weight:600;margin-left:8px;}',
+    'body.dsh-has-banner{display:flex;flex-direction:column;height:100%;}',
+    'body.dsh-has-banner>#root{flex:1 1 auto;min-height:0;height:auto;}',
     '@media (prefers-color-scheme:dark){#dsh-web-banner{background:#2D1E18;color:#F5D0BC;border-bottom-color:#523428;}}',
   ].join('')
   document.head.appendChild(style)
@@ -83,12 +85,17 @@ function paintBanner(banner: HTMLDivElement, active: ActiveBanner): void {
     ].join(';')
     dismiss.addEventListener('click', () => {
       active.onDismiss?.()
-      banner.remove()
+      removeBannerElement(banner)
       if (activeBanner === active) activeBanner = undefined
     })
     children.push(dismiss)
   }
   banner.replaceChildren(...children)
+}
+
+function removeBannerElement(banner: HTMLElement): void {
+  banner.remove()
+  if (document.getElementById('dsh-web-banner') === null) document.body.classList.remove('dsh-has-banner')
 }
 
 function showBanner(kind: string, render: BannerRenderer, options?: BannerOptions): void {
@@ -101,7 +108,7 @@ function showBanner(kind: string, render: BannerRenderer, options?: BannerOption
     banner.id = 'dsh-web-banner'
     banner.setAttribute('role', 'status')
     banner.style.cssText = [
-      'position:fixed', 'top:0', 'left:0', 'right:0', 'z-index:2147483647',
+      'position:relative', 'z-index:2147483647', 'flex:0 0 auto',
       'padding:8px 14px',
       'font:14px/1.5 \'Inter\',system-ui,-apple-system,"Segoe UI",sans-serif', 'text-align:center',
     ].join(';')
@@ -120,6 +127,7 @@ function showBanner(kind: string, render: BannerRenderer, options?: BannerOption
   }
   activeBanner = active
   paintBanner(banner, active)
+  document.body.classList.add('dsh-has-banner')
   banner.style.display = 'block'
 }
 
@@ -127,7 +135,7 @@ function clearBannerIfKind(kind: string, origin?: string): void {
   const banner = document.getElementById('dsh-web-banner')
   if (banner === null || banner.dataset.kind !== kind) return
   if (origin !== undefined && banner.dataset.origin !== origin) return
-  banner.remove()
+  removeBannerElement(banner)
   if (activeBanner?.kind === kind) activeBanner = undefined
 }
 
@@ -205,7 +213,7 @@ worker.addEventListener('message', (event: MessageEvent) => {
   if (data === null || typeof data !== 'object' || typeof data.t !== 'string') return
   if (data.t === 'dsh-web:ephemeral-mode') {
     localBackup.markEphemeral()
-    showBanner('ephemeral-mode', locale => ({ message: formatEphemeralModeBanner(locale) }))
+    showBanner('ephemeral-mode', locale => ({ message: formatEphemeralModeBanner(locale) }), { dismissible: true })
     return
   }
   if (data.t === 'dsh-web:busy-state') {
@@ -274,7 +282,7 @@ worker.addEventListener('message', (event: MessageEvent) => {
     return
   }
   if (data.t === 'dsh-web:quota-exhausted') {
-    showBanner('quota-exhausted', locale => ({ message: formatQuotaExhaustedBanner(locale) }))
+    showBanner('quota-exhausted', locale => ({ message: formatQuotaExhaustedBanner(locale) }), { dismissible: true })
     return
   }
   if (data.t === 'dsh-web:lock-conflict') {

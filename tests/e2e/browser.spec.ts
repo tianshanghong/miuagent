@@ -821,6 +821,20 @@ test('3. second tab hits navigator.locks conflict and shows the minimal banner',
   const banner = second.locator('#dsh-web-banner')
   await expect(banner).toBeVisible({ timeout: 30_000 })
   await expect(banner).toHaveText('Another tab is already running miuAgent. Loading is paused to prevent local data conflicts. Close the other tab and reload.')
+  await expect(second.locator('body')).toHaveClass(/dsh-has-banner/)
+  const layout = await second.evaluate(() => {
+    const bannerElement = document.getElementById('dsh-web-banner') as HTMLElement
+    const rootElement = document.getElementById('root') as HTMLElement
+    const bannerRect = bannerElement.getBoundingClientRect()
+    const rootRect = rootElement.getBoundingClientRect()
+    return {
+      position: getComputedStyle(bannerElement).position,
+      bannerBottom: bannerRect.bottom,
+      rootTop: rootRect.top,
+    }
+  })
+  expect(layout.position).not.toBe('fixed')
+  expect(layout.rootTop).toBeGreaterThanOrEqual(layout.bannerBottom - 1)
   await second.waitForTimeout(500)
   expect(secondErrors).toEqual([])
   await assertPyodideUntouched(second)

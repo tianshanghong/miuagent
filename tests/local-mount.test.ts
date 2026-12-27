@@ -473,6 +473,44 @@ describe('local mount stale-write optimistic guard', () => {
   })
 })
 
+describe('local mount deferred dropNextAppend cleanup', () => {
+  it('clears deferred suppression after syncMount and after removeDiskPath', async () => {
+    const harness = createHarness({ name: 'drop-next-cleanup' })
+    const val = harness.root.ensureFile('val.txt', 'v1')
+    const doomed = harness.root.ensureFile('doomed.txt', 'd1')
+    await harness.manager.pickAndMount()
+
+    val.externalWrite('v2')
+    await harness.manager.handleWorkerFrame({
+      t: 'dsh-web:local-mount-mutate', slug: 'drop-next-cleanup', kind: 'write', path: 'val.txt',
+      bytes: new Uint8Array(0),
+    })
+    expect(decoder.decode(val.bytes)).toBe('v2')
+    await harness.manager.syncAll()
+    await harness.manager.handleWorkerFrame({
+      t: 'dsh-web:local-mount-mutate', slug: 'drop-next-cleanup', kind: 'write', path: 'val.txt',
+      bytes: encoder.encode('v3'),
+    })
+    expect(decoder.decode(val.bytes)).toBe('v3')
+
+    doomed.externalWrite('d2')
+    await harness.manager.handleWorkerFrame({
+      t: 'dsh-web:local-mount-mutate', slug: 'drop-next-cleanup', kind: 'write', path: 'doomed.txt',
+      bytes: new Uint8Array(0),
+    })
+    expect(decoder.decode(doomed.bytes)).toBe('d2')
+    await harness.manager.handleWorkerFrame({
+      t: 'dsh-web:local-mount-mutate', slug: 'drop-next-cleanup', kind: 'remove', path: 'doomed.txt',
+    })
+    expect(harness.root.getFileOrUndefined('doomed.txt')).toBeUndefined()
+    await harness.manager.handleWorkerFrame({
+      t: 'dsh-web:local-mount-mutate', slug: 'drop-next-cleanup', kind: 'write', path: 'doomed.txt',
+      bytes: encoder.encode('d3'),
+    })
+    expect(decoder.decode(harness.root.getFileOrUndefined('doomed.txt')?.bytes as Uint8Array)).toBe('d3')
+  })
+})
+
 describe('local mount focus incremental sync', () => {
   it('single-flight syncs only added/changed/deleted files without reading unchanged bytes', async () => {
     const harness = createHarness({ name: 'sync' })

@@ -486,6 +486,14 @@ export class LocalMountManager {
     return false
   }
 
+  private clearDeferredDropNextAppend(mount: MountedLocal, relPath: string): void {
+    mount.dropNextAppend.delete(relPath)
+    const prefix = `${relPath}/`
+    for (const path of [...mount.dropNextAppend]) {
+      if (path.startsWith(prefix)) mount.dropNextAppend.delete(path)
+    }
+  }
+
   private async removeDiskPath(mount: MountedLocal, relPath: string): Promise<void> {
     const { parentSegments, name } = baseNameOf(relPath)
     let parent: FileSystemDirectoryHandle
@@ -494,6 +502,7 @@ export class LocalMountManager {
     } catch (error) {
       if (isNotFoundError(error)) {
         mount.baseline.delete(relPath)
+        this.clearDeferredDropNextAppend(mount, relPath)
         return
       }
       this.reportDiskFailure(relPath, 'stat-parent', error)
@@ -518,6 +527,7 @@ export class LocalMountManager {
       }
       await parent.removeEntry(name)
       mount.baseline.delete(relPath)
+      this.clearDeferredDropNextAppend(mount, relPath)
       return
     }
     let directory: FileSystemDirectoryHandle | undefined
@@ -529,6 +539,7 @@ export class LocalMountManager {
     }
     if (directory === undefined) {
       mount.baseline.delete(relPath)
+      this.clearDeferredDropNextAppend(mount, relPath)
       return
     }
     if (await this.directoryHasUnsafeEntries(mount, directory, relPath)) {
@@ -539,6 +550,7 @@ export class LocalMountManager {
     }
     await parent.removeEntry(name, { recursive: true })
     this.clearBaselineTree(mount, relPath)
+    this.clearDeferredDropNextAppend(mount, relPath)
   }
 
   private async ensureExistingDiskDirectory(
@@ -671,10 +683,12 @@ export class LocalMountManager {
       removed.push(path)
     }
     if (skipped > 0) this.warn(`sync scan skipped ${String(skipped)} entries`)
-    if (changes.length === 0) return
-    this.postSync(mount.slug, changes)
-    for (const [path, meta] of baselineUpdates) mount.baseline.set(path, meta)
-    for (const path of removed) mount.baseline.delete(path)
+    if (changes.length > 0) {
+      this.postSync(mount.slug, changes)
+      for (const [path, meta] of baselineUpdates) mount.baseline.set(path, meta)
+      for (const path of removed) mount.baseline.delete(path)
+    }
+    mount.dropNextAppend.clear()
   }
 
   /** Open the native directory picker, seed a new mount, or refresh an existing one. */

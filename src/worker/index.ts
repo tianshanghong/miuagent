@@ -309,7 +309,7 @@ function handleBackupImport(frame: Extract<PageToWorkerFrame, { t: 'dsh-web:back
       t: 'dsh-web:backup-import-result',
       reqId,
       ok: false,
-      error: 'Browser storage (OPFS) is unavailable in this window (e.g. private browsing); backup restore requires persistent storage.',
+      error: 'Browser storage (OPFS) is unavailable in this window (e.g. private browsing or Lockdown Mode); backup restore requires persistent storage.',
     })
     return
   }

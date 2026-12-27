@@ -73,8 +73,8 @@ export function formatLockConflictBanner(locale: UiLocale): string {
 
 export function formatEphemeralModeBanner(locale: UiLocale): string {
   return locale === 'zh'
-    ? '当前浏览器环境不支持 OPFS（如无痕模式），已降级为临时内存运行，刷新后数据不会保留。'
-    : 'Browser storage (OPFS) is unavailable in this window (e.g. private browsing). Running in temporary memory; data will not persist after reload.'
+    ? '当前浏览器环境不支持 OPFS（如无痕模式或锁定模式），已降级为临时内存运行，刷新后数据不会保留。'
+    : 'Browser storage (OPFS) is unavailable in this window (e.g. private browsing or Lockdown Mode). Running in temporary memory; data will not persist after reload.'
 }
 
 export function formatQuotaExhaustedBanner(locale: UiLocale): string {

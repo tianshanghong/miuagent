@@ -4,12 +4,20 @@
 
 miuAgent 是一个免安装、浏览器本地运行、可在线直接体验的 DeepSeek Harness **网页版**工作台：完整的 DeepSeek Harness（`dsh`）Agent 运行时运行在独立的浏览器 Web Worker 中，无需账号、无需安装 Node.js，也无需远程工作区服务器。打开网址即可使用内置每日免费体验额度（无需登录或先填 API Key），重度使用时也可随时填入自有 DeepSeek API Key（BYOK）。
 
-[![miuAgent — DeepSeek Harness 网页版在线工作台](./public/workspace-preview.png)](https://miuagent.com/app)
+https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 
 - **立即体验：** [立即在线打开工作台（miuagent.com/app）→](https://miuagent.com/app)
+- **25 秒中文演示（YouTube 镜像）：** [观看实机演示（youtu.be/LfG_lfEl8xc）→](https://youtu.be/LfG_lfEl8xc)
 - **产品主页：** [DeepSeek Harness 网页版主页](https://miuagent.com/zh) · [English Overview](https://miuagent.com/)
 - **伴生扩展（.zip）：** [下载伴生扩展（.zip）](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip)
 - **源码与协议：** [GitHub（tianshanghong/miuagent）](https://github.com/tianshanghong/miuagent) · MIT
+
+<details>
+<summary>静态工作台预览图</summary>
+
+[![miuAgent — DeepSeek Harness 网页版在线工作台](./public/workspace-preview.png)](https://miuagent.com/app)
+
+</details>
 
 > miuAgent 是独立开源项目，与 DeepSeek 不存在隶属、背书或运营关系。
 
@@ -41,6 +49,10 @@ miuAgent 将信任边界明确分开：用户数据以浏览器本地存储为�
 - **Origin 绑定 MCP 且 SSRF = 0：** 每个 MCP 凭据都绑定到配置的服务器 Origin；网关只代理 DeepSeek 原生端点，绝不代用户抓取任意第三方 URL。
 - **Python 3.13 双层沙盒：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备 Landlock 风格路径授权、文件与容量配额，并且完全断网。32 个官方锁定 wheel（numpy、pandas、matplotlib、Pillow、pypdf、openpyxl、xlrd、XlsxWriter、python-docx、python-pptx、lxml、beautifulsoup4、PyYAML、Jinja2、python-dateutil、pytz、tzdata、sqlite3、lzma、tabulate、markdown 及其依赖）由同源静态托管并强制 SHA-256 校验，仅在 Python AST 导入预检命中时按需加载；纯标准库运行不会下载任何 wheel。
 - **无状态零日志网关与安全备份：** 网关只转发模型流量，不记录提示词、请求体或 API Key。Settings → General → Data management 的 Local backup 导出与恢复自动排除 API Key、MCP 密钥、平台配置和已挂载的 `/dsh/local` 目录。
+
+**25 秒密钥隔离实证（英文）**（[YouTube 镜像](https://youtu.be/6p6nefIu_SQ)）——实测 bash 仅见 `__DSH_VAULT_MANAGED__` 哨兵、Python 沙盒读取被拦截、`.tar.gz` 备份不含任何凭据：
+
+https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
 可选网关代理只负责模型请求转发与匿名使用配额控制，不保存会话、工作区文件或提示词；你可以使用自己的凭据自托管，或通过 BYOK 直接使用。
 
@@ -127,7 +139,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **13 个 Vitest 测试文件 / 212 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **19 条 Playwright 端到端场景**，包括 V2.6 完整 Bash Shell 以及 V2.5 的 32 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
+`npm test` 运行 **13 个 Vitest 测试文件 / 215 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **19 条 Playwright 端到端场景**，包括 V2.6 完整 Bash Shell 以及 V2.5 的 32 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线 wheel 加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复以及伴生扩展桥接。
 

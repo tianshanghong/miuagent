@@ -5,6 +5,9 @@
  * revoke every blob URL and disable all network APIs.
  */
 
+
+export const PYODIDE_WASM_UNAVAILABLE_MESSAGE = 'WebAssembly is disabled in this browser (for example Safari Lockdown Mode). Disable Lockdown Mode for this site in Safari or use a browser with WebAssembly enabled. 当前浏览器禁用了 WebAssembly（例如 Apple 锁定模式）；可在 Safari 为本站单独关闭锁定模式，或换用启用 WebAssembly 的浏览器。'
+
 const PYTHON_RUNNER = String.raw`
 import sys, os, types, traceback, runpy, json, importlib
 
@@ -265,6 +268,7 @@ function parsePythonArgs(argv) {
 }
 
 async function initialize(assets) {
+  if (typeof WebAssembly === 'undefined') throw new Error(__PYODIDE_WASM_UNAVAILABLE_JSON__);
   const wasmBytes = new Uint8Array(assets.pyodideAsmWasm);
   const stdlibBytes = new Uint8Array(assets.pythonStdlibZip);
   const asmJsSource = new TextDecoder().decode(new Uint8Array(assets.pyodideAsmJs));
@@ -674,6 +678,7 @@ async function preflightPackages(action, task) {
 }
 
 async function runTask(task) {
+  if (typeof WebAssembly === 'undefined') throw new Error(__PYODIDE_WASM_UNAVAILABLE_JSON__);
   stdout = '';
   stderr = '';
   stdoutDecoder = new TextDecoder();
@@ -781,4 +786,5 @@ export function buildPyodideWorkerSource(): string {
   return WORKER_SOURCE
     .split('__PYTHON_RUNNER_JSON__').join(JSON.stringify(PYTHON_RUNNER))
     .split('__PYTHON_PREFLIGHT_JSON__').join(JSON.stringify(PYTHON_PREFLIGHT))
+    .split('__PYODIDE_WASM_UNAVAILABLE_JSON__').join(JSON.stringify(PYODIDE_WASM_UNAVAILABLE_MESSAGE))
 }

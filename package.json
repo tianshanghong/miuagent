@@ -1,6 +1,6 @@
 {
   "name": "dsh-web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Zero-login browser-local DeepSeek Harness (dsh) with OPFS persistence, BYOK vault isolation, and stateless Hono DeepSeek gateway",
