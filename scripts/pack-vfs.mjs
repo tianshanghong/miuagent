@@ -338,8 +338,55 @@ if (pdfjsFonts.count === 0) throw new Error('VFS pack failed: pdfjs standard_fon
 // PYODIDE_INTEGRITY / PYODIDE_WHEELS_INTEGRITY before the sandbox sees it.
 const pyodideDir = dirname(require.resolve('pyodide/package.json'))
 const pyodidePackages = JSON.parse(readFileSync(join(root, 'scripts', 'pyodide-packages.json'), 'utf8'))
-if (!Array.isArray(pyodidePackages) || pyodidePackages.length !== 32) {
-  throw new Error('VFS pack failed: scripts/pyodide-packages.json must list exactly 32 wheels')
+const upstreamLock = JSON.parse(readFileSync(join(pyodideDir, 'pyodide-lock.json'), 'utf8'))
+const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0
+if (!Array.isArray(pyodidePackages) || pyodidePackages.length === 0) {
+  throw new Error('VFS pack failed: scripts/pyodide-packages.json must be a non-empty array')
+}
+const manifestNames = new Set()
+const manifestFiles = new Set()
+for (const [index, entry] of pyodidePackages.entries()) {
+  const where = `scripts/pyodide-packages.json[${index}]`
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`VFS pack failed: ${where} must be an object`)
+  }
+  for (const field of ['name', 'version', 'file', 'package_type']) {
+    if (!isNonEmptyString(entry[field])) {
+      throw new Error(`VFS pack failed: ${where}.${field} must be a non-empty string`)
+    }
+  }
+  if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(entry.sha256)) {
+    throw new Error(`VFS pack failed: ${where}.sha256 must be 64 lowercase hex characters`)
+  }
+  for (const field of ['imports', 'depends']) {
+    if (!Array.isArray(entry[field]) || entry[field].some(value => !isNonEmptyString(value))) {
+      throw new Error(`VFS pack failed: ${where}.${field} must be an array of non-empty strings`)
+    }
+  }
+  if (manifestNames.has(entry.name)) {
+    throw new Error(`VFS pack failed: duplicate wheel package name ${entry.name}`)
+  }
+  if (manifestFiles.has(entry.file)) {
+    throw new Error(`VFS pack failed: duplicate wheel file ${entry.file}`)
+  }
+  manifestNames.add(entry.name)
+  manifestFiles.add(entry.file)
+  if (entry.url === undefined) {
+    const locked = upstreamLock?.packages?.[entry.name]
+    if (locked === undefined) {
+      throw new Error(`VFS pack failed: ${entry.name} is absent from upstream pyodide-lock.json`)
+    }
+    if (locked.file_name !== entry.file || locked.sha256 !== entry.sha256) {
+      throw new Error(`VFS pack failed: ${entry.name} does not match upstream pyodide-lock.json file/sha256`)
+    }
+  }
+}
+for (const entry of pyodidePackages) {
+  for (const dependency of entry.depends) {
+    if (!manifestNames.has(dependency)) {
+      throw new Error(`VFS pack failed: ${entry.name} depends on unknown package ${dependency}`)
+    }
+  }
 }
 const wheelCacheDir = process.env.DSH_PYODIDE_WHEEL_CACHE ?? join(root, '.cache', 'pyodide-wheels')
 const pyodideCdnBase = `${(process.env.DSH_PYODIDE_CDN_BASE ?? 'https://cdn.jsdelivr.net/pyodide/v0.29.5/full/').replace(/\/+$/u, '')}/`
@@ -404,7 +451,6 @@ for (const [key, sourceName, nameOf] of pyodideSpecs) {
   pyodideIntegrity[key] = { file, sha256: hash }
   pyodideBytes += bytes.byteLength
 }
-const upstreamLock = JSON.parse(readFileSync(join(pyodideDir, 'pyodide-lock.json'), 'utf8'))
 const trimmedPackages = {}
 for (const entry of [...pyodidePackages].sort((left, right) => left.name.localeCompare(right.name))) {
   trimmedPackages[entry.name] = {
@@ -415,7 +461,7 @@ for (const entry of [...pyodidePackages].sort((left, right) => left.name.localeC
     package_type: entry.package_type,
     imports: [...entry.imports],
     depends: [...entry.depends],
-    install_dir: 'site',
+    install_dir: entry.install_dir ?? upstreamLock.packages[entry.name]?.install_dir ?? 'site',
   }
 }
 const trimmedLockBytes = new TextEncoder().encode(`${JSON.stringify({

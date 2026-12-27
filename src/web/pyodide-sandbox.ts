@@ -117,6 +117,8 @@ export interface PyodideSandboxOptions {
   readonly window?: Window
   /** Timeout for iframe handshake + worker bootstrap (default 180s). */
   readonly bootTimeoutMs?: number
+  /** Bounded byte LRU cap for resident wheel bytes (default 32 MiB). */
+  readonly maxWheelCacheBytes?: number
 }
 
 interface SandboxGeneration {
@@ -139,6 +141,7 @@ export class PyodideSandbox {
   private readonly document: Document
   private readonly window: Window
   private readonly bootTimeoutMs: number
+  private readonly maxWheelCacheBytes: number
   private assets: CachedAssets | undefined
   private assetWaiters: Array<{ resolve: (assets: CachedAssets) => void; reject: (error: Error) => void }> = []
   private generation: SandboxGeneration | undefined
@@ -148,6 +151,7 @@ export class PyodideSandbox {
   private active: ActiveRun | undefined
   private readonly cancelledRuns = new Set<number>()
   private readonly cachedWheels = new Map<string, Uint8Array>()
+  private wheelCacheBytes = 0
   private hostWheelReqSeq = 0
   private readonly pendingHostWheelReqs = new Map<number, {
     readonly generation: SandboxGeneration
@@ -160,6 +164,7 @@ export class PyodideSandbox {
     this.document = options.document ?? document
     this.window = options.window ?? window
     this.bootTimeoutMs = options.bootTimeoutMs ?? 180_000
+    this.maxWheelCacheBytes = options.maxWheelCacheBytes ?? 32 * 1024 * 1024
   }
 
   handleWorkerFrame(frame: WorkerToPageFrame): void {
@@ -203,11 +208,42 @@ export class PyodideSandbox {
     for (const waiter of waiters) waiter.resolve(assets)
   }
 
-  private postWheelBundle(generation: SandboxGeneration, reqId: number, files: readonly string[]): void {
+  private getCachedWheel(file: string): Uint8Array | undefined {
+    const hit = this.cachedWheels.get(file)
+    if (hit === undefined) return undefined
+    this.cachedWheels.delete(file)
+    this.cachedWheels.set(file, hit)
+    return hit
+  }
+
+  private cacheWheel(file: string, bytes: Uint8Array): void {
+    const existing = this.cachedWheels.get(file)
+    if (existing !== undefined) {
+      this.cachedWheels.delete(file)
+      this.wheelCacheBytes -= existing.byteLength
+    }
+    if (bytes.byteLength > this.maxWheelCacheBytes) return
+    this.cachedWheels.set(file, bytes)
+    this.wheelCacheBytes += bytes.byteLength
+    while (this.wheelCacheBytes > this.maxWheelCacheBytes) {
+      const oldest = this.cachedWheels.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      const evicted = this.cachedWheels.get(oldest)
+      this.cachedWheels.delete(oldest)
+      this.wheelCacheBytes -= evicted?.byteLength ?? 0
+    }
+  }
+
+  private postWheelBundle(
+    generation: SandboxGeneration,
+    reqId: number,
+    files: readonly string[],
+    supplied?: ReadonlyMap<string, Uint8Array>,
+  ): void {
     if (!generation.alive) return
     const wheels: Record<string, ArrayBuffer> = {}
     for (const file of files) {
-      const bytes = this.cachedWheels.get(file)
+      const bytes = supplied?.get(file) ?? this.getCachedWheel(file)
       if (bytes === undefined) {
         generation.port.postMessage({
           t: 'dsh-web:pyodide-wheels-error',
@@ -245,16 +281,26 @@ export class PyodideSandbox {
   }
 
   private receiveWheels(frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-wheels' }>): void {
+    const incoming = new Map<string, Uint8Array>()
     if (typeof frame.wheels === 'object' && frame.wheels !== null) {
       for (const [file, buffer] of Object.entries(frame.wheels)) {
-        if (buffer instanceof ArrayBuffer) this.cachedWheels.set(file, new Uint8Array(buffer.slice(0)))
+        if (buffer instanceof ArrayBuffer) incoming.set(file, new Uint8Array(buffer.slice(0)))
       }
     }
     const pending = this.pendingHostWheelReqs.get(frame.reqId)
-    if (pending === undefined) return
+    if (pending === undefined) {
+      for (const [file, bytes] of incoming) this.cacheWheel(file, bytes)
+      return
+    }
     this.pendingHostWheelReqs.delete(frame.reqId)
-    if (!pending.generation.alive) return
-    this.postWheelBundle(pending.generation, pending.iframeReqId, pending.files)
+    if (!pending.generation.alive) {
+      for (const [file, bytes] of incoming) this.cacheWheel(file, bytes)
+      return
+    }
+    // Deliver from this response's complete bytes before LRU insertion/eviction,
+    // so an oversized batch cannot evict a member of the same response.
+    this.postWheelBundle(pending.generation, pending.iframeReqId, pending.files, incoming)
+    for (const [file, bytes] of incoming) this.cacheWheel(file, bytes)
   }
 
   private receiveWheelsError(frame: Extract<WorkerToPageFrame, { t: 'dsh-web:pyodide-wheels-error' }>): void {

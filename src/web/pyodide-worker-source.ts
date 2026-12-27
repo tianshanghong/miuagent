@@ -8,6 +8,98 @@
 
 export const PYODIDE_WASM_UNAVAILABLE_MESSAGE = 'WebAssembly is disabled in this browser (for example Safari Lockdown Mode). Disable Lockdown Mode for this site in Safari or use a browser with WebAssembly enabled. 当前浏览器禁用了 WebAssembly（例如 Apple 锁定模式）；可在 Safari 为本站单独关闭锁定模式，或换用启用 WebAssembly 的浏览器。'
 
+
+export type PyodideReplayRule = 'user' | 'library' | 'none'
+
+export interface PyodideReplayState {
+  readonly exitCode: number
+  readonly excType?: string
+  readonly excMsg?: string
+  readonly userMissed?: readonly string[]
+  readonly libMissed?: readonly string[]
+  readonly persistedOptional?: readonly string[]
+  readonly loadedImports?: readonly string[]
+  readonly packageByImport?: Readonly<Record<string, string>>
+}
+
+export interface PyodideReplayDecision {
+  readonly targets: string[]
+  readonly rule: PyodideReplayRule
+}
+
+export const PYODIDE_MAX_REPLAYS = 2
+
+const PYODIDE_MISSING_EXCEPTIONS = new Set(['ModuleNotFoundError', 'ImportError', 'CompressionError', 'FeatureNotFound'])
+
+function uniqueReplayNames(values: readonly string[] | undefined): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  if (!Array.isArray(values)) return out
+  for (const value of values) {
+    if (typeof value !== 'string' || value === '' || seen.has(value)) continue
+    seen.add(value)
+    out.push(value)
+  }
+  return out
+}
+
+function replayCandidateTerms(candidate: string, packageByImport?: Readonly<Record<string, string>>): string[] {
+  const terms = new Set<string>()
+  const add = (value: string): void => {
+    if (value === '') return
+    terms.add(value)
+    terms.add(value.replace(/_/gu, '-'))
+    terms.add(value.replace(/-/gu, '_'))
+  }
+  add(candidate)
+  const pkg = packageByImport?.[candidate]
+  if (typeof pkg === 'string') add(pkg)
+  if (candidate === 'python_calamine' || candidate === 'python-calamine') terms.add('calamine')
+  if (candidate.startsWith('python_') && candidate.length > 7) terms.add(candidate.slice(7))
+  return [...terms]
+}
+
+function replayMessageMentionsTerm(message: string, term: string): boolean {
+  if (message === '' || term === '') return false
+  const escaped = term.replace(/[.*+?^$(){}|[\]\\]/gu, '\\$&')
+  return new RegExp('(?:^|[^A-Za-z0-9_])' + escaped + '(?:$|[^A-Za-z0-9_])', 'iu').test(message)
+}
+
+export function classifyPyodideReplay(state: PyodideReplayState): PyodideReplayDecision {
+  const loaded = new Set(Array.isArray(state.loadedImports) ? state.loadedImports : [])
+  const userMissed = uniqueReplayNames(state.userMissed).filter(name => !loaded.has(name))
+  if (userMissed.length > 0) return { targets: userMissed, rule: 'user' }
+  const exitCode = Number.isFinite(state.exitCode) ? state.exitCode : 1
+  if (exitCode === 0) return { targets: [], rule: 'none' }
+  const excType = typeof state.excType === 'string' ? state.excType : ''
+  if (excType === '') return { targets: [], rule: 'none' }
+  const libMissed = uniqueReplayNames(state.libMissed).filter(name => !loaded.has(name))
+  const persisted = uniqueReplayNames(state.persistedOptional).filter(name => !loaded.has(name))
+  const candidates = uniqueReplayNames([...libMissed, ...persisted])
+  const excMsg = typeof state.excMsg === 'string' ? state.excMsg : ''
+  if (candidates.length > 0 && excMsg !== '') {
+    const matched = candidates.filter((candidate) => {
+      for (const term of replayCandidateTerms(candidate, state.packageByImport)) {
+        if (replayMessageMentionsTerm(excMsg, term)) return true
+      }
+      return false
+    })
+    if (matched.length > 0) return { targets: matched, rule: 'library' }
+  }
+  if (PYODIDE_MISSING_EXCEPTIONS.has(excType) && libMissed.length > 0) {
+    return { targets: libMissed, rule: 'library' }
+  }
+  return { targets: [], rule: 'none' }
+}
+
+export function decidePyodideReplay(state: PyodideReplayState): string[] {
+  return classifyPyodideReplay(state).targets
+}
+
+export const resolveReplayTargets = decidePyodideReplay
+export const computeReplayTargets = decidePyodideReplay
+export const resolvePyodideReplayTargets = decidePyodideReplay
+
 const PYTHON_RUNNER = String.raw`
 import sys, os, types, traceback, runpy, json, importlib
 
@@ -42,7 +134,9 @@ def __dsh_cleanup_imports():
     importlib.invalidate_caches()
 
 def __dsh_main():
+    global __dsh_exc_type, __dsh_exc_msg
     __dsh_cleanup_imports()
+    __dsh_reset_probe_run()
     try:
         spec = json.loads(__dsh_spec_json)
         env = json.loads(__dsh_env_json)
@@ -104,6 +198,8 @@ def __dsh_main():
             sys.stderr.write('python3: unsupported invocation\n')
             return 2
         except SystemExit as exc:
+            __dsh_exc_type = ''
+            __dsh_exc_msg = ''
             code = exc.code
             if code is None:
                 return 0
@@ -111,7 +207,9 @@ def __dsh_main():
                 return code
             sys.stderr.write(str(code) + '\n')
             return 1
-        except BaseException:
+        except BaseException as exc:
+            __dsh_exc_type = type(exc).__name__
+            __dsh_exc_msg = str(exc)[:512]
             traceback.print_exc()
             return 1
     finally:
@@ -154,9 +252,215 @@ def __dsh_scan_imports(sources_json):
     return __dsh_json.dumps(out)
 `
 
+const PYTHON_PROBE = String.raw`
+import sys as __dsh_sys, os as __dsh_os, importlib as __dsh_importlib, json as __dsh_json
+
+try:
+    import http.client as _dsh_http_client
+    if not hasattr(_dsh_http_client, 'HTTPSConnection'):
+        class _DshSandboxHTTPSConnection(_dsh_http_client.HTTPConnection):
+            def connect(self):
+                raise RuntimeError('HTTPS is disabled in the Pyodide sandbox')
+        _dsh_http_client.HTTPSConnection = _DshSandboxHTTPSConnection
+    import urllib.request as _dsh_urllib_request
+    if not hasattr(_dsh_urllib_request, 'HTTPSHandler'):
+        class _DshSandboxHTTPSHandler(_dsh_urllib_request.HTTPHandler):
+            def https_open(self, req):
+                raise RuntimeError('HTTPS is disabled in the Pyodide sandbox')
+        _dsh_urllib_request.HTTPSHandler = _DshSandboxHTTPSHandler
+except BaseException:
+    pass
+
+__dsh_known_imports = set(__dsh_json.loads(__dsh_known_imports_json))
+__dsh_loaded_imports = set()
+__dsh_optional_probes = {}
+__dsh_optional_probe_modules = {}
+__dsh_user_missed = set()
+__dsh_lib_missed = set()
+__dsh_run_lib_callers = {}
+__dsh_exc_type = ''
+__dsh_exc_msg = ''
+
+def __dsh_reset_probe_run():
+    global __dsh_user_missed, __dsh_lib_missed, __dsh_run_lib_callers, __dsh_exc_type, __dsh_exc_msg
+    __dsh_user_missed = set()
+    __dsh_lib_missed = set()
+    __dsh_run_lib_callers = {}
+    __dsh_exc_type = ''
+    __dsh_exc_msg = ''
+
+class __DshMissingWheelProbe:
+    def find_spec(self, fullname, path=None, target=None):
+        try:
+            _g = globals()
+            _sys = _g['__dsh_sys']
+            top = fullname.split('.')[0]
+            if top not in _g['__dsh_known_imports']:
+                return None
+            if top in _g['__dsh_loaded_imports']:
+                return None
+            if top in _sys.modules:
+                return None
+            caller = None
+            frame = _sys._getframe(1)
+            while frame is not None:
+                code = frame.f_code
+                filename = code.co_filename or ''
+                if filename.startswith('<frozen importlib'):
+                    frame = frame.f_back
+                    continue
+                if '/importlib/' in filename or filename.endswith('/importlib.py'):
+                    frame = frame.f_back
+                    continue
+                if code.co_name.startswith('__dsh_'):
+                    frame = frame.f_back
+                    continue
+                caller = frame
+                break
+            if caller is None:
+                return None
+            filename = caller.f_code.co_filename or ''
+            if filename == '<string>' or filename == '<stdin>' or filename.startswith('/dsh/'):
+                _g['__dsh_user_missed'].add(top)
+            else:
+                _g['__dsh_lib_missed'].add(top)
+                caller_name = caller.f_globals.get('__name__') or ''
+                caller_pkg = str(caller_name).split('.')[0]
+                if caller_pkg and caller_pkg != '__main__':
+                    _g['__dsh_run_lib_callers'].setdefault(top, set()).add(caller_pkg)
+                    _g['__dsh_optional_probes'].setdefault(caller_pkg, set()).add(top)
+                    caller_full = str(caller_name)
+                    if caller_full and caller_full != '__main__':
+                        _g['__dsh_optional_probe_modules'].setdefault(caller_pkg, set()).add(caller_full)
+        except BaseException:
+            pass
+        return None
+
+def __dsh_install_missing_probe():
+    existing = [p for p in __dsh_sys.meta_path if type(p).__name__ == '__DshMissingWheelProbe']
+    if existing:
+        for extra in existing[1:]:
+            try:
+                __dsh_sys.meta_path.remove(extra)
+            except BaseException:
+                pass
+        probe = existing[0]
+        try:
+            __dsh_sys.meta_path.remove(probe)
+        except BaseException:
+            pass
+    else:
+        probe = __DshMissingWheelProbe()
+    __dsh_sys.meta_path.append(probe)
+
+def __dsh_module_is_so(module):
+    try:
+        filename = getattr(module, '__file__', None)
+    except BaseException:
+        return False
+    if not isinstance(filename, str):
+        return False
+    base = __dsh_os.path.basename(filename).lower()
+    return base.endswith('.so') or '.so.' in base
+
+def __dsh_pkg_is_pure(caller_pkg):
+    if not caller_pkg or caller_pkg == '__main__':
+        return False
+    if caller_pkg in __dsh_sys.builtin_module_names:
+        return False
+    found = False
+    for name, module in list(__dsh_sys.modules.items()):
+        if module is None:
+            continue
+        if name == caller_pkg or name.startswith(caller_pkg + '.'):
+            found = True
+            if __dsh_module_is_so(module):
+                return False
+    return found
+
+def __dsh_collect_probe_report():
+    persisted = set()
+    for caller_pkg, misses in list(__dsh_optional_probes.items()):
+        try:
+            if not __dsh_pkg_is_pure(caller_pkg):
+                continue
+            if not any(name == caller_pkg or name.startswith(caller_pkg + '.') for name in __dsh_sys.modules):
+                continue
+            for import_name in misses:
+                if import_name in __dsh_loaded_imports:
+                    continue
+                if import_name in __dsh_sys.modules:
+                    continue
+                persisted.add(import_name)
+        except BaseException:
+            pass
+    return __dsh_json.dumps({
+        'userMissed': sorted(__dsh_user_missed),
+        'libMissed': sorted(__dsh_lib_missed),
+        'persistedOptional': sorted(persisted),
+        'loadedImports': sorted(__dsh_loaded_imports),
+        'excType': __dsh_exc_type,
+        'excMsg': __dsh_exc_msg,
+    })
+
+def __dsh_reload_mixed_callers(caller_pkg):
+    names = set()
+    for full_name in __dsh_optional_probe_modules.get(caller_pkg, set()):
+        full = str(full_name)
+        if full.startswith(caller_pkg + '.'):
+            names.add(full)
+        parts = full.split('.')
+        for index in range(len(parts) - 1, 0, -1):
+            prefix = '.'.join(parts[:index])
+            if prefix != caller_pkg and prefix.startswith(caller_pkg + '.'):
+                names.add(prefix)
+    for name in sorted(names, key=lambda item: (-item.count('.'), item)):
+        module = __dsh_sys.modules.get(name)
+        if module is None or __dsh_module_is_so(module):
+            continue
+        try:
+            __dsh_importlib.reload(module)
+        except BaseException:
+            pass
+
+def __dsh_evict_pure_python_callers(loaded_imports_json):
+    global __dsh_optional_probes
+    imported = set(__dsh_json.loads(loaded_imports_json))
+    callers = set()
+    for caller_pkg, misses in list(__dsh_optional_probes.items()):
+        if misses & imported:
+            callers.add(caller_pkg)
+    for missed, pkgs in list(__dsh_run_lib_callers.items()):
+        if missed in imported:
+            for pkg in pkgs:
+                callers.add(pkg)
+    evicted = []
+    for caller_pkg in sorted(callers):
+        if not caller_pkg or caller_pkg == '__main__':
+            continue
+        if not __dsh_pkg_is_pure(caller_pkg):
+            __dsh_reload_mixed_callers(caller_pkg)
+            if caller_pkg in __dsh_optional_probes:
+                __dsh_optional_probes[caller_pkg] = {m for m in __dsh_optional_probes[caller_pkg] if m not in imported}
+            continue
+        module_names = [name for name in list(__dsh_sys.modules.keys())
+                        if name == caller_pkg or name.startswith(caller_pkg + '.')]
+        for name in module_names:
+            __dsh_sys.modules.pop(name, None)
+        if module_names:
+            evicted.append(caller_pkg)
+        if caller_pkg in __dsh_optional_probes:
+            __dsh_optional_probes[caller_pkg] = {m for m in __dsh_optional_probes[caller_pkg] if m not in imported}
+    __dsh_importlib.invalidate_caches()
+    return __dsh_json.dumps(evicted)
+
+__dsh_install_missing_probe()
+`
+
 const WORKER_SOURCE = String.raw`'use strict';
 const PYTHON_RUNNER = __PYTHON_RUNNER_JSON__;
 const PYTHON_PREFLIGHT = __PYTHON_PREFLIGHT_JSON__;
+const PYTHON_PROBE = __PYTHON_PROBE_JSON__;
 let pyodide = null;
 let pythonVersion = '';
 let stdout = '';
@@ -170,8 +474,80 @@ let wheelFetchAllowed = false;
 const pendingWheelBytes = new Map();
 let lockPackages = null;
 let importToPkg = new Map();
+let importToPkgObject = {};
 let wheelReqSeq = 0;
 const pendingWheelWaiters = new Map();
+
+
+const MAX_REPLAYS = 2;
+const MISSING_DEPENDENCY_EXCEPTIONS = ['ModuleNotFoundError', 'ImportError', 'CompressionError', 'FeatureNotFound'];
+
+function uniqueReplayNames(values) {
+  const out = [];
+  const seen = new Set();
+  if (!Array.isArray(values)) return out;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (typeof value !== 'string' || value === '' || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+function replayCandidateTerms(candidate, packageByImport) {
+  const terms = new Set();
+  function add(value) {
+    if (!value) return;
+    terms.add(value);
+    terms.add(value.replace(/_/g, '-'));
+    terms.add(value.replace(/-/g, '_'));
+  }
+  add(candidate);
+  const pkg = packageByImport && packageByImport[candidate];
+  if (typeof pkg === 'string') add(pkg);
+  if (candidate === 'python_calamine' || candidate === 'python-calamine') terms.add('calamine');
+  if (candidate.indexOf('python_') === 0 && candidate.length > 7) terms.add(candidate.slice(7));
+  return Array.from(terms);
+}
+
+function replayMessageMentionsTerm(message, term) {
+  if (!message || !term) return false;
+  const escaped = term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+  return new RegExp('(?:^|[^A-Za-z0-9_])' + escaped + '(?:$|[^A-Za-z0-9_])', 'i').test(message);
+}
+
+function classifyPyodideReplay(state) {
+  const loaded = new Set(Array.isArray(state.loadedImports) ? state.loadedImports : []);
+  const userMissed = uniqueReplayNames(state.userMissed).filter(function (name) { return !loaded.has(name); });
+  if (userMissed.length > 0) return { targets: userMissed, rule: 'user' };
+  const exitCode = Number.isFinite(state.exitCode) ? state.exitCode : 1;
+  if (exitCode === 0) return { targets: [], rule: 'none' };
+  const excType = typeof state.excType === 'string' ? state.excType : '';
+  if (excType === '') return { targets: [], rule: 'none' };
+  const libMissed = uniqueReplayNames(state.libMissed).filter(function (name) { return !loaded.has(name); });
+  const persisted = uniqueReplayNames(state.persistedOptional).filter(function (name) { return !loaded.has(name); });
+  const candidates = uniqueReplayNames(libMissed.concat(persisted));
+  const excMsg = typeof state.excMsg === 'string' ? state.excMsg : '';
+  if (candidates.length > 0 && excMsg !== '') {
+    const matched = candidates.filter(function (candidate) {
+      const terms = replayCandidateTerms(candidate, state.packageByImport);
+      for (let i = 0; i < terms.length; i++) {
+        if (replayMessageMentionsTerm(excMsg, terms[i])) return true;
+      }
+      return false;
+    });
+    if (matched.length > 0) return { targets: matched, rule: 'library' };
+  }
+  if (MISSING_DEPENDENCY_EXCEPTIONS.indexOf(excType) !== -1 && libMissed.length > 0) {
+    return { targets: libMissed, rule: 'library' };
+  }
+  return { targets: [], rule: 'none' };
+}
+
+function decidePyodideReplay(state) {
+  return classifyPyodideReplay(state).targets;
+}
 
 function post(message) { self.postMessage(message); }
 function errorMessage(error) { return error && error.message ? error.message : String(error); }
@@ -284,6 +660,8 @@ async function initialize(assets) {
       if (!importToPkg.has(imports[i])) importToPkg.set(imports[i], pkgName);
     }
   });
+  importToPkgObject = {};
+  importToPkg.forEach(function (pkgName, importName) { importToPkgObject[importName] = pkgName; });
   const nativeInstantiateStreaming = typeof WebAssembly !== 'undefined' && typeof WebAssembly.instantiateStreaming === 'function'
     ? WebAssembly.instantiateStreaming.bind(WebAssembly)
     : null;
@@ -347,6 +725,13 @@ async function initialize(assets) {
   pythonVersion = String(pyodide.runPython("import sys; sys.version.split()[0]"));
   pyodide.runPython("import sys as __dsh_sys\n__dsh_base_sys_path = list(__dsh_sys.path)");
   pyodide.runPython(PYTHON_PREFLIGHT);
+  pyodide.globals.set('__dsh_known_imports_json', JSON.stringify(Array.from(importToPkg.keys())));
+  try {
+    pyodide.runPython(PYTHON_PROBE);
+  } finally {
+    try { pyodide.globals.delete('__dsh_known_imports_json'); } catch (e) {}
+  }
+  syncLoadedImports();
 }
 
 function linkTmpToDsh(FS) {
@@ -628,6 +1013,73 @@ function requestWheelFiles(files) {
   });
 }
 
+
+function syncLoadedImports() {
+  if (!pyodide || !lockPackages) return;
+  const loaded = new Set();
+  const loadedPackages = pyodide.loadedPackages || {};
+  const names = Object.keys(lockPackages);
+  for (let i = 0; i < names.length; i++) {
+    const pkg = names[i];
+    if (!Object.prototype.hasOwnProperty.call(loadedPackages, pkg)) continue;
+    const entry = lockPackages[pkg] || {};
+    const imports = Array.isArray(entry.imports) ? entry.imports : [];
+    for (let j = 0; j < imports.length; j++) loaded.add(imports[j]);
+  }
+  pyodide.globals.set('__dsh_loaded_imports_json', JSON.stringify(Array.from(loaded)));
+  try {
+    pyodide.runPython("import json as __dsh_probe_json\n__dsh_loaded_imports = set(__dsh_probe_json.loads(__dsh_loaded_imports_json))");
+  } finally {
+    try { pyodide.globals.delete('__dsh_loaded_imports_json'); } catch (e) {}
+  }
+}
+
+function readProbeReport() {
+  const empty = { userMissed: [], libMissed: [], persistedOptional: [], loadedImports: [], excType: '', excMsg: '' };
+  try {
+    const raw = pyodide.runPython('__dsh_collect_probe_report()');
+    const parsed = JSON.parse(String(raw));
+    function strings(value) {
+      return Array.isArray(value) ? value.filter(function (item) { return typeof item === 'string'; }) : [];
+    }
+    return {
+      userMissed: strings(parsed && parsed.userMissed),
+      libMissed: strings(parsed && parsed.libMissed),
+      persistedOptional: strings(parsed && parsed.persistedOptional),
+      loadedImports: strings(parsed && parsed.loadedImports),
+      excType: parsed && typeof parsed.excType === 'string' ? parsed.excType : '',
+      excMsg: parsed && typeof parsed.excMsg === 'string' ? parsed.excMsg : '',
+    };
+  } catch (e) {
+    return empty;
+  }
+}
+
+function importsForPackages(packages) {
+  const imports = [];
+  const seen = new Set();
+  for (let i = 0; i < packages.length; i++) {
+    const entry = lockPackages[packages[i]];
+    const list = entry && Array.isArray(entry.imports) ? entry.imports : [];
+    for (let j = 0; j < list.length; j++) {
+      if (!seen.has(list[j])) {
+        seen.add(list[j]);
+        imports.push(list[j]);
+      }
+    }
+  }
+  return imports;
+}
+
+function evictPurePythonCallers(loadedImports) {
+  pyodide.globals.set('__dsh_evict_imports_json', JSON.stringify(loadedImports));
+  try {
+    pyodide.runPython('__dsh_evict_pure_python_callers(__dsh_evict_imports_json)');
+  } finally {
+    try { pyodide.globals.delete('__dsh_evict_imports_json'); } catch (e) {}
+  }
+}
+
 async function loadNeededPackages(needed) {
   const files = [];
   for (let i = 0; i < needed.length; i++) {
@@ -664,38 +1116,34 @@ async function loadNeededPackages(needed) {
     wheelFetchAllowed = false;
     pendingWheelBytes.clear();
   }
+  syncLoadedImports();
 }
 
 async function preflightPackages(action, task) {
   const collected = collectPreflightSources(action, task);
   if (collected.sources.length === 0) return;
   const imports = scanPreflightImports(collected.sources);
-  if (imports.indexOf('bs4') !== -1 && /['"](?:lxml|xml)['"]/u.test(collected.joined)) {
-    imports.push('lxml');
-  }
   const needed = resolveNeededPackages(imports);
   if (needed.length > 0) await loadNeededPackages(needed);
 }
 
 async function runTask(task) {
   if (typeof WebAssembly === 'undefined') throw new Error(__PYODIDE_WASM_UNAVAILABLE_JSON__);
-  stdout = '';
-  stderr = '';
-  stdoutDecoder = new TextDecoder();
-  stderrDecoder = new TextDecoder();
-  stdinBytes = new Uint8Array(0);
-  stdinOffset = 0;
   if (pyodide === null) throw new Error('Pyodide is not initialized');
   const action = parsePythonArgs(task.argv || ['python3']);
   const programStdin = action.kind === 'stdin' ? '' : String(task.stdin || '');
   stdinBytes = new TextEncoder().encode(programStdin);
   stdinOffset = 0;
-  const ctx = resetWorkspace(task);
+  stdout = '';
+  stderr = '';
+  stdoutDecoder = new TextDecoder();
+  stderrDecoder = new TextDecoder();
   try {
     await preflightPackages(action, task);
   } catch (error) {
     stderr += 'python3: ' + errorMessage(error) + '\n';
-    const failedDiff = diffWorkspace(ctx, task);
+    const failedCtx = resetWorkspace(task);
+    const failedDiff = diffWorkspace(failedCtx, task);
     post({
       t: 'dsh-web:pyodide-done',
       id: task.id,
@@ -707,46 +1155,73 @@ async function runTask(task) {
     });
     return;
   }
-  const spec = {
-    kind: action.kind,
-    pyArgs: action.pyArgs || [],
-    argv: task.argv || ['python3'],
-  };
-  if (action.kind === 'code') spec.code = action.code;
-  if (action.kind === 'script') spec.script = action.script;
-  if (action.kind === 'module') spec.module = action.module;
-  if (action.kind === 'stdin') spec.source = String(task.stdin || '');
-  if (action.kind === 'error') spec.message = action.message;
-  pyodide.globals.set('__dsh_spec_json', JSON.stringify(spec));
-  pyodide.globals.set('__dsh_env_json', JSON.stringify(task.env || {}));
-  pyodide.globals.set('__dsh_cwd', String(task.cwd || '/dsh'));
-  pyodide.globals.set('__dsh_version', pythonVersion);
-  let exitCode = 1;
-  try {
-    await pyodide.runPythonAsync(PYTHON_RUNNER);
-    const raw = pyodide.globals.get('__dsh_exit_code');
-    exitCode = typeof raw === 'number' ? raw : Number(raw);
-    if (!Number.isFinite(exitCode)) exitCode = 1;
-    try { pyodide.globals.delete('__dsh_exit_code'); } catch (e) {}
-  } catch (error) {
-    stderr += errorMessage(error) + '\n';
-    exitCode = 1;
-  } finally {
-    stdout += stdoutDecoder.decode();
-    stderr += stderrDecoder.decode();
+  for (let attempt = 0; attempt <= MAX_REPLAYS; attempt += 1) {
+    stdout = '';
+    stderr = '';
+    stdoutDecoder = new TextDecoder();
+    stderrDecoder = new TextDecoder();
+    stdinOffset = 0;
+    const ctx = resetWorkspace(task);
+    const spec = {
+      kind: action.kind,
+      pyArgs: action.pyArgs || [],
+      argv: task.argv || ['python3'],
+    };
+    if (action.kind === 'code') spec.code = action.code;
+    if (action.kind === 'script') spec.script = action.script;
+    if (action.kind === 'module') spec.module = action.module;
+    if (action.kind === 'stdin') spec.source = String(task.stdin || '');
+    if (action.kind === 'error') spec.message = action.message;
+    pyodide.globals.set('__dsh_spec_json', JSON.stringify(spec));
+    pyodide.globals.set('__dsh_env_json', JSON.stringify(task.env || {}));
+    pyodide.globals.set('__dsh_cwd', String(task.cwd || '/dsh'));
+    pyodide.globals.set('__dsh_version', pythonVersion);
+    let exitCode = 1;
+    try {
+      await pyodide.runPythonAsync(PYTHON_RUNNER);
+      const raw = pyodide.globals.get('__dsh_exit_code');
+      exitCode = typeof raw === 'number' ? raw : Number(raw);
+      if (!Number.isFinite(exitCode)) exitCode = 1;
+      try { pyodide.globals.delete('__dsh_exit_code'); } catch (e) {}
+    } catch (error) {
+      stderr += errorMessage(error) + '\n';
+      exitCode = 1;
+    } finally {
+      stdout += stdoutDecoder.decode();
+      stderr += stderrDecoder.decode();
+    }
+    const report = readProbeReport();
+    const decision = classifyPyodideReplay({
+      exitCode: exitCode,
+      excType: report.excType,
+      excMsg: report.excMsg,
+      userMissed: report.userMissed,
+      libMissed: report.libMissed,
+      persistedOptional: report.persistedOptional,
+      loadedImports: report.loadedImports,
+      packageByImport: importToPkgObject,
+    });
+    const needed = resolveNeededPackages(decision.targets);
+    if (needed.length === 0 || attempt >= MAX_REPLAYS) {
+      const diff = diffWorkspace(ctx, task);
+      post({
+        t: 'dsh-web:pyodide-done',
+        id: task.id,
+        exitCode: exitCode,
+        stdout: stdout,
+        stderr: stderr,
+        changes: diff.changes,
+        blockedPaths: diff.blockedPaths,
+      });
+      return;
+    }
+    const loadedImports = importsForPackages(needed);
+    await loadNeededPackages(needed);
+    if (decision.rule === 'library') {
+      evictPurePythonCallers(loadedImports);
+    }
   }
-  const diff = diffWorkspace(ctx, task);
-  post({
-    t: 'dsh-web:pyodide-done',
-    id: task.id,
-    exitCode: exitCode,
-    stdout: stdout,
-    stderr: stderr,
-    changes: diff.changes,
-    blockedPaths: diff.blockedPaths,
-  });
 }
-
 self.onmessage = function (event) {
   const message = event.data;
   if (!message || typeof message !== 'object') return;
@@ -786,5 +1261,6 @@ export function buildPyodideWorkerSource(): string {
   return WORKER_SOURCE
     .split('__PYTHON_RUNNER_JSON__').join(JSON.stringify(PYTHON_RUNNER))
     .split('__PYTHON_PREFLIGHT_JSON__').join(JSON.stringify(PYTHON_PREFLIGHT))
+    .split('__PYTHON_PROBE_JSON__').join(JSON.stringify(PYTHON_PROBE))
     .split('__PYODIDE_WASM_UNAVAILABLE_JSON__').join(JSON.stringify(PYODIDE_WASM_UNAVAILABLE_MESSAGE))
 }

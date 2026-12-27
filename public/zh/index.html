@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent</title>
-    <meta name="description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：无需安装 Node.js、无需注册登录，支持 OPFS 持久化工作区、Python 3.13 双层沙盒、BYOK 密钥隔离与远端 MCP。" />
+    <meta name="description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="canonical" href="https://miuagent.com/zh" />
     <link rel="alternate" hreflang="en" href="https://miuagent.com/" />
@@ -15,14 +15,14 @@
     <meta property="og:locale" content="zh_CN" />
     <meta property="og:url" content="https://miuagent.com/zh" />
     <meta property="og:title" content="DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent" />
-    <meta property="og:description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：无需安装 Node.js、无需注册登录，支持 OPFS 持久化工作区、Python 3.13 双层沙盒、BYOK 密钥隔离与远端 MCP。" />
+    <meta property="og:description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。" />
     <meta property="og:image" content="https://miuagent.com/og-card.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="miuAgent 浏览器本地 DeepSeek Harness 工作台" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent" />
-    <meta name="twitter:description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：无需安装 Node.js、无需注册登录，支持 OPFS 持久化工作区、Python 3.13 双层沙盒、BYOK 密钥隔离与远端 MCP。" />
+    <meta name="twitter:description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。" />
     <meta name="twitter:image" content="https://miuagent.com/og-card.png" />
     <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
@@ -60,7 +60,9 @@
         <ul class="pills" aria-label="核心能力">
           <li>免安装免登录</li>
           <li>OPFS 本地持久化</li>
-          <li>Python 3.13 沙盒</li>
+          <li>Bash Shell 与交互终端</li>
+          <li>59 包 Python 3.13</li>
+          <li>PDF 渲染</li>
           <li>BYOK 密钥保险库</li>
         </ul>
       </section>
@@ -106,10 +108,22 @@
                 <td>保存在远程服务器</td>
               </tr>
               <tr>
-                <td>Python 与 Shell</td>
-                <td>双层沙盒 Pyodide 3.13 + Worker Shell</td>
-                <td>原生系统 Python 与 Shell</td>
+                <td>Bash 与终端</td>
+                <td>完整 Bash Shell（just-bash）+ 右侧栏交互式终端</td>
+                <td>原生系统 Shell</td>
+                <td>远程 SSH Shell</td>
+              </tr>
+              <tr>
+                <td>Python</td>
+                <td>双层沙盒 Python 3.13，59 个离线 wheel 按需加载</td>
+                <td>原生系统 Python</td>
                 <td>远程容器或系统</td>
+              </tr>
+              <tr>
+                <td>PDF 渲染</td>
+                <td>浏览器原生 PDF.js（虚拟 <code>pdfinfo</code> / <code>pdftoppm</code>，多页、CJK）</td>
+                <td>原生 Poppler</td>
+                <td>远端 Poppler / 工具</td>
               </tr>
               <tr>
                 <td>本地目录挂载（<code>/dsh/local</code>）</td>
@@ -142,7 +156,15 @@
           </article>
           <article class="card">
             <h3>Python 3.13 双层沙盒</h3>
-            <p>Pyodide 运行在严格 <code>sandbox="allow-scripts"</code> iframe 内的 WASM Worker 中，具备 Landlock 风格路径授权、配额限制与断网隔离。</p>
+            <p>Pyodide 运行在严格 <code>sandbox="allow-scripts"</code> iframe 内的 WASM Worker 中，具备 Landlock 风格路径授权、配额限制与断网隔离。59 个锁定离线 wheel（numpy、pandas、scipy、PyMuPDF、openpyxl、python-docx…）同源 SHA-256 校验，按需懒加载。</p>
+          </article>
+          <article class="card">
+            <h3>完整 Bash Shell 与交互式终端</h3>
+            <p>懒加载 shell Worker 内置 <code>just-bash</code>（heredoc、循环、<code>awk</code>/<code>jq</code>/<code>sed</code>/<code>find</code>/<code>xargs</code>/<code>gzip</code>），并启用右侧栏 xterm.js 交互终端，共享同一 VFS、OPFS 与挂载目录。</p>
+          </article>
+          <article class="card">
+            <h3>浏览器原生 PDF 渲染</h3>
+            <p>多页与 CJK PDF 通过同源懒加载 PDF.js、虚拟 <code>pdfinfo</code> / <code>pdftoppm</code> 命令直接渲染——无外部 CDN、无原生 Poppler 二进制、首屏零字节。</p>
           </article>
           <article class="card">
             <h3>不含密钥的本地备份</h3>
@@ -183,7 +205,7 @@
           </div>
           <div class="faq-item">
             <h3>支持哪些浏览器和设备？</h3>
-            <p>桌面端 Chromium、Safari / iOS / iPadOS（WebKit）以及 Firefox 均可运行会话、OPFS 工作区、Worker Shell 与 Python 3.13 沙盒。直接挂载宿主机目录（<code>/dsh/local</code>）依赖 <code>showDirectoryPicker()</code>，目前仅桌面 Chrome/Edge 支持；移动端可使用 OPFS 工作区、上传附件与 <code>.tar.gz</code> 备份导入导出。</p>
+            <p>桌面端 Chromium、Safari / iOS / iPadOS（WebKit）以及 Firefox 均可运行会话、OPFS 工作区、Bash Shell 与交互终端、59 包 Python 3.13 沙盒与浏览器原生 PDF 渲染。直接挂载宿主机目录（<code>/dsh/local</code>）依赖 <code>showDirectoryPicker()</code>，目前仅桌面 Chrome/Edge 支持；移动端可使用 OPFS 工作区、上传附件与 <code>.tar.gz</code> 备份导入导出。</p>
           </div>
           <div class="faq-item">
             <h3>什么时候需要伴生扩展？</h3>

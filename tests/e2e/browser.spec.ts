@@ -1875,8 +1875,8 @@ test('16. Settings Data management exports and restores a local full backup whil
   }
 })
 
-test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero stdlib network, and fetch lock', async ({ browser }) => {
-  test.setTimeout(300_000)
+test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/dynamic replay, zero false downloads, and fetch lock', async ({ browser }) => {
+  test.setTimeout(420_000)
   const wheelContext = await browser.newContext()
   const wheelPage = await wheelContext.newPage()
   const errors: string[] = []
@@ -1896,6 +1896,7 @@ test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero std
       entry.cacheControl = response.headers()['cache-control']
     }
   })
+  const requestedWheel = (needle: string): boolean => wheelRequests.some(item => item.url.includes(needle))
   try {
     await bootAutoWorkspace(wheelPage)
     expect(wheelRequests).toHaveLength(0)
@@ -1905,14 +1906,36 @@ test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero std
     expect(stdlibText).toMatch(/Bash result:\s*2\b/u)
     expect(wheelRequests).toHaveLength(0)
 
+    // Cold-start dynamic probe: no static import of lzma/sqlite3; replay resets
+    // stdout so the final result contains only the successful attempt.
+    const dynamicText = await runPythonSource(wheelPage, [
+      "for m in ['lzma', 'sqlite3']:",
+      '    __import__(m)',
+      "    print('OK ' + m)",
+    ].join('\n'), 'OK sqlite3')
+    expect(dynamicText).toContain('OK lzma')
+    expect(dynamicText).toContain('OK sqlite3')
+    expect(dynamicText).not.toContain('ModuleNotFoundError')
+    expect(dynamicText).not.toContain('Traceback')
+    expect(dynamicText.match(/OK lzma/g)).toHaveLength(1)
+    await expect.poll(() => requestedWheel('lzma-1.0.0')).toBe(true)
+    await expect.poll(() => requestedWheel('sqlite3-1.0.0')).toBe(true)
+
     const tzText = await runPythonSource(wheelPage, [
       'from zoneinfo import ZoneInfo',
       'from datetime import datetime',
       "print(datetime(2026, 1, 15, 12, tzinfo=ZoneInfo('America/New_York')).strftime('%Z'))",
     ].join('\n'), 'EST')
     expect(tzText).toContain('EST')
-    await expect.poll(() => wheelRequests.length).toBe(1)
-    expect(wheelRequests[0]?.url).toContain('tzdata-2025.3-py2.py3-none-any.whl')
+    await expect.poll(() => requestedWheel('tzdata-2025.3-py2.py3-none-any.whl')).toBe(true)
+
+    // Unrun probe scripts in the workspace must not cause false-positive wheel downloads.
+    await sendMessage(wheelPage, "run bash: printf \"import importlib\\nimportlib.import_module('pymupdf')\\n\" > unused_probe.py; echo UNUSED_PROBE_WRITTEN")
+    await expect(wheelPage.getByText('Bash result:', { exact: false }).last())
+      .toContainText('UNUSED_PROBE_WRITTEN', { timeout: 60_000 })
+    const cleanText = await runPythonSource(wheelPage, "print('CLEAN')", /Bash result:\s*CLEAN/u)
+    expect(cleanText).toContain('CLEAN')
+    expect(requestedWheel('pymupdf')).toBe(false)
 
     const sqliteBs4Text = await runPythonSource(wheelPage, [
       'import sqlite3',
@@ -1932,6 +1955,29 @@ test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero std
     expect(afterBs4.some(url => url.includes('typing_extensions-4.15.0'))).toBe(true)
     expect(afterBs4.some(url => url.includes('lxml-6.0.2'))).toBe(false)
 
+    // Same resident Worker: the second bs4 run requests lxml, safely reloads
+    // the pure-Python bs4 modules, and replays cleanly.
+    const bs4Lxml = await runPythonSource(wheelPage, [
+      'from bs4 import BeautifulSoup',
+      "print(BeautifulSoup('<p>lxml-ok</p>', 'lxml').p.text)",
+    ].join('\n'), 'lxml-ok')
+    expect(bs4Lxml).toContain('lxml-ok')
+    expect(bs4Lxml).not.toContain('Traceback')
+    expect(bs4Lxml).not.toContain('FeatureNotFound')
+    await expect.poll(() => requestedWheel('lxml-6.0.2')).toBe(true)
+
+    // Zero false-positive heavy downloads from ordinary pandas scripts.
+    const pandasPlain = await runPythonSource(wheelPage, [
+      'import pandas as pd',
+      "print(pd.DataFrame({'a': [1]}).shape)",
+    ].join('\n'), '(1, 1)')
+    expect(pandasPlain).toContain('(1, 1)')
+    expect(requestedWheel('pyarrow')).toBe(false)
+    await sendMessage(wheelPage, 'run bash: python3 -c "import pandas as pd; 1/0"')
+    const zeroDivReply = wheelPage.getByText('Bash result:', { exact: false }).last()
+    await expect(zeroDivReply).toContainText('ZeroDivisionError', { timeout: 120_000 })
+    expect(requestedWheel('pyarrow')).toBe(false)
+
     const pandasText = await runPythonSource(wheelPage, [
       'import pandas as pd',
       "df = pd.DataFrame({'a': [1, 2]})",
@@ -1943,13 +1989,57 @@ test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero std
     expect(pandasText).toContain('3')
     expect(pandasText).toContain('America/New_York')
 
+    // Implicit runtime import: pandas requests pyarrow on the first parquet use.
+    const parquetText = await runPythonSource(wheelPage, [
+      'import pandas as pd',
+      "df = pd.DataFrame({'a': [1, 2], 'b': ['x', 'y']})",
+      "df.to_parquet('/tmp/e2e-parquet.parquet')",
+      "back = pd.read_parquet('/tmp/e2e-parquet.parquet')",
+      "print('PARQUET_OK', int(back['a'].sum()), list(back['b']))",
+    ].join('\n'), 'PARQUET_OK 3')
+    expect(parquetText).toContain("['x', 'y']")
+    expect(parquetText).not.toContain('ImportError')
+    expect(parquetText).not.toContain('Traceback')
+    await expect.poll(() => requestedWheel('pyarrow-22.0.0')).toBe(true)
+
+    // Seaborn barplot does not pull scipy; kdeplot cumulative triggers scipy,
+    // pure-Python seaborn reload, and a clean replay with a non-empty PNG.
+    const seabornBar = await runPythonSource(wheelPage, [
+      'import matplotlib',
+      "matplotlib.use('Agg')",
+      'import matplotlib.pyplot as plt',
+      'import pandas as pd',
+      'import seaborn as sns',
+      "sns.barplot(data=pd.DataFrame({'x': ['a', 'b'], 'y': [1, 2]}), x='x', y='y')",
+      "plt.savefig('seaborn-bar.png')",
+      "print('SEABORN_BAR_OK')",
+    ].join('\n'), 'SEABORN_BAR_OK')
+    expect(seabornBar).toContain('SEABORN_BAR_OK')
+    expect(requestedWheel('scipy-1.14.1')).toBe(false)
+
+    const seabornKde = await runPythonSource(wheelPage, [
+      'import matplotlib',
+      "matplotlib.use('Agg')",
+      'import matplotlib.pyplot as plt',
+      'import numpy as np',
+      'import seaborn as sns',
+      'sns.kdeplot(data=np.linspace(0, 1, 20), cumulative=True)',
+      "plt.savefig('seaborn-kde.png')",
+      'import os',
+      "print('SEABORN_KDE_BYTES', os.path.getsize('seaborn-kde.png') > 0)",
+    ].join('\n'), 'SEABORN_KDE_BYTES True')
+    expect(seabornKde).toContain('SEABORN_KDE_BYTES True')
+    expect(seabornKde).not.toContain('RuntimeError')
+    expect(seabornKde).not.toContain('Traceback')
+    await expect.poll(() => requestedWheel('scipy-1.14.1')).toBe(true)
+
     const plotText = await runPythonSource(wheelPage, [
       'import matplotlib',
       "matplotlib.use('Agg')",
       'import matplotlib.pyplot as plt',
       'plt.plot([1, 2], [3, 4])',
       "plt.savefig('chart.png')",
-      "import os",
+      'import os',
       "dirty = [os.path.join(r, f) for r, _d, fs in os.walk('/dsh/tmp') for f in fs if 'matplotlib' in f or 'fontlist' in f]",
       "print('TMP_DIRTY', dirty)",
       "print('CHART_OK')",
@@ -1992,6 +2082,96 @@ test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero std
     expect(miscText).toContain('JINJA_OK')
     expect(miscText).toContain('MD_OK')
 
+    // Implicit stdlib dependency: tarfile uses xz without importing lzma in user code.
+    const tarXz = await runPythonSource(wheelPage, [
+      'import tarfile, io',
+      "payload = b'TARXZ_OK'",
+      "with tarfile.open('/tmp/e2e-tar.tar.xz', 'w:xz') as tf:",
+      "    info = tarfile.TarInfo('a.txt')",
+      '    info.size = len(payload)',
+      '    tf.addfile(info, io.BytesIO(payload))',
+      "with tarfile.open('/tmp/e2e-tar.tar.xz', 'r:xz') as tf:",
+      "    print('TARXZ_OK', tf.extractfile('a.txt').read().decode())",
+    ].join('\n'), 'TARXZ_OK TARXZ_OK')
+    expect(tarXz).toContain('TARXZ_OK TARXZ_OK')
+    expect(tarXz).not.toContain('Traceback')
+
+    // Scientific stack: scipy, scikit-learn, statsmodels, sympy, networkx.
+    const scienceText = await runPythonSource(wheelPage, [
+      'import numpy as np',
+      'from scipy import stats',
+      "print('SCIPY_OK', bool(stats.ttest_ind([1, 2, 3], [2, 3, 4]).pvalue > 0))",
+      'from sklearn.linear_model import LinearRegression',
+      'lr = LinearRegression().fit(np.array([[0.0], [1.0], [2.0]]), np.array([0.0, 2.0, 4.0]))',
+      "print('SKLEARN_OK', round(float(lr.predict([[3.0]])[0]), 3))",
+      'import statsmodels.api as sm',
+      "fit = sm.OLS(np.array([0.0, 2.0, 4.0]), sm.add_constant(np.array([0.0, 1.0, 2.0]))).fit()",
+      "print('STATSMODELS_OK', round(float(fit.params[1]), 3))",
+      'import sympy as sp',
+      "x = sp.symbols('x')",
+      "print('SYMPY_OK', sp.diff(x**3, x))",
+      'import networkx as nx',
+      "print('NETWORKX_OK', nx.shortest_path(nx.path_graph(4), 0, 3))",
+    ].join('\n'), 'NETWORKX_OK [0, 1, 2, 3]')
+    expect(scienceText).toContain('SCIPY_OK True')
+    expect(scienceText).toContain('SKLEARN_OK 6.0')
+    expect(scienceText).toContain('STATSMODELS_OK 2.0')
+    expect(scienceText).toContain('SYMPY_OK 3*x**2')
+    expect(scienceText).toContain('NETWORKX_OK [0, 1, 2, 3]')
+    expect(scienceText).not.toContain('Traceback')
+
+    // PDF generation/extraction: reportlab + PyMuPDF (fitz) and fpdf2.
+    const pdfToolText = await runPythonSource(wheelPage, [
+      'from reportlab.pdfgen import canvas',
+      "c = canvas.Canvas('/tmp/e2e-rl.pdf')",
+      "c.drawString(72, 720, 'RL_TEXT_MARKER')",
+      'c.save()',
+      'import fitz',
+      "doc = fitz.open('/tmp/e2e-rl.pdf')",
+      "print('PYMUPDF_OK', 'RL_TEXT_MARKER' in doc[0].get_text())",
+      'doc.close()',
+      'from fpdf import FPDF',
+      'pdf = FPDF()',
+      'pdf.add_page()',
+      "pdf.set_font('Helvetica', size=12)",
+      "pdf.cell(40, 10, 'FP_ONE')",
+      "pdf.output('/tmp/e2e-fp.pdf')",
+      'import os',
+      "print('FPDF_OK', os.path.getsize('/tmp/e2e-fp.pdf') > 0)",
+    ].join('\n'), 'FPDF_OK True')
+    expect(pdfToolText).toContain('PYMUPDF_OK True')
+    expect(pdfToolText).toContain('FPDF_OK True')
+    expect(pdfToolText).not.toContain('Traceback')
+
+    // Pydantic, orjson, msgpack, regex, tqdm, and python-calamine.
+    const extraText = await runPythonSource(wheelPage, [
+      'from pydantic import BaseModel',
+      'class M(BaseModel):',
+      '    a: int',
+      "print('PYDANTIC_OK', M(a=7).model_dump_json())",
+      'import orjson',
+      "print('ORJSON_OK', orjson.loads(orjson.dumps({'ok': 1}))['ok'])",
+      'import msgpack',
+      "print('MSGPACK_OK', msgpack.unpackb(msgpack.packb({'x': 2}), raw=False)['x'])",
+      'import regex',
+      "print('REGEX_OK', bool(regex.match(r'\\p{L}+', 'abc')))",
+      'import tqdm',
+      "print('TQDM_OK', tqdm.__version__)",
+      'import pandas as pd',
+      "pd.DataFrame({'a': [1, 2], 'b': ['x', 'y']}).to_excel('/tmp/e2e-calamine.xlsx', index=False)",
+      'from python_calamine import CalamineWorkbook',
+      "wb = CalamineWorkbook.from_path('/tmp/e2e-calamine.xlsx')",
+      'rows = wb.get_sheet_by_name(wb.sheet_names[0]).to_python()',
+      "print('CALAMINE_OK', rows[0][:2])",
+    ].join('\n'), 'CALAMINE_OK')
+    expect(extraText).toContain('PYDANTIC_OK {"a":7}')
+    expect(extraText).toContain('ORJSON_OK 1')
+    expect(extraText).toContain('MSGPACK_OK 2')
+    expect(extraText).toContain('REGEX_OK True')
+    expect(extraText).toContain('TQDM_OK')
+    expect(extraText).toContain('CALAMINE_OK')
+    expect(extraText).not.toContain('Traceback')
+
     const fetchText = await runPythonSource(wheelPage, [
       'import js',
       'try:',
@@ -2002,8 +2182,10 @@ test('17. Pyodide offline on-demand wheel loading verifies 32 packages, zero std
     ].join('\n'), 'FETCH_BLOCKED')
     expect(fetchText).toContain('FETCH_BLOCKED')
 
-    await expect.poll(() => wheelRequests.length, { timeout: 30_000 }).toBe(32)
-    const expectedWheels = Object.keys(PYODIDE_WHEELS_INTEGRITY).map(key => `${BASE_URL}/pyodide/${key}`)
+    const expectedWheelFiles = Object.keys(PYODIDE_WHEELS_INTEGRITY)
+    expect(expectedWheelFiles).toHaveLength(59)
+    await expect.poll(() => wheelRequests.length, { timeout: 60_000 }).toBe(59)
+    const expectedWheels = expectedWheelFiles.map(key => `${BASE_URL}/pyodide/${key}`)
     expect(new Set(wheelRequests.map(item => item.url))).toEqual(new Set(expectedWheels))
     for (const request of wheelRequests) {
       expect(request.status, request.url).toBe(200)

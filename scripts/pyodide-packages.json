@@ -403,5 +403,356 @@
     ],
     "depends": [],
     "url": "https://files.pythonhosted.org/packages/90/c6/a60b9c563fac91489ec9c90b325ae2c375716dc84b84702bfad71c35d85a/markdown-3.11.5-py3-none-any.whl"
+  },
+  {
+    "name": "scipy",
+    "version": "1.14.1",
+    "file": "scipy-1.14.1-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "7a60ad5e52acd8d8059f4acc0932d701c3e07723d82e567523dd1a6e0e85ec3e",
+    "package_type": "package",
+    "imports": [
+      "scipy"
+    ],
+    "depends": [
+      "numpy"
+    ]
+  },
+  {
+    "name": "scikit-learn",
+    "version": "1.7.0",
+    "file": "scikit_learn-1.7.0-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "5dd1611a1ee57147a4387e56499bb1def407919ef452efb50beb5229dbe4a3db",
+    "package_type": "package",
+    "imports": [
+      "sklearn"
+    ],
+    "depends": [
+      "scipy",
+      "joblib",
+      "threadpoolctl"
+    ]
+  },
+  {
+    "name": "joblib",
+    "version": "1.4.2",
+    "file": "joblib-1.4.2-py3-none-any.whl",
+    "sha256": "f07902625672ca0d92e979870ff501e4138589ff3b2b734680d07863676f9996",
+    "package_type": "package",
+    "imports": [
+      "joblib"
+    ],
+    "depends": []
+  },
+  {
+    "name": "threadpoolctl",
+    "version": "3.5.0",
+    "file": "threadpoolctl-3.5.0-py3-none-any.whl",
+    "sha256": "0d768335eaa50416503e8e5c2c8a51eb96fc9b1c051f02be30bf694707d9a981",
+    "package_type": "package",
+    "imports": [
+      "threadpoolctl"
+    ],
+    "depends": []
+  },
+  {
+    "name": "statsmodels",
+    "version": "0.14.4",
+    "file": "statsmodels-0.14.4-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "fb5296110bd7c7d02dfc2d714e3d912b1e65df513d6a66f2d508b3229d20f7ad",
+    "package_type": "package",
+    "imports": [
+      "statsmodels"
+    ],
+    "depends": [
+      "numpy",
+      "scipy",
+      "pandas",
+      "patsy",
+      "packaging"
+    ]
+  },
+  {
+    "name": "patsy",
+    "version": "1.0.1",
+    "file": "patsy-1.0.1-py2.py3-none-any.whl",
+    "sha256": "a0eb074f4daf3bd2f5b76ecda440bda80d76e1bf577967bc8d72e6ac14a85057",
+    "package_type": "package",
+    "imports": [
+      "patsy"
+    ],
+    "depends": [
+      "numpy",
+      "six"
+    ]
+  },
+  {
+    "name": "sympy",
+    "version": "1.13.3",
+    "file": "sympy-1.13.3-py3-none-any.whl",
+    "sha256": "87a5b10d3ce6001fe5db3634e73ecfdf1475478bc0dbc114ce5b8c6e7959485f",
+    "package_type": "package",
+    "imports": [
+      "isympy",
+      "sympy"
+    ],
+    "depends": [
+      "mpmath"
+    ]
+  },
+  {
+    "name": "mpmath",
+    "version": "1.3.0",
+    "file": "mpmath-1.3.0-py3-none-any.whl",
+    "sha256": "a6a52e89fcce4f80c3ef7c55dcca5d8c0a5b51a16e4541086b93892877040af6",
+    "package_type": "package",
+    "imports": [
+      "mpmath"
+    ],
+    "depends": []
+  },
+  {
+    "name": "pyarrow",
+    "version": "22.0.0",
+    "file": "pyarrow-22.0.0-cp313-cp313-pyodide_2025_0_wasm32.whl",
+    "sha256": "58f43f84169cde5233d09589a04f7b1323d408662e9f5a88595d93e82bbba268",
+    "package_type": "package",
+    "imports": [
+      "pyarrow"
+    ],
+    "depends": [
+      "numpy",
+      "pandas",
+      "pyodide-unix-timezones"
+    ]
+  },
+  {
+    "name": "pyodide-unix-timezones",
+    "version": "1.0.0",
+    "file": "pyodide_unix_timezones-1.0.0-py3-none-any.whl",
+    "sha256": "bf96710268fcf29067702fe82c9a9da9ac4f0540d2ae3b4c712ffe220b6075b7",
+    "package_type": "package",
+    "imports": [
+      "unix_timezones"
+    ],
+    "depends": []
+  },
+  {
+    "name": "pymupdf",
+    "version": "1.26.3",
+    "file": "pymupdf-1.26.3-cp313-none-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "60eb2b1d1f7ed467e6a5a464cb6932059717be4841f788cc8e10b57e23d0265d",
+    "package_type": "package",
+    "imports": [
+      "pymupdf",
+      "fitz"
+    ],
+    "depends": []
+  },
+  {
+    "name": "python-calamine",
+    "version": "0.5.3",
+    "file": "python_calamine-0.5.3-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "01528c1c90237b5d56d68bab6d27ba0e05ac888317726745bbd621f59eee68de",
+    "package_type": "package",
+    "imports": [
+      "python_calamine"
+    ],
+    "depends": [
+      "packaging"
+    ]
+  },
+  {
+    "name": "pydantic",
+    "version": "2.12.5",
+    "file": "pydantic-2.12.5-py3-none-any.whl",
+    "sha256": "453523330094d7d47780b540c12580e8e743ea34c5aa4205e43577655c39ca23",
+    "package_type": "package",
+    "imports": [
+      "pydantic"
+    ],
+    "depends": [
+      "typing-extensions",
+      "pydantic-core",
+      "annotated-types",
+      "typing-inspection"
+    ]
+  },
+  {
+    "name": "pydantic-core",
+    "version": "2.41.5",
+    "file": "pydantic_core-2.41.5-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "bd76fcb1cc8e93de5c6cb4d0fa0754382d4cbb6d726a1643ce174e1785c40b75",
+    "package_type": "package",
+    "imports": [
+      "pydantic_core"
+    ],
+    "depends": [
+      "typing-extensions"
+    ]
+  },
+  {
+    "name": "annotated-types",
+    "version": "0.7.0",
+    "file": "annotated_types-0.7.0-py3-none-any.whl",
+    "sha256": "6a8e8a10986f2f73bf3aa1e63eb807c845bdf97a0fa436dfda1d4e8a81603fb0",
+    "package_type": "package",
+    "imports": [
+      "annotated_types"
+    ],
+    "depends": []
+  },
+  {
+    "name": "typing-inspection",
+    "version": "0.4.2",
+    "file": "typing_inspection-0.4.2-py3-none-any.whl",
+    "sha256": "a00e8bbec6999ab79272b06aaacbeee737ff3c15cb8785b34fd189d35b0c24e0",
+    "package_type": "package",
+    "imports": [
+      "typing_inspection"
+    ],
+    "depends": []
+  },
+  {
+    "name": "networkx",
+    "version": "3.4.2",
+    "file": "networkx-3.4.2-py3-none-any.whl",
+    "sha256": "27b25a9226b329f00711026e8af0f865c4f193e32fe6c38c38f76542da317d76",
+    "package_type": "package",
+    "imports": [
+      "networkx"
+    ],
+    "depends": [
+      "decorator",
+      "setuptools",
+      "matplotlib",
+      "numpy"
+    ]
+  },
+  {
+    "name": "decorator",
+    "version": "5.2.1",
+    "file": "decorator-5.2.1-py3-none-any.whl",
+    "sha256": "81065b3b127c99fac4de153a1ed398203e3ae35bd5d0e9e9556fbc3fdc266aaf",
+    "package_type": "package",
+    "imports": [
+      "decorator"
+    ],
+    "depends": []
+  },
+  {
+    "name": "setuptools",
+    "version": "76.0.0",
+    "file": "setuptools-76.0.0-py3-none-any.whl",
+    "sha256": "dd243683e935cb91182252a618555082644e5f58b2274f394ddf8eeb237262ad",
+    "package_type": "package",
+    "imports": [
+      "_distutils_hack",
+      "pkg_resources",
+      "setuptools"
+    ],
+    "depends": [
+      "pyparsing"
+    ]
+  },
+  {
+    "name": "charset-normalizer",
+    "version": "3.4.4",
+    "file": "charset_normalizer-3.4.4-py3-none-any.whl",
+    "sha256": "a38bf5c0618356836cbd34e1126ca28248735caca46f3d5218b6463dc1ac34d8",
+    "package_type": "package",
+    "imports": [
+      "charset_normalizer"
+    ],
+    "depends": []
+  },
+  {
+    "name": "regex",
+    "version": "2024.11.6",
+    "file": "regex-2024.11.6-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "bd05caf01bfb89d74aa3db160ebae3ae343a35540c98657f08167ba4c4ce325d",
+    "package_type": "package",
+    "imports": [
+      "regex"
+    ],
+    "depends": []
+  },
+  {
+    "name": "orjson",
+    "version": "3.10.16",
+    "file": "orjson-3.10.16-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "7ca4fbc865d41c417ab1d8252a55d360c850f62ff96d24d33cf2c6b1be6c1665",
+    "package_type": "package",
+    "imports": [
+      "orjson"
+    ],
+    "depends": []
+  },
+  {
+    "name": "tqdm",
+    "version": "4.67.1",
+    "file": "tqdm-4.67.1-py3-none-any.whl",
+    "sha256": "026d5a2b3ddb1d5f9b1ea942fcf8f7ae793777773d35c92ebacd60878c377c1d",
+    "package_type": "package",
+    "imports": [
+      "tqdm"
+    ],
+    "depends": []
+  },
+  {
+    "name": "msgpack",
+    "version": "1.1.2",
+    "file": "msgpack-1.1.2-cp313-cp313-pyemscripten_2025_0_wasm32.whl",
+    "sha256": "fb46762ecb9d4c0a33ea2e2e35b826a93eb308f9c199759654f0c38e2c7b89b9",
+    "package_type": "package",
+    "imports": [
+      "msgpack"
+    ],
+    "depends": []
+  },
+  {
+    "name": "seaborn",
+    "version": "0.13.2",
+    "file": "seaborn-0.13.2-py3-none-any.whl",
+    "sha256": "636f8336facf092165e27924f223d3c62ca560b1f2bb5dff7ab7fad265361987",
+    "package_type": "package",
+    "imports": [
+      "seaborn"
+    ],
+    "depends": [
+      "numpy",
+      "pandas",
+      "matplotlib"
+    ],
+    "url": "https://files.pythonhosted.org/packages/83/11/00d3c3dfc25ad54e731d91449895a79e4bf2384dc3ac01809010ba88f6d5/seaborn-0.13.2-py3-none-any.whl"
+  },
+  {
+    "name": "reportlab",
+    "version": "4.5.1",
+    "file": "reportlab-4.5.1-py3-none-any.whl",
+    "sha256": "06fce8cb56c83307cfa4909cdf4e6a2ddbb44e5d6ef4d2edca896d7e9769f091",
+    "package_type": "package",
+    "imports": [
+      "reportlab"
+    ],
+    "depends": [
+      "pillow",
+      "charset-normalizer"
+    ],
+    "url": "https://files.pythonhosted.org/packages/a7/45/ea7fad10122440de6e845568d106bffdc456ca0e8a1d8ae10b46016087e4/reportlab-4.5.1-py3-none-any.whl"
+  },
+  {
+    "name": "fpdf2",
+    "version": "2.9.0",
+    "file": "fpdf2-2.9.0-py3-none-any.whl",
+    "sha256": "e57f9eb183a61bbfc1a16ccb3eb68654f9ef3de0d9a78e37015a0df2eb29ab89",
+    "package_type": "package",
+    "imports": [
+      "fpdf"
+    ],
+    "depends": [
+      "pillow",
+      "fonttools"
+    ],
+    "url": "https://files.pythonhosted.org/packages/2f/b0/f0e770163d0e635c81e8ba117686e31c6b172715e1185ff00ea2eb0b2f3d/fpdf2-2.9.0-py3-none-any.whl"
   }
 ]

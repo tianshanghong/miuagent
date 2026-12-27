@@ -14,10 +14,26 @@ import {
 import { BROWSER_SHELL_COMMANDS, createChildProcessModule, parseLandlockPolicy, type PythonExecRequest, type PythonExecResult } from '../src/worker/shell-supervisor.ts'
 import { isDshWebShellStartFrame, runDshWebShellProcess } from '../src/worker/shell-child.ts'
 import { buildSandboxIframeHtml, buildSandboxSrcdoc, PyodideSandbox } from '../src/web/pyodide-sandbox.ts'
-import { buildPyodideWorkerSource } from '../src/web/pyodide-worker-source.ts'
+import { buildPyodideWorkerSource, classifyPyodideReplay, decidePyodideReplay } from '../src/web/pyodide-worker-source.ts'
 import { installFetchInterceptor } from '../src/worker/fetch-interceptor.ts'
 import { dispatchWorkerControlFrame } from '../src/worker/control-router.ts'
 import type { PageToWorkerFrame, PyodideAssetBundle } from '../src/shared/protocol.ts'
+
+interface WheelManifestEntry {
+  readonly name: string
+  readonly version: string
+  readonly file: string
+  readonly sha256: string
+  readonly package_type: string
+  readonly imports: string[]
+  readonly depends: string[]
+  readonly url?: string
+}
+
+const WHEEL_MANIFEST = JSON.parse(readFileSync(resolve(process.cwd(), 'scripts', 'pyodide-packages.json'), 'utf8')) as WheelManifestEntry[]
+const UPSTREAM_PYODIDE_LOCK = JSON.parse(readFileSync(resolve(process.cwd(), 'node_modules', 'pyodide', 'pyodide-lock.json'), 'utf8')) as {
+  packages: Record<string, { file_name: string; sha256: string; version: string; package_type: string; imports: string[] }>
+}
 
 const ORIGIN = 'https://app.example'
 const encoder = new TextEncoder()
@@ -72,9 +88,10 @@ describe('Pyodide static asset integrity and gateway headers', () => {
     }
   })
 
-  it('verifies all 32 /pyodide/wheels files and fails closed on unknown, encoded, traversal, prototype or tampered bytes', async () => {
+  it('verifies all 59 /pyodide/wheels files and fails closed on unknown, encoded, traversal, prototype or tampered bytes', async () => {
     const wheels = Object.entries(PYODIDE_WHEELS_INTEGRITY)
-    expect(wheels).toHaveLength(32)
+    expect(WHEEL_MANIFEST).toHaveLength(59)
+    expect(wheels).toHaveLength(WHEEL_MANIFEST.length)
     for (const [relative, expected] of wheels) {
       const pathname = `/pyodide/${relative}`
       const bytes = pyodideBytes(relative)
@@ -270,12 +287,33 @@ describe('Pyodide snapshot, env sanitization and writeback guard', () => {
     expect(explicit.MPLCONFIGDIR).toBe('/custom/mpl')
   })
 
-  it('ships exactly 5 core Pyodide assets, 32 wheel files and a trimmed lockfile with dependency invariants', () => {
+  it('ships exactly 5 core Pyodide assets, 59 wheel files and a trimmed lockfile with closure invariants', () => {
     expect(Object.keys(PYODIDE_INTEGRITY).sort()).toEqual([
       'pyodideAsmJs', 'pyodideAsmWasm', 'pyodideJs', 'pyodideLockJson', 'pythonStdlibZip',
     ])
+    expect(WHEEL_MANIFEST).toHaveLength(59)
     const wheelKeys = Object.keys(PYODIDE_WHEELS_INTEGRITY)
-    expect(wheelKeys).toHaveLength(32)
+    expect(wheelKeys).toHaveLength(59)
+    const names = WHEEL_MANIFEST.map(entry => entry.name)
+    const files = WHEEL_MANIFEST.map(entry => entry.file)
+    expect(new Set(names).size).toBe(59)
+    expect(new Set(files).size).toBe(59)
+    const manifestByName = new Map(WHEEL_MANIFEST.map(entry => [entry.name, entry]))
+    for (const entry of WHEEL_MANIFEST) {
+      expect(entry.sha256, entry.name).toMatch(/^[0-9a-f]{64}$/u)
+      expect(existsSync(resolve(process.cwd(), 'public', 'pyodide', 'wheels', entry.file)), entry.name).toBe(true)
+      expect(PYODIDE_WHEELS_INTEGRITY[`wheels/${entry.file}`], entry.name).toBe(entry.sha256)
+      for (const dependency of entry.depends) {
+        expect(manifestByName.has(dependency), `${entry.name} -> ${dependency}`).toBe(true)
+      }
+      if (entry.url === undefined) {
+        const upstream = UPSTREAM_PYODIDE_LOCK.packages[entry.name]
+        expect(upstream, entry.name).toBeDefined()
+        expect(upstream?.file_name, entry.name).toBe(entry.file)
+        expect(upstream?.sha256, entry.name).toBe(entry.sha256)
+      }
+    }
+    expect(new Set(wheelKeys)).toEqual(new Set(WHEEL_MANIFEST.map(entry => `wheels/${entry.file}`)))
     for (const key of wheelKeys) {
       expect(existsSync(resolve(process.cwd(), 'public', 'pyodide', key)), key).toBe(true)
     }
@@ -288,18 +326,28 @@ describe('Pyodide snapshot, env sanitization and writeback guard', () => {
       }>
     }
     expect(lock.info).toBeDefined()
-    expect(Object.keys(lock.packages)).toHaveLength(32)
-    for (const [name, pkg] of Object.entries(lock.packages)) {
-      expect(pkg.name, name).toBe(name)
-      expect(pkg.file_name, name).toMatch(/^wheels\//u)
-      expect(pkg.install_dir, name).toBe('site')
-      expect(PYODIDE_WHEELS_INTEGRITY[pkg.file_name], name).toBe(pkg.sha256)
-      expect(existsSync(resolve(process.cwd(), 'public', 'pyodide', pkg.file_name)), name).toBe(true)
+    expect(Object.keys(lock.packages)).toHaveLength(59)
+    for (const entry of WHEEL_MANIFEST) {
+      const pkg = lock.packages[entry.name]
+      expect(pkg, entry.name).toBeDefined()
+      expect(pkg?.name, entry.name).toBe(entry.name)
+      expect(pkg?.version, entry.name).toBe(entry.version)
+      expect(pkg?.file_name, entry.name).toBe(`wheels/${entry.file}`)
+      expect(pkg?.sha256, entry.name).toBe(entry.sha256)
+      expect(pkg?.package_type, entry.name).toBe(entry.package_type)
+      expect(pkg?.imports, entry.name).toEqual(entry.imports)
+      expect(pkg?.depends, entry.name).toEqual(entry.depends)
+      expect(pkg?.install_dir, entry.name).toBe('site')
+      expect(PYODIDE_WHEELS_INTEGRITY[pkg?.file_name ?? ''], entry.name).toBe(entry.sha256)
+      expect(existsSync(resolve(process.cwd(), 'public', 'pyodide', pkg?.file_name ?? '')), entry.name).toBe(true)
     }
     expect(lock.packages.tzdata?.imports).toContain('zoneinfo')
     expect(lock.packages.pandas?.depends).toEqual(expect.arrayContaining(['tzdata', 'openpyxl', 'xlrd']))
     expect(lock.packages.beautifulsoup4?.depends).not.toContain('lxml')
     expect(lock.packages['python-docx']?.depends).toEqual(expect.arrayContaining(['lxml', 'typing-extensions']))
+    expect(lock.packages.pydantic?.depends).toEqual(['typing-extensions', 'pydantic-core', 'annotated-types', 'typing-inspection'])
+    expect(lock.packages.pydantic?.depends).not.toContain('pydantic_core')
+    expect(lock.packages.reportlab?.version).toBe('4.5.1')
   })
 
   it('consumes pyodide wheel control frames explicitly and never leaks them to other handlers', () => {
@@ -458,6 +506,94 @@ class FakeWorker {
   }
 }
 
+describe('Pyodide missing-wheel replay decision and source guards', () => {
+  it('covers all replay decision branches', () => {
+    // Rule 1: a swallowed user dynamic probe replays even at exitCode 0.
+    expect(classifyPyodideReplay({ exitCode: 0, userMissed: ['lzma'], libMissed: [] })).toEqual({
+      targets: ['lzma'], rule: 'user',
+    })
+    expect(decidePyodideReplay({ exitCode: 0, userMissed: ['lzma', 'sqlite3'] })).toEqual(['lzma', 'sqlite3'])
+
+    // Rule 3: normal exit with no user dynamic misses never downloads optional probes.
+    expect(decidePyodideReplay({ exitCode: 0, userMissed: [], libMissed: ['pyarrow'], persistedOptional: ['scipy'] })).toEqual([])
+
+    // Non-dependency exceptions never replay even when libMissed was recorded.
+    expect(decidePyodideReplay({
+      exitCode: 1, excType: 'ZeroDivisionError', excMsg: 'division by zero', libMissed: ['pyarrow'], persistedOptional: [],
+    })).toEqual([])
+
+    // Explicitly named candidate wins over other libMissed candidates.
+    expect(decidePyodideReplay({
+      exitCode: 1,
+      excType: 'ImportError',
+      excMsg: "Missing optional dependency 'pyarrow'. Use pip or conda to install pyarrow.",
+      libMissed: ['pyarrow', 'lxml'],
+      persistedOptional: [],
+    })).toEqual(['pyarrow'])
+
+    // FeatureNotFound naming lxml with persisted optional probe triggers lxml only.
+    expect(classifyPyodideReplay({
+      exitCode: 1,
+      excType: 'FeatureNotFound',
+      excMsg: "Couldn't find a tree builder with the features you requested: lxml.",
+      libMissed: [],
+      persistedOptional: ['lxml'],
+    })).toEqual({ targets: ['lxml'], rule: 'library' })
+
+    // RuntimeError naming scipy with persisted optional probe triggers scipy + seaborn reload path.
+    expect(classifyPyodideReplay({
+      exitCode: 1,
+      excType: 'RuntimeError',
+      excMsg: 'Cumulative KDE evaluation requires scipy',
+      libMissed: [],
+      persistedOptional: ['scipy'],
+    })).toEqual({ targets: ['scipy'], rule: 'library' })
+
+    // Missing-dependency exception fallback uses this run's libMissed.
+    expect(decidePyodideReplay({
+      exitCode: 1, excType: 'ModuleNotFoundError', excMsg: '', libMissed: ['lzma'], persistedOptional: [],
+    })).toEqual(['lzma'])
+    expect(decidePyodideReplay({
+      exitCode: 1, excType: 'CompressionError', excMsg: 'lzma module is not available', libMissed: ['lzma'],
+    })).toEqual(['lzma'])
+
+    // Word boundaries and package aliases.
+    expect(decidePyodideReplay({
+      exitCode: 1, excType: 'RuntimeError', excMsg: 'noscipy', persistedOptional: ['scipy'],
+    })).toEqual([])
+    expect(decidePyodideReplay({
+      exitCode: 1, excType: 'RuntimeError', excMsg: 'engine calamine unavailable', persistedOptional: ['python_calamine'],
+    })).toEqual(['python_calamine'])
+    expect(decidePyodideReplay({
+      exitCode: 1, excType: 'RuntimeError', excMsg: 'fitz failed', persistedOptional: ['fitz'],
+      packageByImport: { fitz: 'pymupdf' },
+    })).toEqual(['fitz'])
+  })
+
+  it('removes the bs4 regex heuristic and embeds probe, stack classification, pure reload and replay limits', () => {
+    const source = buildPyodideWorkerSource()
+    expect(source).not.toContain("imports.indexOf('bs4')")
+    expect(source).not.toContain("/['\"](?:lxml|xml)['\"]/u")
+    for (const token of [
+      '__DshMissingWheelProbe', 'sys._getframe(1)', "'<frozen importlib'", "'/importlib/'",
+      "endswith('/importlib.py')", "co_name.startswith('__dsh_')", "filename == '<string>'",
+      "filename == '<stdin>'", "filename.startswith('/dsh/')", '__dsh_user_missed',
+      '__dsh_lib_missed', '__dsh_run_lib_callers', '__dsh_optional_probes', '__dsh_known_imports',
+      '__dsh_loaded_imports', '__dsh_exc_type', '__dsh_exc_msg', 'str(exc)[:512]',
+      '__dsh_collect_probe_report', '__dsh_evict_pure_python_callers', 'sys.builtin_module_names',
+      '.so', '__dsh_optional_probes[caller_pkg] =', 'importlib.invalidate_caches()',
+      'MAX_REPLAYS = 2', 'resetWorkspace(task)', 'persistedOptional', '__dsh_scan_imports',
+      '__dsh_optional_probe_modules', '__dsh_reload_mixed_callers', 'importlib.reload', 'HTTPSHandler',
+      'HTTPSConnection',
+    ]) {
+      expect(source, token).toContain(token)
+    }
+    expect(source).toContain('__dsh_exc_type = type(exc).__name__')
+    expect(source).toContain("__dsh_exc_type = ''")
+    expect(source).toContain('const MAX_REPLAYS = 2;')
+  })
+})
+
 describe('Pyodide asset loader and shell supervisor', () => {
   it('single-flight lazy-loads the five pyodide assets, returns transferable copies, and retries after failure', async () => {
     const entries = pyodideEntries()
@@ -533,6 +669,67 @@ describe('Pyodide asset loader and shell supervisor', () => {
     await expect(loader.loadWheels(['wheels/not-listed.whl'])).rejects.toThrow(/not allowed/)
     await expect(loader.loadWheels(['../x.whl'])).rejects.toThrow(/not allowed/)
     await expect(loader.loadWheels([firstFile as string, 'wheels/constructor'])).rejects.toThrow(/not allowed/)
+  })
+
+  it('bounds the host wheel cache by bytes in LRU order and keeps oversized batches intact', async () => {
+    const files = Object.keys(PYODIDE_WHEELS_INTEGRITY).sort().slice(0, 3)
+    expect(files).toHaveLength(3)
+    const payloads = new Map(files.map((file, index) => [file, new Uint8Array([index + 1, index + 1, index + 1, index + 1])]))
+    const urls: string[] = []
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      urls.push(url)
+      const file = files.find(candidate => url.endsWith(`/${candidate}`))
+      if (file === undefined) return new Response('missing', { status: 404 })
+      return new Response(payloads.get(file)!.slice(), { status: 200 })
+    }) as unknown as typeof fetch
+    const loader = createPyodideAssetLoader({ origin: ORIGIN, fetchImpl, maxWheelCacheBytes: 8 })
+    const [a, b, c] = files as [string, string, string]
+    await loader.loadWheels([a])
+    await loader.loadWheels([b])
+    expect(urls).toHaveLength(2)
+    // Touch A so B becomes the LRU victim.
+    await loader.loadWheels([a])
+    expect(urls).toHaveLength(2)
+    await loader.loadWheels([c])
+    expect(urls).toHaveLength(3)
+    await loader.loadWheels([a])
+    expect(urls).toHaveLength(3)
+    await loader.loadWheels([b])
+    expect(urls).toHaveLength(4)
+    expect(new Uint8Array((await loader.loadWheels([a]))[a] as ArrayBuffer)).toEqual(payloads.get(a))
+    expect(new Uint8Array((await loader.loadWheels([c]))[c] as ArrayBuffer)).toEqual(payloads.get(c))
+
+    // Single wheel larger than the cap is served but never retained.
+    const singleUrls: string[] = []
+    const singleLoader = createPyodideAssetLoader({
+      origin: ORIGIN,
+      maxWheelCacheBytes: 3,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        singleUrls.push(String(input))
+        return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    await singleLoader.loadWheels([a])
+    await singleLoader.loadWheels([a])
+    expect(singleUrls).toHaveLength(2)
+
+    // Oversized batch returns every byte from that batch before LRU eviction.
+    const batchUrls: string[] = []
+    const batchLoader = createPyodideAssetLoader({
+      origin: ORIGIN,
+      maxWheelCacheBytes: 5,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        batchUrls.push(String(input))
+        const file = files.find(candidate => String(input).endsWith(`/${candidate}`))!
+        return new Response(payloads.get(file)!.slice(), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    const batch = await batchLoader.loadWheels([a, b, c])
+    expect(batchUrls).toHaveLength(3)
+    for (const file of [a, b, c]) {
+      expect(new Uint8Array(batch[file] as ArrayBuffer)).toEqual(payloads.get(file))
+    }
   })
 
   it('parses landlock-run grants into the authoritative Pyodide policy', () => {
@@ -905,6 +1102,91 @@ interface FakeSandboxFrame {
 }
 
 
+async function createSandboxHarness(options: { maxWheelCacheBytes?: number } = {}): Promise<{
+  sandbox: PyodideSandbox
+  posted: PageToWorkerFrame[]
+  frame: FakeSandboxFrame
+}> {
+  const listeners = new Set<(event: MessageEvent) => void>()
+  const frames: FakeSandboxFrame[] = []
+  let onWorkerMessage: ((frame: FakeSandboxFrame, message: Record<string, unknown>) => void) | undefined
+  const windowStub = {
+    addEventListener(type: string, listener: (event: MessageEvent) => void) {
+      if (type === 'message') listeners.add(listener)
+    },
+    removeEventListener(type: string, listener: (event: MessageEvent) => void) {
+      if (type === 'message') listeners.delete(listener)
+    },
+  }
+  const documentStub = {
+    createElement() {
+      const frame: FakeSandboxFrame = {
+        style: { display: '' },
+        attrs: new Map(),
+        srcdoc: '',
+        contentWindow: {},
+        removed: false,
+        workerMessages: [],
+        setAttribute(name: string, value: string) { frame.attrs.set(name, value) },
+        remove() { frame.removed = true },
+      }
+      frames.push(frame)
+      return frame
+    },
+    body: {
+      appendChild(frame: FakeSandboxFrame) {
+        const channel = new MessageChannel()
+        const workerPort = channel.port1
+        const pagePort = channel.port2
+        frame.workerPort = workerPort
+        frame.pagePort = pagePort
+        workerPort.onmessage = (event: MessageEvent) => {
+          const message = event.data as Record<string, unknown>
+          frame.workerMessages.push(message)
+          onWorkerMessage?.(frame, message)
+        }
+        queueMicrotask(() => {
+          for (const listener of [...listeners]) {
+            listener({
+              source: frame.contentWindow,
+              origin: 'null',
+              data: { t: 'dsh-web:pyodide-hello' },
+              ports: [pagePort],
+            } as unknown as MessageEvent)
+          }
+        })
+      },
+    },
+  }
+  onWorkerMessage = (frame, message) => {
+    if (message.t === 'dsh-web:pyodide-init') frame.workerPort?.postMessage({ t: 'dsh-web:pyodide-ready' })
+  }
+  const posted: PageToWorkerFrame[] = []
+  const sandbox = new PyodideSandbox({
+    postToWorker: frame => { posted.push(frame) },
+    document: documentStub as unknown as Document,
+    window: windowStub as unknown as Window,
+    bootTimeoutMs: 2000,
+    ...(options.maxWheelCacheBytes === undefined ? {} : { maxWheelCacheBytes: options.maxWheelCacheBytes }),
+  })
+  const assets: PyodideAssetBundle = {
+    pyodideJs: new ArrayBuffer(1),
+    pyodideAsmJs: new ArrayBuffer(1),
+    pyodideAsmWasm: new ArrayBuffer(1),
+    pythonStdlibZip: new ArrayBuffer(1),
+    pyodideLockJson: new ArrayBuffer(1),
+  }
+  sandbox.handleWorkerFrame({ t: 'dsh-web:pyodide-assets', assets })
+  sandbox.handleWorkerFrame({
+    t: 'dsh-web:pyodide-exec', runId: 1, argv: ['python3', '-c', 'print(1)'],
+    cwd: '/dsh', env: {}, stdin: '', snapshot: [], writableRoots: [],
+  })
+  await expect.poll(() => frames.length).toBe(1)
+  const frame = frames[0] as FakeSandboxFrame
+  await expect.poll(() => frame.workerMessages.some(message => message.t === 'dsh-web:pyodide-run')).toBe(true)
+  return { sandbox, posted, frame }
+}
+
 describe('Pyodide WebAssembly availability guard', () => {
   it('fails fast with zero asset requests and a clear message when WebAssembly is unavailable', async () => {
     const original = Object.getOwnPropertyDescriptor(globalThis, 'WebAssembly')
@@ -1073,4 +1355,70 @@ describe('PyodideSandbox wheel cache and generation isolation', () => {
     expect(new Uint8Array(reply.wheels['wheels/demo.whl'] as ArrayBuffer)).toEqual(lateBytes)
     expect(posted.filter(frame => frame.t === 'dsh-web:pyodide-request-wheels')).toHaveLength(1)
   })
+
+  it('enforces bounded byte LRU in the page sandbox and delivers oversized batches intact', async () => {
+    const makePayloads = (files: readonly string[]): Record<string, Uint8Array> => {
+      const out: Record<string, Uint8Array> = {}
+      files.forEach((file, index) => { out[file] = new Uint8Array([index + 1, index + 1, index + 1, index + 1]) })
+      return out
+    }
+    const [a, b, c] = ['wheels/a.whl', 'wheels/b.whl', 'wheels/c.whl'] as const
+    const payloads = makePayloads([a, b, c])
+    const harness = await createSandboxHarness({ maxWheelCacheBytes: 8 })
+    const ask = async (reqId: number, files: readonly string[]): Promise<{
+      hostReq: Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }> | undefined
+      reply: Record<string, unknown>
+    }> => {
+      const postedBefore = harness.posted.length
+      harness.frame.workerPort?.postMessage({ t: 'dsh-web:pyodide-request-wheels', reqId, files })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      const hostReq = harness.posted.slice(postedBefore).find(frame =>
+        frame.t === 'dsh-web:pyodide-request-wheels') as Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }> | undefined
+      if (hostReq !== undefined) {
+        const wheels: Record<string, ArrayBuffer> = {}
+        for (const file of hostReq.files) wheels[file] = payloads[file]!.slice().buffer
+        harness.sandbox.handleWorkerFrame({ t: 'dsh-web:pyodide-wheels', reqId: hostReq.reqId, wheels })
+      }
+      await expect.poll(() => harness.frame.workerMessages.some(message =>
+        (message.t === 'dsh-web:pyodide-wheels' || message.t === 'dsh-web:pyodide-wheels-error')
+        && message.reqId === reqId), { timeout: 1000 }).toBe(true)
+      const reply = harness.frame.workerMessages.find(message =>
+        (message.t === 'dsh-web:pyodide-wheels' || message.t === 'dsh-web:pyodide-wheels-error')
+        && message.reqId === reqId) as Record<string, unknown>
+      return { hostReq, reply }
+    }
+
+    expect((await ask(1, [a])).hostReq?.files).toEqual([a])
+    expect((await ask(2, [b])).hostReq?.files).toEqual([b])
+    expect((await ask(3, [a])).hostReq).toBeUndefined()
+    expect((await ask(4, [c])).hostReq?.files).toEqual([c])
+    expect((await ask(5, [a])).hostReq).toBeUndefined()
+    const evicted = await ask(6, [b])
+    expect(evicted.hostReq?.files).toEqual([b])
+    expect(evicted.reply.t).toBe('dsh-web:pyodide-wheels')
+    const evictedWheels = evicted.reply.wheels as Record<string, ArrayBuffer>
+    expect(new Uint8Array(evictedWheels[b] as ArrayBuffer)).toEqual(payloads[b])
+
+    // A batch exceeding the cache cap is still delivered intact (no eviction miss).
+    const batchHarness = await createSandboxHarness({ maxWheelCacheBytes: 5 })
+    batchHarness.frame.workerPort?.postMessage({ t: 'dsh-web:pyodide-request-wheels', reqId: 11, files: [a, b, c] })
+    await expect.poll(() => batchHarness.posted.find(frame =>
+      frame.t === 'dsh-web:pyodide-request-wheels')).toBeDefined()
+    const batchHostReq = batchHarness.posted.find(frame =>
+      frame.t === 'dsh-web:pyodide-request-wheels') as Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }>
+    const batchWheels: Record<string, ArrayBuffer> = {}
+    for (const file of [a, b, c]) batchWheels[file] = payloads[file]!.slice().buffer
+    batchHarness.sandbox.handleWorkerFrame({
+      t: 'dsh-web:pyodide-wheels', reqId: batchHostReq.reqId, wheels: batchWheels,
+    })
+    await expect.poll(() => batchHarness.frame.workerMessages.some(message => message.t === 'dsh-web:pyodide-wheels')).toBe(true)
+    const batchReply = batchHarness.frame.workerMessages.find(message => message.t === 'dsh-web:pyodide-wheels') as {
+      wheels: Record<string, ArrayBuffer>
+    }
+    for (const file of [a, b, c]) {
+      expect(new Uint8Array(batchReply.wheels[file] as ArrayBuffer)).toEqual(payloads[file])
+    }
+    expect(batchHarness.frame.workerMessages.some(message => message.t === 'dsh-web:pyodide-wheels-error')).toBe(false)
+  })
+
 })

@@ -3,7 +3,7 @@
   "version": "0.1.2",
   "private": true,
   "type": "module",
-  "description": "Zero-login browser-local DeepSeek Harness (dsh) with OPFS persistence, BYOK vault isolation, and stateless Hono DeepSeek gateway",
+  "description": "Zero-login browser-local DeepSeek Harness (dsh): OPFS workspace, Bash shell & terminal, 59-wheel offline Python 3.13 sandbox, PDF rendering, BYOK vault isolation, stateless Hono gateway",
   "scripts": {
     "pack:vfs": "node scripts/pack-vfs.mjs",
     "pack:extension": "node scripts/pack-extension.mjs",

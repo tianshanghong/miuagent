@@ -27,8 +27,9 @@ miuAgent 去掉了本地 Agent 运行时的安装与部署门槛，同时保留�
 
 - **打开网址即可开始：** 不需要安装器、不需要账号，也不需要单独启动 Agent 后端进程。
 - **工作区留在本机：** 会话、工作区与设置都保存在 OPFS 中，备份通过显式的 `.tar.gz` 文件完成。
-- **浏览器里的真实工具链：** Worker Shell、双层沙盒 Python 3.13（32 个锁定离线 wheel 按 import 需求懒加载）、图片读取能力以及浏览器侧管理的 MCP 连接。
+- **浏览器里的真实工具链：** Worker Shell、双层沙盒 Python 3.13（59 个锁定离线 wheel 按 import 需求懒加载）、图片读取能力以及浏览器侧管理的 MCP 连接。
 - **浏览器完整 Bash Shell（V2.6）：** 独立的懒加载 shell-child Worker 内联打包 `just-bash` 3.6.5，支持 heredoc、条件/循环/case、数组/函数以及 `awk`、`jq`、`sed`、`find`、`xargs`、`gzip`、`stat` 等 Unix 工具，并配套流式 fflate `node:zlib` shim、二进制安全的 8 原语 Landlock 文件系统 RPC，以及保留的 `python3`/`python` 双层沙盒通道。
+- **Pyodide 59 包目录与动态重放（V2.8）：** 59 个锁定的离线科学计算、文档与数据 wheel；沿用静态 AST 导入预检快路径，并增加只读 `sys.meta_path` 缺失 wheel 探针，在动态/隐式导入时仅加载所需 wheel 并重放纯 Python 调用方。Host Worker 与 Page 的轮子缓存均为 32 MiB 字节 LRU，淘汰后回退到浏览器不可变 HTTP 磁盘缓存；全部 59 个 wheel 继续同源托管并通过 SHA-256 校验。
 - **右侧栏交互式终端（V2.7）：** 启用上游终端 UI 并懒加载 headless xterm，提供按行交互的 bash 兼容 Shell（支持的网页快捷键为 `Ctrl` + `` ` ``），与文件工具/Shell 共享同一 VFS、OPFS、`python3` Pyodide 桥接与 `/dsh/local` 挂载；支持持久 cwd/env、历史、Tab 补全、粘贴、诚实的 TUI/REPL 边界提示，并沿用凭据/平台配置写入防护。
 - **浏览器原生 PDF 渲染（V2.5）：** `document_render` 通过虚拟 `pdfinfo` / `pdftoppm` 桥接同源懒加载的 PDF.js，可直接视觉渲染多页与 CJK PDF——无外部 CDN、无原生 Poppler 二进制、首屏不加载任何 PDF.js 代码。
 - **跨浏览器与设备可迁移：** 通过 Local backup 导出/恢复即可在更换浏览器或设备时迁移会话与文件。
@@ -48,7 +49,7 @@ miuAgent 将信任边界明确分开：用户数据以浏览器本地存储为�
 
 - **私有 IndexedDB 密钥保险库与哨兵：** BYOK DeepSeek API Key 与远端 MCP 密钥保存在独立私有 IndexedDB Vault 中；虚拟文件系统中的凭据文档只包含哨兵值，Agent 文件工具、Shell 命令、搜索和 Python 都无法读到真实密钥字节。
 - **Origin 绑定 MCP 且 SSRF = 0：** 每个 MCP 凭据都绑定到配置的服务器 Origin；网关只代理 DeepSeek 原生端点，绝不代用户抓取任意第三方 URL。
-- **Python 3.13 双层沙盒：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备 Landlock 风格路径授权、文件与容量配额，并且完全断网。32 个官方锁定 wheel（numpy、pandas、matplotlib、Pillow、pypdf、openpyxl、xlrd、XlsxWriter、python-docx、python-pptx、lxml、beautifulsoup4、PyYAML、Jinja2、python-dateutil、pytz、tzdata、sqlite3、lzma、tabulate、markdown 及其依赖）由同源静态托管并强制 SHA-256 校验，仅在 Python AST 导入预检命中时按需加载；纯标准库运行不会下载任何 wheel。
+- **Python 3.13 双层沙盒：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备 Landlock 风格路径授权、文件与容量配额，并且完全断网。59 个锁定核心 wheel（numpy、pandas、matplotlib、scipy、scikit-learn、statsmodels、sympy、seaborn、networkx、pyarrow（Parquet/Feather）、PyMuPDF/fitz、reportlab、fpdf2、python-calamine、pydantic、Pillow、pypdf、openpyxl、xlrd、XlsxWriter、python-docx、python-pptx、lxml、beautifulsoup4、PyYAML、Jinja2、python-dateutil、pytz、tzdata、sqlite3、lzma、regex、orjson、tqdm、msgpack、charset-normalizer、tabulate、markdown 及其依赖）由同源静态托管并强制 SHA-256 校验。常规脚本走极简静态 AST 导入预检快路径；动态/隐式导入由只读 `sys.meta_path` 缺失探针记录，仅按需加载被请求的 wheel 后重放纯 Python 调用方。纯标准库运行和未运行的探测脚本不会下载任何 wheel；Host Worker 与 Page 常驻轮子缓存均限制为 32 MiB 字节 LRU。
 - **无状态零日志网关与安全备份：** 网关只转发模型流量，不记录提示词、请求体或 API Key。Settings → General → Data management 的 Local backup 导出与恢复自动排除 API Key、MCP 密钥、平台配置和已挂载的 `/dsh/local` 目录。
 
 **25 秒密钥隔离实证（英文）**（[YouTube 镜像](https://youtu.be/6p6nefIu_SQ)）——实测 bash 仅见 `__DSH_VAULT_MANAGED__` 哨兵、Python 沙盒读取被拦截、`.tar.gz` 备份不含任何凭据：
@@ -143,7 +144,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **14 个 Vitest 测试文件 / 232 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **20 条 Playwright 端到端场景**，包括 V2.7 右侧栏终端完整流程、V2.6 完整 Bash Shell 以及 V2.5 的 32 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
+`npm test` 运行 **14 个 Vitest 测试文件 / 236 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **20 条 Playwright 端到端场景**，包括 V2.7 右侧栏终端完整流程、V2.6 完整 Bash Shell 以及 V2.5/V2.8 的 59 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线 wheel 加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复以及伴生扩展桥接。
 

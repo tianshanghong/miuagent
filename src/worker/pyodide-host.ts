@@ -374,6 +374,7 @@ export function applyPyodideWriteback(
 export interface PyodideAssetLoaderOptions {
   readonly origin: string
   readonly fetchImpl?: typeof fetch
+  readonly maxWheelCacheBytes?: number
 }
 
 export interface PyodideAssetLoader {
@@ -389,13 +390,41 @@ export interface PyodideAssetLoader {
 export function createPyodideAssetLoader(options: PyodideAssetLoaderOptions): PyodideAssetLoader {
   const fetchImpl = options.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
   const base = options.origin.replace(/\/+$/u, '')
+  const maxWheelCacheBytes = options.maxWheelCacheBytes ?? 32 * 1024 * 1024
   let cached: Record<string, Uint8Array> | undefined
   let inflight: Promise<Record<string, Uint8Array>> | undefined
   const wheelCache = new Map<string, Uint8Array>()
+  let wheelCacheBytes = 0
   const wheelInflight = new Map<string, Promise<Uint8Array>>()
 
+  const getCachedWheel = (file: string): Uint8Array | undefined => {
+    const hit = wheelCache.get(file)
+    if (hit === undefined) return undefined
+    wheelCache.delete(file)
+    wheelCache.set(file, hit)
+    return hit
+  }
+
+  const putCachedWheel = (file: string, bytes: Uint8Array): void => {
+    const existing = wheelCache.get(file)
+    if (existing !== undefined) {
+      wheelCache.delete(file)
+      wheelCacheBytes -= existing.byteLength
+    }
+    if (bytes.byteLength > maxWheelCacheBytes) return
+    wheelCache.set(file, bytes)
+    wheelCacheBytes += bytes.byteLength
+    while (wheelCacheBytes > maxWheelCacheBytes) {
+      const oldest = wheelCache.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      const evicted = wheelCache.get(oldest)
+      wheelCache.delete(oldest)
+      wheelCacheBytes -= evicted?.byteLength ?? 0
+    }
+  }
+
   const fetchWheel = (file: string): Promise<Uint8Array> => {
-    const cachedWheel = wheelCache.get(file)
+    const cachedWheel = getCachedWheel(file)
     if (cachedWheel !== undefined) return Promise.resolve(cachedWheel)
     const existing = wheelInflight.get(file)
     if (existing !== undefined) return existing
@@ -404,9 +433,7 @@ export function createPyodideAssetLoader(options: PyodideAssetLoaderOptions): Py
       if (!response.ok) {
         throw new Error(`pyodide wheel ${file} failed to load (HTTP ${String(response.status)})`)
       }
-      const bytes = new Uint8Array(await response.arrayBuffer())
-      wheelCache.set(file, bytes)
-      return bytes
+      return new Uint8Array(await response.arrayBuffer())
     })()
     const tracked = request.then(
       (bytes) => {
@@ -475,8 +502,11 @@ export function createPyodideAssetLoader(options: PyodideAssetLoaderOptions): Py
         }
       }
       const bytesByFile = await Promise.all(unique.map(async file => [file, await fetchWheel(file)] as const))
+      // Build the complete batch result before LRU insertion/eviction so a
+      // batch larger than the cache cap can never fail with a missing wheel.
       const result: Record<string, ArrayBuffer> = {}
       for (const [file, bytes] of bytesByFile) result[file] = bytes.slice().buffer
+      for (const [file, bytes] of bytesByFile) putCachedWheel(file, bytes)
       return result
     },
   }

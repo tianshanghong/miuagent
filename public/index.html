@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Run DeepSeek Harness Online in Your Browser — miuAgent</title>
-    <meta name="description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta name="description" content="Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP." />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="canonical" href="https://miuagent.com/" />
     <link rel="alternate" hreflang="en" href="https://miuagent.com/" />
@@ -15,14 +15,14 @@
     <meta property="og:locale" content="en_US" />
     <meta property="og:url" content="https://miuagent.com/" />
     <meta property="og:title" content="Run DeepSeek Harness Online in Your Browser — miuAgent" />
-    <meta property="og:description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta property="og:description" content="Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP." />
     <meta property="og:image" content="https://miuagent.com/og-card.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="miuAgent — browser-local DeepSeek Harness workspace" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Run DeepSeek Harness Online in Your Browser — miuAgent" />
-    <meta name="twitter:description" content="Run DeepSeek Harness (dsh) directly in your browser with zero install or login. Local OPFS workspace, Python 3.13 sandbox, BYOK vault, and remote MCP tools." />
+    <meta name="twitter:description" content="Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP." />
     <meta name="twitter:image" content="https://miuagent.com/og-card.png" />
     <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
@@ -60,7 +60,9 @@
         <ul class="pills" aria-label="Core capabilities">
           <li>Zero Install &amp; Login</li>
           <li>OPFS Persistence</li>
-          <li>Python 3.13 Sandbox</li>
+          <li>Bash Shell &amp; Terminal</li>
+          <li>59-Wheel Python 3.13</li>
+          <li>PDF Rendering</li>
           <li>BYOK Key Vault</li>
         </ul>
       </section>
@@ -106,10 +108,22 @@
                 <td>Stored on the remote server</td>
               </tr>
               <tr>
-                <td>Python &amp; Shell</td>
-                <td>Double-sandboxed Pyodide 3.13 + Worker shell</td>
-                <td>Native OS Python and shell</td>
+                <td>Bash &amp; Terminal</td>
+                <td>Full Bash shell (just-bash) + right-sidebar interactive terminal</td>
+                <td>Native OS shell</td>
+                <td>Remote SSH shell</td>
+              </tr>
+              <tr>
+                <td>Python</td>
+                <td>Double-sandboxed Python 3.13, 59 offline wheels loaded on demand</td>
+                <td>Native OS Python</td>
                 <td>Remote container or OS</td>
+              </tr>
+              <tr>
+                <td>PDF rendering</td>
+                <td>Browser-native PDF.js via <code>pdfinfo</code> / <code>pdftoppm</code> (multi-page, CJK)</td>
+                <td>Native Poppler</td>
+                <td>Remote Poppler / tools</td>
               </tr>
               <tr>
                 <td>Local Folder Mount (<code>/dsh/local</code>)</td>
@@ -142,7 +156,15 @@
           </article>
           <article class="card">
             <h3>Double-Sandboxed Python 3.13</h3>
-            <p>Pyodide runs in a WASM worker inside a strict <code>sandbox="allow-scripts"</code> iframe with Landlock-style path grants, quotas, and no network access.</p>
+            <p>Pyodide runs in a WASM worker inside a strict <code>sandbox="allow-scripts"</code> iframe with Landlock-style path grants, quotas, and no network access. 59 pinned offline wheels (numpy, pandas, scipy, PyMuPDF, openpyxl, python-docx…) are SHA-256 verified and loaded on demand.</p>
+          </article>
+          <article class="card">
+            <h3>Full Bash Shell &amp; Interactive Terminal</h3>
+            <p>A lazy-loaded shell worker runs <code>just-bash</code> (heredocs, loops, <code>awk</code>/<code>jq</code>/<code>sed</code>/<code>find</code>/<code>xargs</code>/<code>gzip</code>) plus a right-sidebar xterm.js terminal over the same VFS, OPFS and mounted folders.</p>
+          </article>
+          <article class="card">
+            <h3>Browser-Native PDF Rendering</h3>
+            <p>Multi-page and CJK PDFs render through same-origin, lazily loaded PDF.js behind virtual <code>pdfinfo</code> / <code>pdftoppm</code> commands — no CDN, no native Poppler binary, zero first-screen bytes.</p>
           </article>
           <article class="card">
             <h3>Local Backup Without Secrets</h3>
@@ -183,7 +205,7 @@
           </div>
           <div class="faq-item">
             <h3>Which browsers and devices are supported?</h3>
-            <p>Desktop Chromium, Safari / iOS / iPadOS (WebKit), and Firefox can run sessions, OPFS workspaces, the Worker shell, and the Python 3.13 sandbox. Native local folder mounting (<code>/dsh/local</code>) uses <code>showDirectoryPicker()</code> and is available on desktop Chromium; mobile browsers use OPFS workspaces, file attachments, and <code>.tar.gz</code> backup transfer.</p>
+            <p>Desktop Chromium, Safari / iOS / iPadOS (WebKit), and Firefox can run sessions, OPFS workspaces, the Bash shell and terminal, the 59-wheel Python 3.13 sandbox, and browser-native PDF rendering. Native local folder mounting (<code>/dsh/local</code>) uses <code>showDirectoryPicker()</code> and is available on desktop Chromium; mobile browsers use OPFS workspaces, file attachments, and <code>.tar.gz</code> backup transfer.</p>
           </div>
           <div class="faq-item">
             <h3>When do I need the companion extension?</h3>

@@ -467,6 +467,9 @@ describe('OPFS platform config exclusion and image runtime persona', () => {
       'LibreOffice', 'document_render',
       'CJK', 'CropBox', 'numpy', 'pandas', 'matplotlib', 'pypdf', 'openpyxl', 'python-docx',
       '/dsh/home/attachments/v1/files', '/dsh/tmp',
+      '59 core packages', 'scipy', 'scikit-learn', 'statsmodels', 'sympy', 'seaborn', 'pyarrow',
+      'PyMuPDF', 'fitz', 'reportlab', 'fpdf2', 'python-calamine', 'pydantic', 'networkx', 'regex',
+      'orjson', 'tqdm', 'msgpack',
       'Terminal:', 'Ctrl+`', 'right-sidebar terminal',
     ]) {
       expect(promptText, token).toContain(token)
