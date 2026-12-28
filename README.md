@@ -2,11 +2,12 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-miuAgent is a **zero-install**, **browser-local** workspace that runs the full DeepSeek Harness (`dsh`) agent runtime **online** inside a dedicated Web Worker — no account, no Node.js install, and no remote workspace server. Try it immediately with the built-in daily free allowance (no sign-up or API key required), then switch to your own DeepSeek API key (BYOK) anytime for heavier use.
+miuAgent is a **zero-install**, **browser-local** workspace that runs the full DeepSeek Harness (`dsh`) agent runtime **online** inside a dedicated Web Worker. No account, no Node.js install, and no remote workspace server are required. Start immediately with the built-in daily free allowance, then switch to your own DeepSeek API key (BYOK) whenever you need more capacity.
 
 https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 
 - **Live Workspace:** [Launch DeepSeek Harness Online (`miuagent.com/app`) →](https://miuagent.com/app)
+- **Run a GitHub Skill:** [How GitHub Skills work](#run-any-github-skill-in-one-click) · [Try invoice-pdf-extractor →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **26s Live Demo (YouTube mirror):** [Watch on YouTube (`youtu.be/i_ubWpl35JY`) →](https://youtu.be/i_ubWpl35JY)
 - **Overview:** [miuAgent — Run DeepSeek Harness Online](https://miuagent.com/) · [DeepSeek Harness 网页版（中文）](https://miuagent.com/zh)
 - **Companion Extension:** [Install from Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [Manual .zip](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip)
@@ -23,53 +24,74 @@ https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 
 ## Why miuAgent
 
-miuAgent removes the installation and hosting friction of a local agent runtime without giving up local file access or credential isolation:
+- **Open a URL and start working:** there is no installer, no account, and no separate backend process for the agent runtime. Use the built-in daily free allowance or connect your own DeepSeek API key.
+- **Your workspace stays on your device:** OPFS stores sessions, workspaces, and settings locally, while Local backup exports and restores portable `.tar.gz` archives when you move between browsers or devices.
+- **Full shell and terminal in the browser:** a lazy Worker runs `just-bash` with heredocs, loops, and Unix tools, while the right-sidebar interactive terminal shares the same workspace with persistent cwd, environment, history, and completion.
+- **Offline Python for data and documents:** double-sandboxed Pyodide provides scientific, data, and document packages such as numpy, pandas, matplotlib, scipy, scikit-learn, PyMuPDF, openpyxl, python-docx, python-pptx, and reportlab without network access.
+- **Browser-native PDF rendering:** `document_render` renders multi-page and CJK PDFs through same-origin PDF.js behind virtual `pdfinfo` and `pdftoppm` commands, with no CDN and no native Poppler binary.
+- **One-click GitHub Skills and remote MCP:** load a standard plain-text `SKILL.md` bundle from GitHub with a review card and prefilled session, and connect Streamable HTTP MCP servers directly or through the optional companion extension.
 
-- **Open a URL and start working:** no installer, no account, and no separate backend process for the agent runtime.
-- **Your workspace stays on your device:** OPFS holds sessions, workspaces, and settings; backups are explicit `.tar.gz` archives.
-- **Real tools in the browser:** a Worker shell, a double-sandboxed Python 3.13 runtime with 59 pinned offline wheels loaded on demand, image reading, and browser-managed MCP connections.
-- **Full browser Bash shell (V2.6):** a dedicated lazy-loaded shell-child Worker bundles `just-bash` 3.6.5 with heredocs, conditionals/loops/case, arrays/functions, and Unix tooling (`awk`, `jq`, `sed`, `find`, `xargs`, `gzip`, `stat`), backed by a streaming fflate `node:zlib` shim, binary-safe 8-primitive Landlock filesystem RPC, and the preserved double-sandboxed `python3`/`python` path.
-- **Pyodide 59-wheel catalog & dynamic replay (V2.8):** 59 pinned offline scientific, document, and data wheels with the existing static AST preflight fast path plus a read-only `sys.meta_path` missing-wheel probe that replays pure-Python callers for dynamic and implicit imports. Host Worker and Page wheel caches are bounded 32 MiB byte-LRU caches that fall back to the browser's immutable HTTP disk cache, and all 59 wheels remain same-origin SHA-256 verified.
-- **Browser Skill Runner (V2.9 / V2.9.1):** open `/app?gh=<owner>/<repo>[/<ref>[/<dir>]]` (or a GitHub tree/blob/raw URL) to lazily load a standard `SKILL.md` bundle. Discovery uses the thin same-origin `GET /_skill/tree` metadata endpoint (bounded BFS with file/directory limits, 60-second fresh cache, 1-hour stale ETag/`If-None-Match` 304 revalidation, per-IP RPM limit, and an optional server-side read-only `GITHUB_TOKEN` with single anonymous retry), while all file bodies are fetched directly by the browser from `raw.githubusercontent.com` — no content proxying, no server-side YAML parsing, and zero browser requests to `api.github.com`. A zero-click safe launch card shows third-party, `/dsh/local`, ephemeral, partial, and skipped-file notices, checks overwrite conflicts, then atomically installs plain-text files under `/dsh/home/skills/<name>/` through the Host Worker (OPFS-synced and discovered by the native VFS watcher without forged events) and prefills `/<name> ` in a new session. Three pure-text dogfood skills live under `skills/` (`invoice-pdf-extractor`, `csv-reconcile`, `workspace-organizer`), with a self-hosted SVG badge and zero-`<script>` landing forms; early-access links use official bilingual Tally forms. README badge template: `[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)`.
-- **Right-sidebar interactive terminal (V2.7):** the upstream terminal UI is enabled with lazily loaded headless xterm, providing a line-oriented bash-compatible interactive shell (`Ctrl` + `` ` `` in supported web shortcuts) over the same VFS, OPFS, `python3` Pyodide bridge, and `/dsh/local` mounts, with persistent cwd/env, history, tab completion, paste, honest TUI/REPL boundary notices, and the same credentials/platform-config write guards.
-- **Browser-native PDF rendering (V2.5):** `document_render` visually renders multi-page and CJK PDFs through same-origin, lazily loaded PDF.js behind virtual `pdfinfo` / `pdftoppm` commands — no CDN, no native Poppler binary, and zero first-screen PDF.js bytes.
-- **Portable between browsers and devices:** sessions and files can move through Local backup export/restore when you switch browsers or machines.
+## Browser-Local vs Local CLI vs Cloud VM
 
 | Capability | miuAgent (Browser-Local) | `npx @deepseek-ai/dsh web` (Local Node.js) | Cloud VM / VPS |
 | --- | --- | --- | --- |
-| Setup | Open URL — zero install, zero login | Requires Node.js and terminal | Provision server, SSH, reverse proxy |
+| Setup | Open URL: zero install, zero login | Requires Node.js and a terminal | Provision server, SSH, reverse proxy |
 | Storage & Privacy | Local browser OPFS (device-only) | Local disk | Remote provider disk |
 | API Key Isolation | Private IndexedDB vault, sentinel-only VFS | Local config files on disk | Stored on remote server |
-| Python & Shell | Double-sandboxed Pyodide 3.13 + Worker shell | Native OS Python & shell | Remote container/OS |
-| Local Folder Mount (`/dsh/local`) | Desktop Chromium via File System Access API | Native filesystem | Requires sync/mount |
+| Bash & Terminal | Full Bash shell (just-bash) + right-sidebar interactive terminal | Native OS shell | Remote SSH shell |
+| Python | Double-sandboxed offline Python (Pyodide) | Native OS Python | Remote container or OS |
+| PDF Rendering | Browser-native PDF.js via `pdfinfo` / `pdftoppm` (multi-page, CJK) | Native Poppler | Remote Poppler / tools |
+| GitHub Skills | One-click GitHub `SKILL.md` runner with review card | Manual download and setup | Requires custom tooling |
+| Local Folder Mount (`/dsh/local`) | Desktop Chromium via File System Access API | Native filesystem | Requires sync or mount |
 | Remote MCP | Streamable HTTP direct, or MV3 bridge for no-CORS servers | Native HTTP / stdio | Remote HTTP / stdio |
 
-## Privacy & Security Model
+## Run Any GitHub Skill in One Click
 
-miuAgent keeps trust boundaries explicit: browser storage is the source of truth for user data, while credentials are handled by a separate browser storage mechanism and never enter the agent-visible filesystem.
+Paste a GitHub Skill path or URL into `/app?gh=...` to load a plain-text `SKILL.md` bundle directly from GitHub. miuAgent shows a full safety review card before writing anything, then installs the files into `/dsh/home/skills/<name>/` and prefills a new local session for execution.
 
-- **Private IndexedDB Key Vault & sentinels:** BYOK DeepSeek API keys and remote MCP secrets live in a dedicated private IndexedDB vault. The virtual filesystem credentials document contains only sentinel values, so agent file tools, shell commands, search, and Python cannot read real key bytes.
-- **Origin-bound MCP & SSRF = 0:** Each MCP credential is pinned to the configured server origin. The gateway only proxies DeepSeek-native endpoints and never fetches arbitrary third-party URLs on the user's behalf.
-- **Double-sandboxed Python 3.13:** Pyodide runs in a WASM worker nested inside a strict `sandbox="allow-scripts"` iframe with Landlock-style path grants, file/size quotas, and no network access. 59 pinned core wheels (numpy, pandas, matplotlib, scipy, scikit-learn, statsmodels, sympy, seaborn, networkx, pyarrow for Parquet/Feather, PyMuPDF/fitz, reportlab, fpdf2, python-calamine, pydantic, Pillow, pypdf, openpyxl, xlrd, XlsxWriter, python-docx, python-pptx, lxml, beautifulsoup4, PyYAML, Jinja2, python-dateutil, pytz, tzdata, sqlite3, lzma, regex, orjson, tqdm, msgpack, charset-normalizer, tabulate, markdown, and dependencies) are served same-origin with SHA-256 verification. A static AST import preflight handles ordinary scripts immediately, while a read-only `sys.meta_path` missing-wheel probe records dynamic/implicit imports and replays pure-Python callers after loading only the requested wheel; pure stdlib runs and unused probe scripts fetch zero wheels. Resident wheel bytes are limited by 32 MiB byte-LRU caches in both the Host Worker and Page.
-- **Stateless zero-logging gateway & safe backups:** The gateway forwards model traffic without logging prompts, bodies, or API keys. Local backup export/restore in Settings → General → Data management excludes API keys, MCP secrets, platform config, and mounted `/dsh/local` folders.
+| Skill | What it does | Live Demo |
+| --- | --- | --- |
+| `invoice-pdf-extractor` | Generate a sample invoice PDF and extract key invoice fields offline with Python | [Try invoice-pdf-extractor →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor) |
+| `csv-reconcile` | Reconcile a bank CSV export against a ledger CSV with clear match and mismatch summaries | [Try csv-reconcile →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile) |
+| `workspace-organizer` | Scan a workspace and print a read-only organization plan grouped by file type | [Try workspace-organizer →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer) |
 
-**25s Key Vault Isolation Proof** ([YouTube mirror](https://youtu.be/6p6nefIu_SQ)) — bash only sees `__DSH_VAULT_MANAGED__`, Python is blocked from `.credentials.yaml`, and `.tar.gz` exports strip all secrets:
+[![Run in miuAgent](./public/badge-run-skill.svg)](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
+
+Copy this Markdown badge into any skill repository:
+
+```markdown
+[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)
+```
+
+## Privacy, Sandbox & API Key Isolation
+
+miuAgent keeps user data in browser storage and credentials in a separate private vault, so the agent-visible filesystem never contains real secrets.
+
+- **Private IndexedDB Key Vault & Sentinels:** BYOK DeepSeek API keys and remote MCP secrets live in a dedicated private IndexedDB vault. The virtual filesystem credentials file contains only sentinel values, so agent file tools, shell commands, search, and Python cannot read real key bytes.
+- **Origin-Bound MCP & SSRF = 0:** each MCP credential is pinned to its configured server origin. The gateway only proxies DeepSeek-native endpoints and never fetches arbitrary third-party URLs on the user's behalf.
+- **Double-Sandboxed Offline Python:** Pyodide runs in a WASM worker inside a strict `sandbox="allow-scripts"` iframe with path grants, quotas, and no network access. Core packages include `numpy`, `pandas`, `matplotlib`, `scipy`, `scikit-learn`, `PyMuPDF`, `openpyxl`, `python-docx`, `python-pptx`, and `reportlab`; all packages are served same-origin with SHA-256 verification.
+
+  <details><summary>Included offline Python packages</summary>
+
+  numpy, pandas, matplotlib, scipy, scikit-learn, statsmodels, sympy, seaborn, networkx, pyarrow, PyMuPDF/fitz, reportlab, fpdf2, python-calamine, pydantic, Pillow, pypdf, openpyxl, xlrd, XlsxWriter, python-docx, python-pptx, lxml, beautifulsoup4, PyYAML, Jinja2, python-dateutil, pytz, tzdata, sqlite3, lzma, regex, orjson, tqdm, msgpack, charset-normalizer, tabulate, markdown, and their pinned dependencies.
+
+  </details>
+- **Stateless Zero-Logging Gateway & Secret-Free Backups:** the optional gateway forwards model traffic without logging prompts, bodies, or API keys. Local backup export and restore excludes API keys, MCP secrets, platform config, and mounted `/dsh/local` folders.
+
+**25s Key Vault Isolation Proof** ([YouTube mirror](https://youtu.be/6p6nefIu_SQ)): bash only sees `__DSH_VAULT_MANAGED__`, Python is blocked from `.credentials.yaml`, and `.tar.gz` exports strip all secrets.
 
 https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
-The optional gateway proxy exists only to forward model requests and apply quota limits for anonymous usage. It does not store sessions, workspace files, or prompts, and it can be self-hosted with your own credentials or replaced by direct BYOK usage.
-
 ## Browser Support & Boundaries
 
-- **Runtime model:** the dsh plugin tree runs in a dedicated browser Host Worker, while shell commands boot an isolated lazy shell-child Worker; browser storage APIs provide persistence instead of a Node.js filesystem.
-- **Desktop Chromium (Chrome, Edge, Arc, Brave):** full experience including native local folder mounts (`/dsh/local` via `showDirectoryPicker()`) and the optional companion extension.
-- **Safari / iOS / iPadOS (WebKit) and Firefox:** sessions, OPFS workspaces, Worker shell, Python 3.13 sandbox, remote MCP (CORS or extension where supported), and `.tar.gz` backup transfer. Mobile browsers use the built-in OPFS workspace and file attachments instead of `/dsh/local`.
-- **Not available in the browser runtime:** stdio MCP servers, native desktop processes, LibreOffice-backed Office conversion/recalculation (`document_convert` / `document_recalculate`), native binary desktop tools such as LibreOffice, interactive full-screen TUI programs (`vim`, `vi`, `nano`, `less`, `more`, `top`, `htop`), and the bare Python REPL in the line-oriented terminal. PDF `document_render` is available through the browser-native Poppler-compatible bridge (lazy PDF.js worker, CJK cmaps, standard fonts, all same-origin).
+- **Desktop Chromium (Chrome, Edge, Arc, Brave):** full experience, including native local folder mounts (`/dsh/local` via `showDirectoryPicker()`) and the optional companion extension.
+- **Safari / iOS / iPadOS (WebKit) and Firefox:** sessions, OPFS workspaces, Worker shell, offline Python sandbox, remote MCP (CORS or extension where supported), and `.tar.gz` backup transfer. Mobile browsers use the built-in OPFS workspace and file attachments instead of `/dsh/local`.
+- **Not available in the browser runtime:** stdio MCP servers, native desktop processes, LibreOffice-backed Office conversion or recalculation, interactive full-screen TUI programs (`vim`, `vi`, `nano`, `less`, `more`, `top`, `htop`), and the bare Python REPL in the line-oriented terminal.
 - **Responsive usage:** on phones and tablets, use the built-in OPFS workspace, the attachment upload button, and Local backup `.tar.gz` export/import instead of mounting a desktop folder.
 
-## Companion Extension (Optional)
+## Companion Extension for No-CORS MCP Servers
 
-Most remote MCP servers that send proper CORS headers work directly with no extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests or runs on localhost / an intranet without CORS headers.
+Most remote MCP servers with proper CORS headers connect directly without an extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests or runs on localhost / an intranet without CORS headers.
 
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
@@ -136,6 +158,7 @@ packages/            Local miuAgent branding plugin
 extension/           Companion MV3 extension source
 public/              Landing pages, shared CSS, fonts, preview, crawler files
 scripts/             VFS image and production extension packaging
+skills/              Built-in plain-text SKILL.md examples
 tests/               Vitest unit tests and Playwright end-to-end tests
 ```
 
@@ -147,9 +170,27 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **15 Vitest files / 280 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **21 Playwright browser scenarios** against a local mock upstream, including the V2.9 Browser Skill Runner flow (direct GitHub mocks, native VFS skill injection, overwrite, errors, ephemeral mode), V2.7 right-sidebar terminal, V2.6 full Bash shell, and V2.5/V2.8's 59-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
+`npm test` runs **15 Vitest files / 280 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **21 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, native VFS skill injection, overwrite, errors, ephemeral mode), right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
 
-Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner through same-origin `/_skill/tree` discovery mocks, mocked raw data-plane responses, and zero browser `api.github.com` requests.
+Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline package loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner with zero browser `api.github.com` requests.
+
+## FAQ
+
+### Do I need an account or login? Where is my data stored?
+
+No account or login is required. Sessions, workspaces, and settings persist locally in browser OPFS on your device, and you can export or restore them anytime from Settings → General → Data management (Local backup).
+
+### Can the agent, shell, or Python read my DeepSeek API key?
+
+No. API keys live in a private IndexedDB vault physically separated from the VFS and OPFS. Agent tools, shell commands, search, and Python only see sentinel values, never the real key bytes.
+
+### Is it safe to run a third-party `SKILL.md` from GitHub?
+
+miuAgent fetches only plain-text files, validates paths, file count, size, UTF-8 text, and frontmatter, and shows a complete review card before installing anything into `/dsh/home/skills/<name>/`. Skills are instructions rather than native code, and any Python or shell commands they suggest run inside the same browser sandbox; still review the skill source before installing.
+
+### Is miuAgent affiliated with DeepSeek?
+
+No. miuAgent is an independent open-source web deployment powered by DeepSeek Harness under the MIT License. It is not affiliated with, endorsed by, or operated by DeepSeek.
 
 ## License & Credits
 
