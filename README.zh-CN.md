@@ -147,7 +147,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **15 个 Vitest 测试文件 / 279 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **21 条 Playwright 端到端场景**，包括 V2.9 Browser Skill Runner（GitHub 离线 Mock 直连、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、V2.7 右侧栏终端完整流程、V2.6 完整 Bash Shell 以及 V2.5/V2.8 的 59 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
+`npm test` 运行 **15 个 Vitest 测试文件 / 280 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **21 条 Playwright 端到端场景**，包括 V2.9 Browser Skill Runner（GitHub 离线 Mock 直连、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、V2.7 右侧栏终端完整流程、V2.6 完整 Bash Shell 以及 V2.5/V2.8 的 59 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线 wheel 加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复与伴生扩展桥接，并驱动 Browser Skill Runner 的同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock 与浏览器零 `api.github.com` 请求流程。
 

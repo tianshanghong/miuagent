@@ -1906,6 +1906,14 @@ test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/d
     expect(stdlibText).toMatch(/Bash result:\s*2\b/u)
     expect(wheelRequests).toHaveLength(0)
 
+    await sendMessage(wheelPage, "run bash: mkdir -p filecheck && printf \"from pathlib import Path\\nprint('PYFILE_OK', __file__, Path(__file__).resolve().parent.name)\\n\" > filecheck/run.py && python3 filecheck/run.py")
+    const pyFileReply = wheelPage.getByText('Bash result:', { exact: false }).last()
+    await expect(pyFileReply).toContainText('PYFILE_OK', { timeout: 60_000 })
+    const pyFileText = await pyFileReply.innerText()
+    expect(pyFileText).toContain('PYFILE_OK /dsh/workspace/deepseek-harness/default-workspace/filecheck/run.py filecheck')
+    expect(pyFileText).not.toContain('NameError')
+    expect(wheelRequests).toHaveLength(0)
+
     // Cold-start dynamic probe: no static import of lzma/sqlite3; replay resets
     // stdout so the final result contains only the successful attempt.
     const dynamicText = await runPythonSource(wheelPage, [

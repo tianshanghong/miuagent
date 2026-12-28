@@ -1237,6 +1237,20 @@ describe('Pyodide WebAssembly availability guard', () => {
     expect(source).toContain('Lockdown Mode')
     expect(source).toContain('Safari')
   })
+
+  it('defines __file__ to the absolute script path only for script invocations', () => {
+    const source = buildPyodideWorkerSource()
+    const scriptBlockStart = source.indexOf("if kind == 'script':")
+    const moduleBlockStart = source.indexOf("if kind == 'module':", scriptBlockStart)
+    expect(scriptBlockStart).toBeGreaterThan(-1)
+    expect(moduleBlockStart).toBeGreaterThan(scriptBlockStart)
+    const scriptBlock = source.slice(scriptBlockStart, moduleBlockStart)
+    const assignIndex = scriptBlock.indexOf("main_mod.__dict__['__file__'] = script_abs")
+    const execIndex = scriptBlock.indexOf("exec(compile(source, script_abs, 'exec'), main_mod.__dict__)")
+    expect(assignIndex).toBeGreaterThan(-1)
+    expect(execIndex).toBeGreaterThan(assignIndex)
+    expect(source.match(/main_mod\.__dict__\['__file__'\]/gu)).toHaveLength(1)
+  })
 })
 
 describe('PyodideSandbox wheel cache and generation isolation', () => {

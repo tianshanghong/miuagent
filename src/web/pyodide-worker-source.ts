@@ -203,6 +203,7 @@ def __dsh_main():
                     return 2
                 sys.argv = [script] + py_args
                 script_abs = os.path.abspath(script)
+                main_mod.__dict__['__file__'] = script_abs
                 sys.path.insert(0, os.path.dirname(script_abs) or cwd)
                 exec(compile(source, script_abs, 'exec'), main_mod.__dict__)
                 return 0
