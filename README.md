@@ -149,7 +149,7 @@ npx tsc --noEmit
 
 `npm test` runs **15 Vitest files / 279 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **21 Playwright browser scenarios** against a local mock upstream, including the V2.9 Browser Skill Runner flow (direct GitHub mocks, native VFS skill injection, overwrite, errors, ephemeral mode), V2.7 right-sidebar terminal, V2.6 full Bash shell, and V2.5/V2.8's 59-wheel offline on-demand Python loading and real multi-page `document_render` PDF flow.
 
-Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner with mocked GitHub traffic and zero backend skill endpoints.
+Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline wheel loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner through same-origin `/_skill/tree` discovery mocks, mocked raw data-plane responses, and zero browser `api.github.com` requests.
 
 ## License & Credits
 

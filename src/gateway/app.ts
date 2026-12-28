@@ -857,13 +857,19 @@ interface GitHubSkillTreeEntry {
   readonly url?: unknown
 }
 
-function skillTreeCacheKey(owner: string, repo: string, ref: string | undefined, dirPath: string): string {
+function skillTreeCacheKey(
+  origin: string,
+  owner: string,
+  repo: string,
+  ref: string | undefined,
+  dirPath: string,
+): string {
   const params = new URLSearchParams()
   params.set('owner', owner)
   params.set('repo', repo)
   if (ref !== undefined) params.set('ref', ref)
   if (dirPath !== '') params.set('path', dirPath)
-  return `https://miuagent.internal/_skill/tree?${params.toString()}`
+  return `${origin}/__cache/skill-tree/v1?${params.toString()}`
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -1178,7 +1184,8 @@ export function createGatewayApp(config: GatewayConfig): Hono {
       return errorResponse(400, 'invalid_request_error', validation.message, {}, 'invalid_url')
     }
     const { owner, repo, ref, dirPath } = validation
-    const cacheKey = skillTreeCacheKey(owner, repo, ref, dirPath)
+    const requestOrigin = new URL(c.req.url).origin
+    const cacheKey = skillTreeCacheKey(requestOrigin, owner, repo, ref, dirPath)
     const freshTtlMs = Math.max(0, config.skillTreeCacheTtlSec * 1000)
 
     let cachedEnvelope: SkillTreeCacheEnvelope | undefined
@@ -1217,6 +1224,7 @@ export function createGatewayApp(config: GatewayConfig): Hono {
     const githubToken = typeof config.githubToken === 'string' && config.githubToken.length > 0
       ? config.githubToken
       : undefined
+    let useToken = githubToken !== undefined
     let subrequests = 0
 
     const storeSkillTreeEnvelope = async (key: string, envelope: SkillTreeCacheEnvelope): Promise<void> => {
@@ -1247,7 +1255,6 @@ export function createGatewayApp(config: GatewayConfig): Hono {
         throw new SkillTreeLimitExceededError('Skill tree exceeds directory request budget')
       }
       subrequests += 1
-      let sendToken = githubToken !== undefined
       let conditionalEtag = ifNoneMatch
       let conditionalSent = conditionalEtag !== undefined
       const doFetch = async (): Promise<Response> => {
@@ -1255,7 +1262,7 @@ export function createGatewayApp(config: GatewayConfig): Hono {
         headers.set('Accept', 'application/vnd.github+json')
         headers.set('User-Agent', 'miuagent-skill-tree/1')
         headers.set('X-GitHub-Api-Version', '2022-11-28')
-        if (sendToken && githubToken !== undefined) {
+        if (useToken && githubToken !== undefined) {
           headers.set('Authorization', `Bearer ${githubToken}`)
         }
         if (conditionalEtag !== undefined) headers.set('If-None-Match', conditionalEtag)
@@ -1271,13 +1278,13 @@ export function createGatewayApp(config: GatewayConfig): Hono {
         }
       }
       let response = await doFetch()
-      if (response.status === 401 && sendToken) {
+      if (response.status === 401 && useToken) {
         console.warn('dsh-web skill tree: GitHub token rejected (401); retrying anonymously')
         if (subrequests >= SKILL_MAX_TREE_SUBREQUESTS) {
           throw new SkillTreeLimitExceededError('Skill tree exceeds directory request budget')
         }
         subrequests += 1
-        sendToken = false
+        useToken = false
         conditionalEtag = undefined
         conditionalSent = false
         response = await doFetch()
@@ -1346,10 +1353,22 @@ export function createGatewayApp(config: GatewayConfig): Hono {
     } catch {
       return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not valid JSON', {}, 'invalid_skill')
     }
-    const hasRootSkill = rootEntries.some(raw => raw !== null && typeof raw === 'object'
-      && (raw as { type?: unknown }).type === 'file' && (raw as { name?: unknown }).name === 'SKILL.md')
+    let hasRootSkill = false
+    let rootSkillSize: unknown
+    for (const raw of rootEntries) {
+      if (raw === null || typeof raw !== 'object') continue
+      const entry = raw as { type?: unknown; name?: unknown; size?: unknown }
+      if (entry.type === 'file' && entry.name === 'SKILL.md') {
+        hasRootSkill = true
+        rootSkillSize = entry.size
+        break
+      }
+    }
     if (!hasRootSkill) {
       return errorResponse(422, 'invalid_request_error', 'The skill root is missing SKILL.md', {}, 'invalid_skill')
+    }
+    if (typeof rootSkillSize === 'number' && Number.isFinite(rootSkillSize) && rootSkillSize > SKILL_MAX_TOTAL_BYTES) {
+      return errorResponse(422, 'invalid_request_error', 'SKILL.md exceeds the total size limit', {}, 'limit_exceeded')
     }
 
     const resolvedRef = ref ?? extractGitHubTreeRef(rootEntries) ?? 'HEAD'

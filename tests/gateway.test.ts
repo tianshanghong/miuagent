@@ -1284,26 +1284,38 @@ describe('GET /_skill/tree skill discovery plane', () => {
     expect(calls[1]?.get('authorization')).toBe('Bearer ghp_secret_token')
   })
 
-  it('retries anonymously once on a 401 from an expired token without leaking it', async () => {
+  it('retries anonymously once on a 401 from an expired token and stays anonymous for later subdirectories', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const headersSeen: Headers[] = []
     let upstreamCalls = 0
-    const fetchImpl: typeof fetch = async (_input, init) => {
+    const fetchImpl: typeof fetch = async (input, init) => {
       upstreamCalls += 1
       headersSeen.push(new Headers(init?.headers))
+      const url = requestUrl(input)
       if (upstreamCalls === 1) return new Response('unauthorized', { status: 401 })
-      return json([{ name: 'SKILL.md', type: 'file', size: 5 }])
+      if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 20 },
+          { name: 'templates', type: 'dir', size: 0 },
+        ])
+      }
+      if (url === 'https://api.github.com/repos/octo/repo/contents/templates?ref=HEAD') {
+        return json([{ name: 'out.j2', type: 'file', size: 10 }])
+      }
+      throw new Error(`unexpected upstream ${url}`)
     }
     try {
       const { app } = makeApp({ GITHUB_TOKEN: 'ghp_expired_secret' }, { fetchImpl })
       const response = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
       expect(response.status).toBe(200)
-      expect(upstreamCalls).toBe(2)
+      expect(await response.json()).toMatchObject({ files: ['SKILL.md', 'templates/out.j2'] })
+      expect(upstreamCalls).toBe(3)
       expect(headersSeen[0]?.get('authorization')).toBe('Bearer ghp_expired_secret')
       expect(headersSeen[1]?.get('authorization')).toBeNull()
+      expect(headersSeen[2]?.get('authorization')).toBeNull()
       const logged = JSON.stringify(warn.mock.calls)
       expect(logged).not.toContain('ghp_expired_secret')
-      expect(warn).toHaveBeenCalled()
+      expect(warn).toHaveBeenCalledTimes(1)
     } finally {
       warn.mockRestore()
     }
@@ -1417,6 +1429,21 @@ describe('GET /_skill/tree skill discovery plane', () => {
     expect(tooManyDirs.status).toBe(422)
     expect((await tooManyDirs.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
     expect(manyDirUrls.length).toBeLessThanOrEqual(10)
+
+    let oversizedRootCalls = 0
+    const oversizedRoot = makeApp({}, {
+      fetchImpl: async () => {
+        oversizedRootCalls += 1
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 70_000 },
+          { name: 'templates', type: 'dir', size: 0 },
+        ])
+      },
+    })
+    const oversizedSkill = await oversizedRoot.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(oversizedSkill.status).toBe(422)
+    expect((await oversizedSkill.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+    expect(oversizedRootCalls).toBe(1)
   })
 
   it('maps GitHub 403 remaining=0 and 429 to 429 rate_limit, and enforces per-IP skillTreeRpm', async () => {
@@ -1488,6 +1515,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
     expect(await second.json()).toEqual(envelope.payload)
     expect(upstreamUrls).toHaveLength(1)
     expect(cache.matchCalls[0]).toBe(cache.matchCalls[1])
+    expect(cache.matchCalls[0]).toBe('http://localhost/__cache/skill-tree/v1?owner=octo&repo=repo')
     expect(cache.matchCalls[0]).not.toContain('foo=bar')
     expect(cache.putCalls).toHaveLength(1)
   })
@@ -1710,6 +1738,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
       expect(assetCalls).toBe(0)
       expect(upstreamCalls).toBe(1)
       expect(cacheStore.size).toBe(1)
+      expect([...cacheStore.keys()][0]).toBe('https://miuagent.com/__cache/skill-tree/v1?owner=octo&repo=repo')
       const cached = await handleCloudflareRequest(request(), env)
       expect(cached.status).toBe(200)
       expect(await cached.json()).toMatchObject({ files: ['SKILL.md'] })
