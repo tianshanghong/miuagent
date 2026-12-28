@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Run DeepSeek Harness Online in Your Browser — miuAgent</title>
-    <meta name="description" content="Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP." />
+    <meta name="description" content="Run DeepSeek Harness (dsh) online in your browser with zero install or login. Local OPFS workspace, Bash, offline Python, PDF, BYOK vault, and GitHub Skills." />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="canonical" href="https://miuagent.com/" />
     <link rel="alternate" hreflang="en" href="https://miuagent.com/" />
@@ -15,14 +15,14 @@
     <meta property="og:locale" content="en_US" />
     <meta property="og:url" content="https://miuagent.com/" />
     <meta property="og:title" content="Run DeepSeek Harness Online in Your Browser — miuAgent" />
-    <meta property="og:description" content="Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP." />
+    <meta property="og:description" content="Run DeepSeek Harness (dsh) online in your browser with zero install or login. Local OPFS workspace, Bash, offline Python, PDF, BYOK vault, and GitHub Skills." />
     <meta property="og:image" content="https://miuagent.com/og-card.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="miuAgent — browser-local DeepSeek Harness workspace" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Run DeepSeek Harness Online in Your Browser — miuAgent" />
-    <meta name="twitter:description" content="Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP." />
+    <meta name="twitter:description" content="Run DeepSeek Harness (dsh) online in your browser with zero install or login. Local OPFS workspace, Bash, offline Python, PDF, BYOK vault, and GitHub Skills." />
     <meta name="twitter:image" content="https://miuagent.com/og-card.png" />
     <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
@@ -75,36 +75,6 @@
           </a>
         </div>
       </figure>
-
-      <section class="block" id="skills" aria-labelledby="skills-title">
-        <h2 id="skills-title">Run a GitHub Skill in one click</h2>
-        <p class="block-intro">Load a standard <code>SKILL.md</code> bundle straight from GitHub into your browser-local workspace. The page fetches plain-text files directly from GitHub, shows a safe review card before anything is written, and opens a prefilled session with the skill installed.</p>
-        <form class="skill-form" action="/app" method="get">
-          <label for="skill-gh-input">GitHub skill path or URL</label>
-          <div class="skill-form-row">
-            <input id="skill-gh-input" name="gh" type="text" placeholder="owner/repo/main/skills/invoice-pdf-extractor" autocomplete="off" spellcheck="false" required />
-            <button class="button button-primary" type="submit">Load Skill →</button>
-          </div>
-        </form>
-        <div class="skill-cards">
-          <article class="card skill-card">
-            <h3>Invoice PDF Extractor</h3>
-            <p>Generate a sample invoice PDF and extract the number, vendor, dates, and total offline with <code>fpdf2</code> + PyMuPDF.</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor">Try invoice-pdf-extractor →</a>
-          </article>
-          <article class="card skill-card">
-            <h3>CSV Reconcile</h3>
-            <p>Compare a bank export against a ledger CSV with standard-library Python and report matches, mismatches, and leftovers.</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile">Try csv-reconcile →</a>
-          </article>
-          <article class="card skill-card">
-            <h3>Workspace Organizer</h3>
-            <p>Scan a directory and print a read-only, review-first organization plan grouped by file type without moving anything.</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer">Try workspace-organizer →</a>
-          </article>
-        </div>
-        <p class="badge-template">README badge: <a href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor"><img src="/badge-run-skill.svg" alt="Run in miuAgent" width="196" height="32" /></a> <code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)</code></p>
-      </section>
 
       <section class="block" id="comparison" aria-labelledby="comparison-title">
         <h2 id="comparison-title">Three ways to run DeepSeek Harness</h2>
@@ -171,6 +141,36 @@
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section class="block" id="skills" aria-labelledby="skills-title">
+        <h2 id="skills-title">Run a GitHub Skill in one click</h2>
+        <p class="block-intro">Load a standard <code>SKILL.md</code> bundle straight from GitHub into your browser-local workspace. The page fetches plain-text files directly from GitHub, shows a safe review card before anything is written, and opens a prefilled session with the skill installed.</p>
+        <form class="skill-form" action="/app" method="get">
+          <label for="skill-gh-input">GitHub skill path or URL</label>
+          <div class="skill-form-row">
+            <input id="skill-gh-input" name="gh" type="text" placeholder="owner/repo/main/skills/invoice-pdf-extractor" autocomplete="off" spellcheck="false" required />
+            <button class="button button-primary" type="submit">Load Skill →</button>
+          </div>
+        </form>
+        <div class="skill-cards">
+          <article class="card skill-card">
+            <h3>Invoice PDF Extractor</h3>
+            <p>Generate a sample invoice PDF and extract the number, vendor, dates, and total offline with <code>fpdf2</code> + PyMuPDF.</p>
+            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor">Try invoice-pdf-extractor →</a>
+          </article>
+          <article class="card skill-card">
+            <h3>CSV Reconcile</h3>
+            <p>Compare a bank export against a ledger CSV with standard-library Python and report matches, mismatches, and leftovers.</p>
+            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile">Try csv-reconcile →</a>
+          </article>
+          <article class="card skill-card">
+            <h3>Workspace Organizer</h3>
+            <p>Scan a directory and print a read-only, review-first organization plan grouped by file type without moving anything.</p>
+            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer">Try workspace-organizer →</a>
+          </article>
+        </div>
+        <p class="badge-template">README badge: <a href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor"><img src="/badge-run-skill.svg" alt="Run in miuAgent" width="196" height="32" /></a> <code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)</code></p>
       </section>
 
       <section class="block" id="privacy" aria-labelledby="privacy-title">

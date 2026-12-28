@@ -1,24 +1,21 @@
 # miuAgent
 
-> Zero-install, browser-local runtime for DeepSeek Harness (dsh). MIT-licensed, not affiliated with DeepSeek.
+> Zero-install, browser-local runtime for DeepSeek Harness (dsh) with one-click GitHub Skill runner. MIT-licensed, not affiliated with DeepSeek.
 
-## Capabilities
-- Runs the full dsh agent runtime in a browser Web Worker; OPFS workspace persistence; optional local folder mount on desktop Chromium.
-- Full Bash shell (just-bash) plus a right-sidebar interactive terminal (xterm.js).
-- Double-sandboxed Python 3.13 (Pyodide) with 59 SHA-256-verified offline wheels loaded on demand (numpy, pandas, matplotlib, scipy, scikit-learn, PyMuPDF, reportlab, openpyxl, python-docx, python-pptx, and more).
-- Browser-native PDF rendering (PDF.js behind virtual pdfinfo / pdftoppm), including multi-page and CJK PDFs.
-- Private IndexedDB key vault with sentinel-only VFS; origin-bound MCP; optional companion extension for no-CORS MCP servers (Chrome Web Store).
-- MIT licensed; self-host on Node.js or Cloudflare Workers.
+miuAgent runs the full dsh agent runtime inside a browser Web Worker with local OPFS persistence, full Bash shell (`just-bash`) + interactive terminal, double-sandboxed offline Python (Pyodide), browser-native PDF rendering, private IndexedDB BYOK key vault, and origin-bound remote MCP.
 
-## Core links
-- Landing (EN): https://miuagent.com/
-- Landing (ZH): https://miuagent.com/zh
-- Launch app: https://miuagent.com/app
-- Source: https://github.com/tianshanghong/miuagent
-- Companion extension (Chrome Web Store): https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
-- Companion extension (.zip fallback): https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
+## Core Pages
+- [Landing Page (EN)](https://miuagent.com/): Overview, architecture comparison, privacy model, and GitHub Skill launcher.
+- [Landing Page (ZH)](https://miuagent.com/zh): Chinese overview and feature guide.
+- [Browser Workspace](https://miuagent.com/app): Launch the local-first DeepSeek Harness workspace directly in the browser.
+- [Source Code](https://github.com/tianshanghong/miuagent): MIT-licensed source repository and self-hosting guide (Node.js / Cloudflare Workers).
 
-## Boundaries
-- Workspaces and sessions persist locally in browser OPFS; BYOK keys live in a private IndexedDB vault.
-- Desktop Chromium supports native local folder mounts; Safari/iOS/Firefox use OPFS and backup transfer.
-- Remote MCP supports Streamable HTTP; stdio servers and native desktop processes are not available in the browser.
+## GitHub Skill Runner
+- [Skill Runner URL Pattern](https://miuagent.com/app?gh=owner/repo/branch/path): Load any plain-text `SKILL.md` bundle from GitHub with a review card before local install.
+- [Invoice PDF Extractor](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor): Built-in offline PDF invoice generation and extraction skill.
+- [CSV Reconcile](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile): Built-in bank-statement vs ledger CSV reconciliation skill.
+- [Workspace Organizer](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer): Built-in read-only directory organization planner.
+
+## Companion Extension
+- [Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea): Optional MV3 bridge for remote or localhost MCP servers without CORS headers.
+- [Offline ZIP Package](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip): Manual unpacked installation fallback for Chromium browsers.

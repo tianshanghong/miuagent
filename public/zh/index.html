@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent</title>
-    <meta name="description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。" />
+    <meta name="description" content="DeepSeek Harness 网页版：免安装免登录，浏览器本地运行。支持 OPFS、Bash、离线 Python、BYOK 密钥隔离与一键运行 GitHub Skill。" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="canonical" href="https://miuagent.com/zh" />
     <link rel="alternate" hreflang="en" href="https://miuagent.com/" />
@@ -15,14 +15,14 @@
     <meta property="og:locale" content="zh_CN" />
     <meta property="og:url" content="https://miuagent.com/zh" />
     <meta property="og:title" content="DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent" />
-    <meta property="og:description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。" />
+    <meta property="og:description" content="DeepSeek Harness 网页版：免安装免登录，浏览器本地运行。支持 OPFS、Bash、离线 Python、BYOK 密钥隔离与一键运行 GitHub Skill。" />
     <meta property="og:image" content="https://miuagent.com/og-card.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="miuAgent 浏览器本地 DeepSeek Harness 工作台" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent" />
-    <meta name="twitter:description" content="miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。" />
+    <meta name="twitter:description" content="DeepSeek Harness 网页版：免安装免登录，浏览器本地运行。支持 OPFS、Bash、离线 Python、BYOK 密钥隔离与一键运行 GitHub Skill。" />
     <meta name="twitter:image" content="https://miuagent.com/og-card.png" />
     <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
@@ -75,36 +75,6 @@
           </a>
         </div>
       </figure>
-
-      <section class="block" id="skills" aria-labelledby="skills-title">
-        <h2 id="skills-title">一键运行 GitHub Skill</h2>
-        <p class="block-intro">直接从 GitHub 拉取标准 <code>SKILL.md</code> 纯文本技能包到浏览器本地工作台。页面会先展示安全审查启动卡，点击安装后才写入本地并预填工作台会话。</p>
-        <form class="skill-form" action="/app" method="get">
-          <label for="skill-gh-input">GitHub Skill 路径或链接</label>
-          <div class="skill-form-row">
-            <input id="skill-gh-input" name="gh" type="text" placeholder="owner/repo/main/skills/invoice-pdf-extractor" autocomplete="off" spellcheck="false" required />
-            <button class="button button-primary" type="submit">加载 Skill →</button>
-          </div>
-        </form>
-        <div class="skill-cards">
-          <article class="card skill-card">
-            <h3>Invoice PDF Extractor</h3>
-            <p>离线用 <code>fpdf2</code> + PyMuPDF 生成示例发票 PDF，并提取发票号、开票方、日期与总额。</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor">试跑 invoice-pdf-extractor →</a>
-          </article>
-          <article class="card skill-card">
-            <h3>CSV Reconcile</h3>
-            <p>用标准库 Python 对比银行流水与账本 CSV，输出匹配、金额差异与未匹配条目。</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile">试跑 csv-reconcile →</a>
-          </article>
-          <article class="card skill-card">
-            <h3>Workspace Organizer</h3>
-            <p>只读扫描目录，按文件类型输出可审查的整理计划，不移动也不删除任何文件。</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer">试跑 workspace-organizer →</a>
-          </article>
-        </div>
-        <p class="badge-template">README 徽章：<a href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor"><img src="/badge-run-skill.svg" alt="Run in miuAgent" width="196" height="32" /></a> <code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)</code></p>
-      </section>
 
       <section class="block" id="comparison" aria-labelledby="comparison-title">
         <h2 id="comparison-title">三种运行 DeepSeek Harness 的方式</h2>
@@ -171,6 +141,36 @@
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section class="block" id="skills" aria-labelledby="skills-title">
+        <h2 id="skills-title">一键运行 GitHub Skill</h2>
+        <p class="block-intro">直接从 GitHub 拉取标准 <code>SKILL.md</code> 纯文本技能包到浏览器本地工作台。页面会先展示安全审查启动卡，点击安装后才写入本地并预填工作台会话。</p>
+        <form class="skill-form" action="/app" method="get">
+          <label for="skill-gh-input">GitHub Skill 路径或链接</label>
+          <div class="skill-form-row">
+            <input id="skill-gh-input" name="gh" type="text" placeholder="owner/repo/main/skills/invoice-pdf-extractor" autocomplete="off" spellcheck="false" required />
+            <button class="button button-primary" type="submit">加载 Skill →</button>
+          </div>
+        </form>
+        <div class="skill-cards">
+          <article class="card skill-card">
+            <h3>Invoice PDF Extractor</h3>
+            <p>离线用 <code>fpdf2</code> + PyMuPDF 生成示例发票 PDF，并提取发票号、开票方、日期与总额。</p>
+            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor">试跑 invoice-pdf-extractor →</a>
+          </article>
+          <article class="card skill-card">
+            <h3>CSV Reconcile</h3>
+            <p>用标准库 Python 对比银行流水与账本 CSV，输出匹配、金额差异与未匹配条目。</p>
+            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile">试跑 csv-reconcile →</a>
+          </article>
+          <article class="card skill-card">
+            <h3>Workspace Organizer</h3>
+            <p>只读扫描目录，按文件类型输出可审查的整理计划，不移动也不删除任何文件。</p>
+            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer">试跑 workspace-organizer →</a>
+          </article>
+        </div>
+        <p class="badge-template">README 徽章：<a href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor"><img src="/badge-run-skill.svg" alt="Run in miuAgent" width="196" height="32" /></a> <code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)</code></p>
       </section>
 
       <section class="block" id="privacy" aria-labelledby="privacy-title">

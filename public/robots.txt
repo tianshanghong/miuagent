@@ -3,5 +3,6 @@ Allow: /
 Disallow: /_quota/
 Disallow: /anthropic/
 Disallow: /v1/tools/
+Disallow: /_skill/
 
 Sitemap: https://miuagent.com/sitemap.xml

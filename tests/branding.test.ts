@@ -697,12 +697,14 @@ describe('packed miuAgent brand assets', () => {
     expect(landingCss).toContain('@font-face')
     expect(landingCss).toContain("font-family: 'Newsreader'")
     expect(landingCss).toContain("font-family: 'Inter'")
+    expect(landingCss).toContain('--primary-text: #B44720')
+    expect(landingCss).toContain('--text-muted: #6B6259')
     const landingPages = [
       {
         path: 'index.html',
         lang: 'en',
         title: 'Run DeepSeek Harness Online in Your Browser — miuAgent',
-        description: 'Run DeepSeek Harness (dsh) in your browser — zero install or login. Local OPFS workspace, Bash shell + terminal, 59-wheel Python 3.13 sandbox, PDF rendering, BYOK key vault, remote MCP.',
+        description: 'Run DeepSeek Harness (dsh) online in your browser with zero install or login. Local OPFS workspace, Bash, offline Python, PDF, BYOK vault, and GitHub Skills.',
         canonical: 'https://miuagent.com/',
         extra: [
           'Not affiliated with DeepSeek',
@@ -716,7 +718,7 @@ describe('packed miuAgent brand assets', () => {
         path: 'zh/index.html',
         lang: 'zh-Hans',
         title: 'DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent',
-        description: 'miuAgent 是独立开源的 DeepSeek Harness (dsh) 浏览器本地运行时：免安装、免登录，支持 OPFS 工作区、Bash 终端、59 个离线 Python 3.13 wheel 沙盒、PDF 渲染、BYOK 密钥隔离与远端 MCP。',
+        description: 'DeepSeek Harness 网页版：免安装免登录，浏览器本地运行。支持 OPFS、Bash、离线 Python、BYOK 密钥隔离与一键运行 GitHub Skill。',
         canonical: 'https://miuagent.com/zh',
         extra: [
           '立即打开工作台',
@@ -730,6 +732,10 @@ describe('packed miuAgent brand assets', () => {
       const html = readFileSync(resolve(process.cwd(), 'public', page.path), 'utf8')
       expect(html, page.path).not.toMatch(/<script/iu)
       expect(html).toContain(`<html lang="${page.lang}">`)
+      const comparisonIndex = html.indexOf('id="comparison"')
+      const skillsIndex = html.indexOf('id="skills"')
+      expect(comparisonIndex, page.path).toBeGreaterThan(-1)
+      expect(skillsIndex, page.path).toBeGreaterThan(comparisonIndex)
       expect(html).toContain(`<title>${page.title}</title>`)
       expect(html).toContain(`<meta name="description" content="${page.description}" />`)
       expect(html).toContain(`<link rel="canonical" href="${page.canonical}" />`)
@@ -806,6 +812,7 @@ describe('packed miuAgent brand assets', () => {
     const robots = readFileSync(resolve(process.cwd(), 'public', 'robots.txt'), 'utf8')
     expect(robots).toContain('Sitemap: https://miuagent.com/sitemap.xml')
     expect(robots).toContain('Disallow: /_quota/')
+    expect(robots).toContain('Disallow: /_skill/')
     expect(robots).not.toContain('Disallow: /app')
     const sitemap = readFileSync(resolve(process.cwd(), 'public', 'sitemap.xml'), 'utf8')
     expect(sitemap).toContain('<loc>https://miuagent.com/</loc>')
@@ -827,6 +834,8 @@ describe('packed miuAgent brand assets', () => {
     expect(llms).toContain('https://github.com/tianshanghong/miuagent')
     expect(llms).toContain('https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea')
     expect(llms).toContain('https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip')
+    expect(llms).toMatch(/\[[^\]]+\]\(https:\/\//u)
+    expect(llms).toContain('/app?gh=')
     expect(llms.split('\n').filter(line => line.trim() !== '').length).toBeLessThanOrEqual(20)
 
     for (const [file, other] of [['README.md', './README.zh-CN.md'], ['README.zh-CN.md', './README.md']] as const) {
