@@ -1,20 +1,21 @@
 /**
- * Lazy Browser Skill Runner: parses GitHub skill links, fetches a bounded
- * text-only skill bundle directly from api.github.com / raw.githubusercontent.com,
- * and renders the zero-click safe launch card. Only loaded when `/app` has a
- * non-empty `?gh=` query parameter.
+ * Lazy Browser Skill Runner: parses GitHub skill links, fetches bounded
+ * directory metadata from the same-origin discovery endpoint and pulls file
+ * bodies directly from raw.githubusercontent.com, then renders the zero-click
+ * safe launch card. Only loaded when `/app` has a non-empty `?gh=` parameter.
  */
 import { parse as parseYaml } from 'yaml'
 import type { PageToWorkerFrame } from '../shared/protocol.ts'
 import type { EarlyAccessInterest, EarlyAccessLocale } from '../shared/early-access.ts'
 import {
-  SKILL_BINARY_EXTS,
-  SKILL_IGNORED_DIRS,
-  SKILL_MAX_DEPTH,
+  GITHUB_OWNER_PATTERN,
+  GITHUB_REF_PATTERN,
+  GITHUB_REPO_PATTERN,
   SKILL_MAX_FILES,
-  SKILL_MAX_SUBREQUESTS,
   SKILL_MAX_TOTAL_BYTES,
+  SKILL_TREE_PATH,
   decodeUtf8TextStrict,
+  encodeGitHubRepoPath,
   isValidSkillName,
   validateSkillInstallPayload,
   validateSkillRelativePath,
@@ -85,9 +86,6 @@ export interface FetchSkillBundleOptions {
 }
 
 const TIMEOUT_MS = 8_000
-const OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/u
-const REPO_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
-const REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/u
 
 function invalidUrl(message: string): never {
@@ -112,17 +110,19 @@ function decodePathSegment(raw: string): string {
 }
 
 function validateOwner(owner: string): string {
-  if (!OWNER_PATTERN.test(owner)) invalidUrl('Invalid GitHub owner')
+  if (owner.length < 1 || owner.length > 39 || !GITHUB_OWNER_PATTERN.test(owner)) invalidUrl('Invalid GitHub owner')
   return owner
 }
 
 function validateRepo(repo: string): string {
-  if (!REPO_PATTERN.test(repo) || repo === '.' || repo === '..') invalidUrl('Invalid GitHub repository')
+  if (repo.length < 1 || repo.length > 100 || repo === '.' || repo === '..' || !GITHUB_REPO_PATTERN.test(repo)) {
+    invalidUrl('Invalid GitHub repository')
+  }
   return repo
 }
 
 function validateRef(ref: string): string {
-  if (!REF_PATTERN.test(ref)) invalidUrl('Invalid Git ref')
+  if (ref.length < 1 || ref.length > 128 || !GITHUB_REF_PATTERN.test(ref)) invalidUrl('Invalid Git ref')
   return ref
 }
 
@@ -132,7 +132,9 @@ function validateDirSegments(segments: readonly string[]): string {
       invalidUrl('Invalid directory segment')
     }
   }
-  return segments.join('/')
+  const dirPath = segments.join('/')
+  if (dirPath.length > 512 || segments.length > 16) invalidUrl('Directory path is too long')
+  return dirPath
 }
 
 function validateShorthandSegment(raw: string, label: string): string {
@@ -324,50 +326,75 @@ export function parseAndValidateSkillMd(content: string): ParsedSkillMd {
   }
 }
 
-// ── GitHub direct fetch ──────────────────────────────────────────────────────
-
-class RateLimitSignal extends Error {}
-
-function encodeRepoPath(path: string): string {
-  if (path === '') return ''
-  return path.split('/').map(segment => encodeURIComponent(segment)).join('/')
-}
-
-function encodeDirPath(dirPath: string): string {
-  return encodeRepoPath(dirPath)
-}
-
-function extractRefFromEntries(entries: readonly unknown[]): string | undefined {
-  const first = entries[0]
-  if (first === null || typeof first !== 'object') return undefined
-  const url = (first as { url?: unknown }).url
-  if (typeof url !== 'string') return undefined
-  try {
-    const ref = new URL(url).searchParams.get('ref')
-    return ref !== null && ref.length > 0 ? ref : undefined
-  } catch {
-    return undefined
-  }
-}
+// ── GitHub discovery + raw data fetch ───────────────────────────────────────
 
 function isRateLimited(response: Response): boolean {
   return response.status === 429
     || (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0')
 }
 
-interface ListingEntry {
-  readonly name?: unknown
-  readonly type?: unknown
-  readonly size?: unknown
-  readonly url?: unknown
+async function readTreeErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const parsed = await response.json() as unknown
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    const error = (parsed as { error?: unknown }).error
+    if (error === null || typeof error !== 'object' || Array.isArray(error)) return undefined
+    const code = (error as { code?: unknown }).code
+    return typeof code === 'string' ? code : undefined
+  } catch {
+    return undefined
+  }
 }
 
-interface FileDescriptor {
-  readonly relPath: string
-  readonly rootSkill: boolean
+interface ValidatedSkillTree {
+  readonly ref: string
+  readonly files: readonly string[]
+  readonly skippedFiles: readonly string[]
 }
 
-/** Fetch a GitHub-hosted skill bundle directly from the browser. */
+function validateSkillTreePayload(raw: unknown): ValidatedSkillTree {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    invalidSkill('Skill tree response must be a JSON object')
+  }
+  const payload = raw as Record<string, unknown>
+  const ref = payload.ref
+  if (typeof ref !== 'string' || ref.length === 0 || ref.length > 128 || !GITHUB_REF_PATTERN.test(ref)) {
+    invalidSkill('Skill tree response has an invalid ref')
+  }
+  const rawFiles = payload.files
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    invalidSkill('Skill tree response must list files')
+  }
+  if (rawFiles.length > SKILL_MAX_FILES) {
+    throw new SkillRunnerError('limit_exceeded', `Skill may contain at most ${String(SKILL_MAX_FILES)} files`)
+  }
+  const seen = new Set<string>()
+  const files: string[] = []
+  for (const item of rawFiles) {
+    if (typeof item !== 'string' || validateSkillRelativePath(item) !== item) {
+      invalidSkill('Skill tree response has an invalid file path')
+    }
+    if (seen.has(item)) invalidSkill('Skill tree response has duplicate file paths')
+    seen.add(item)
+    files.push(item)
+  }
+  if (!seen.has('SKILL.md')) invalidSkill('Skill tree response is missing SKILL.md')
+  const skillIndex = files.indexOf('SKILL.md')
+  if (skillIndex > 0) {
+    files.splice(skillIndex, 1)
+    files.unshift('SKILL.md')
+  }
+  let skippedFiles: string[] = []
+  if (payload.skippedFiles !== undefined) {
+    if (!Array.isArray(payload.skippedFiles) || payload.skippedFiles.some(item => typeof item !== 'string')) {
+      invalidSkill('Skill tree response has invalid skippedFiles')
+    }
+    skippedFiles = payload.skippedFiles as string[]
+  }
+  return { ref, files, skippedFiles }
+}
+
+/** Fetch a skill bundle via same-origin /_skill/tree discovery plus direct raw data. */
 export async function fetchGitHubSkillBundle(
   rawGh: string,
   options: FetchSkillBundleOptions = {},
@@ -377,13 +404,8 @@ export async function fetchGitHubSkillBundle(
   const cacheMode: RequestCache = options.reload === true ? 'reload' : 'default'
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS
   const encoder = new TextEncoder()
-  let subrequests = 0
 
-  async function githubGet(url: string): Promise<Response> {
-    if (subrequests >= SKILL_MAX_SUBREQUESTS) {
-      throw new SkillRunnerError('limit_exceeded', `Skill fetch exceeds ${String(SKILL_MAX_SUBREQUESTS)} requests`)
-    }
-    subrequests += 1
+  async function request(url: string): Promise<Response> {
     if (options.signal?.aborted === true) {
       throw new SkillRunnerError('network_error', 'Skill fetch aborted')
     }
@@ -407,7 +429,7 @@ export async function fetchGitHubSkillBundle(
     } catch (error) {
       if (error instanceof SkillRunnerError) throw error
       const message = timedOut
-        ? `GitHub request timed out after ${String(timeoutMs)}ms`
+        ? `Skill request timed out after ${String(timeoutMs)}ms`
         : error instanceof Error ? error.message : String(error)
       throw new SkillRunnerError('network_error', message, { cause: error })
     } finally {
@@ -416,75 +438,18 @@ export async function fetchGitHubSkillBundle(
     }
   }
 
-  async function fetchContents(repoDirPath: string, ref: string | undefined): Promise<ListingEntry[]> {
-    const encodedDir = encodeDirPath(repoDirPath)
-    const url = `https://api.github.com/repos/${spec.owner}/${spec.repo}/contents/${encodedDir}${ref !== undefined ? `?ref=${encodeURIComponent(ref)}` : ''}`
-    const response = await githubGet(url)
-    if (response.status === 404) throw new SkillRunnerError('not_found', 'GitHub skill folder was not found')
-    if (isRateLimited(response)) throw new RateLimitSignal('GitHub API rate limit')
-    if (!response.ok) {
-      throw new SkillRunnerError('http_error', `GitHub API returned ${String(response.status)}`)
-    }
-    let payload: unknown
-    try {
-      payload = await response.json()
-    } catch {
-      invalidSkill('GitHub API returned invalid JSON')
-    }
-    if (!Array.isArray(payload)) invalidSkill('GitHub contents response is not a directory listing')
-    return payload as ListingEntry[]
-  }
-
-  function inspectListing(
-    entries: readonly ListingEntry[],
-    relDir: string,
-    skipped: string[],
-  ): { files: FileDescriptor[]; dirs: string[] } {
-    const files: FileDescriptor[] = []
-    const dirs: string[] = []
-    for (const raw of entries) {
-      if (raw === null || typeof raw !== 'object') continue
-      const name = raw.name
-      const type = raw.type
-      if (typeof name !== 'string' || name.length === 0) continue
-      if (name.startsWith('.') || name.includes('/') || name.includes('\\') || CONTROL_CHAR.test(name)) continue
-      if (SKILL_IGNORED_DIRS.has(name)) continue
-      if (type !== 'file' && type !== 'dir') continue
-      const relPath = relDir === '' ? name : `${relDir}/${name}`
-      if (type === 'dir') {
-        if (relPath.split('/').length > SKILL_MAX_DEPTH) continue
-        if (validateSkillRelativePath(relPath) === null) continue
-        dirs.push(relPath)
-        continue
-      }
-      if (validateSkillRelativePath(relPath) === null) continue
-      const lower = name.toLowerCase()
-      let binary = false
-      for (const ext of SKILL_BINARY_EXTS) {
-        if (lower.endsWith(ext)) { binary = true; break }
-      }
-      const size = typeof raw.size === 'number' && Number.isFinite(raw.size) ? raw.size : undefined
-      if (binary || (size !== undefined && size > SKILL_MAX_TOTAL_BYTES)) {
-        skipped.push(relPath)
-        continue
-      }
-      files.push({ relPath, rootSkill: relDir === '' && name === 'SKILL.md' })
-    }
-    return { files, dirs }
-  }
-
   async function fallbackRateLimit(): Promise<SkillBundle> {
     const refForRaw = spec.ref ?? 'HEAD'
     const repoPath = spec.dirPath === '' ? 'SKILL.md' : `${spec.dirPath}/SKILL.md`
-    const url = `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(refForRaw)}/${encodeRepoPath(repoPath)}`
+    const url = `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(refForRaw)}/${encodeGitHubRepoPath(repoPath)}`
     let response: Response
     try {
-      response = await githubGet(url)
+      response = await request(url)
     } catch (error) {
-      throw new SkillRunnerError('rate_limit', 'GitHub API rate limit exceeded and fallback failed', { cause: error })
+      throw new SkillRunnerError('rate_limit', 'GitHub rate limit fallback failed', { cause: error })
     }
     if (!response.ok) {
-      throw new SkillRunnerError('rate_limit', 'GitHub API rate limit exceeded and SKILL.md fallback failed')
+      throw new SkillRunnerError('rate_limit', 'GitHub rate limit fallback could not fetch SKILL.md')
     }
     const bytes = new Uint8Array(await response.arrayBuffer())
     if (bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
@@ -502,7 +467,7 @@ export async function fetchGitHubSkillBundle(
     } catch (error) {
       throw new SkillRunnerError('rate_limit', 'Fallback SKILL.md failed validation', { cause: error })
     }
-    const encodedDir = encodeDirPath(spec.dirPath)
+    const encodedDir = encodeGitHubRepoPath(spec.dirPath)
     const sourceUrl = `https://github.com/${spec.owner}/${spec.repo}/tree/${encodeURIComponent(refForRaw)}${encodedDir === '' ? '' : `/${encodedDir}`}`
     return {
       name: parsed.name,
@@ -522,111 +487,101 @@ export async function fetchGitHubSkillBundle(
     }
   }
 
+  const params = new URLSearchParams({ owner: spec.owner, repo: spec.repo })
+  if (spec.ref !== undefined) params.set('ref', spec.ref)
+  if (spec.dirPath !== '') params.set('path', spec.dirPath)
+  const treeUrl = `${SKILL_TREE_PATH}?${params.toString()}`
+  const treeResponse = await request(treeUrl)
+  if (treeResponse.status === 404) {
+    throw new SkillRunnerError('not_found', 'GitHub skill folder was not found')
+  }
+  if (isRateLimited(treeResponse)) return await fallbackRateLimit()
+  if (treeResponse.status === 400) {
+    throw new SkillRunnerError('invalid_url', 'GitHub skill coordinates were rejected')
+  }
+  if (treeResponse.status === 422) {
+    const code = await readTreeErrorCode(treeResponse)
+    if (code === 'limit_exceeded') {
+      throw new SkillRunnerError('limit_exceeded', 'Skill exceeds discovery limits')
+    }
+    throw new SkillRunnerError('invalid_skill', 'Skill tree response was rejected')
+  }
+  if (!treeResponse.ok) {
+    throw new SkillRunnerError('http_error', `Skill tree returned ${String(treeResponse.status)}`)
+  }
+  let treePayload: unknown
   try {
-    const rootListing = await fetchContents(spec.dirPath, spec.ref)
-    const resolvedRef = spec.ref ?? extractRefFromEntries(rootListing) ?? 'HEAD'
-    const skipped: string[] = []
-    const rootInspection = inspectListing(rootListing, '', skipped)
-    if (!rootInspection.files.some(file => file.rootSkill)) {
-      throw new SkillRunnerError('invalid_skill', 'The skill root is missing SKILL.md')
-    }
-    const descriptors: FileDescriptor[] = [...rootInspection.files]
-    const dirQueue = [...rootInspection.dirs]
-    if (descriptors.length > SKILL_MAX_FILES) {
-      throw new SkillRunnerError('limit_exceeded', `Skill may contain at most ${String(SKILL_MAX_FILES)} files`)
-    }
-    let cursor = 0
-    while (cursor < dirQueue.length) {
-      const relDir = dirQueue[cursor] as string
-      cursor += 1
-      const repoDir = spec.dirPath === '' ? relDir : `${spec.dirPath}/${relDir}`
-      const listing = await fetchContents(repoDir, resolvedRef)
-      const inspected = inspectListing(listing, relDir, skipped)
-      descriptors.push(...inspected.files)
-      if (descriptors.length > SKILL_MAX_FILES) {
-        throw new SkillRunnerError('limit_exceeded', `Skill may contain at most ${String(SKILL_MAX_FILES)} files`)
-      }
-      for (const dir of inspected.dirs) dirQueue.push(dir)
-    }
-    // Root SKILL.md is always fetched first.
-    const skillMdIndex = descriptors.findIndex(file => file.rootSkill)
-    if (skillMdIndex > 0) {
-      const [skillMd] = descriptors.splice(skillMdIndex, 1)
-      descriptors.unshift(skillMd as FileDescriptor)
-    }
-    if (subrequests + descriptors.length > SKILL_MAX_SUBREQUESTS) {
-      throw new SkillRunnerError('limit_exceeded', `Skill fetch exceeds ${String(SKILL_MAX_SUBREQUESTS)} requests`)
-    }
+    treePayload = await treeResponse.json() as unknown
+  } catch {
+    invalidSkill('Skill tree returned invalid JSON')
+  }
+  const tree = validateSkillTreePayload(treePayload)
+  const resolvedRef = tree.ref
 
-    const accepted: SkillBundleFile[] = []
-    let totalBytes = 0
-    for (const descriptor of descriptors) {
-      const repoPath = spec.dirPath === ''
-        ? descriptor.relPath
-        : `${spec.dirPath}/${descriptor.relPath}`
-      const rawUrl = `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(resolvedRef)}/${encodeRepoPath(repoPath)}`
-      const response = await githubGet(rawUrl)
-      if (!response.ok) {
-        if (descriptor.rootSkill) {
-          throw new SkillRunnerError(
-            response.status === 404 ? 'not_found' : 'http_error',
-            `Could not fetch SKILL.md (${String(response.status)})`,
-          )
-        }
-        skipped.push(descriptor.relPath)
-        continue
+  const accepted: SkillBundleFile[] = []
+  const skipped = [...tree.skippedFiles]
+  let totalBytes = 0
+  for (const relPath of tree.files) {
+    const repoPath = spec.dirPath === '' ? relPath : `${spec.dirPath}/${relPath}`
+    const rawUrl = `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(resolvedRef)}/${encodeGitHubRepoPath(repoPath)}`
+    const response = await request(rawUrl)
+    if (!response.ok) {
+      if (relPath === 'SKILL.md') {
+        throw new SkillRunnerError(
+          response.status === 404 ? 'not_found' : 'http_error',
+          `Could not fetch SKILL.md (${String(response.status)})`,
+        )
       }
-      const bytes = new Uint8Array(await response.arrayBuffer())
-      if (descriptor.rootSkill && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
-        throw new SkillRunnerError('limit_exceeded', 'SKILL.md exceeds the total size limit')
-      }
-      if (!descriptor.rootSkill && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
-        skipped.push(descriptor.relPath)
-        continue
-      }
-      const content = decodeUtf8TextStrict(bytes)
-      if (content === null) {
-        if (descriptor.rootSkill) invalidSkill('SKILL.md is not valid UTF-8 text')
-        skipped.push(descriptor.relPath)
-        continue
-      }
-      totalBytes += encoder.encode(content).byteLength
-      if (totalBytes > SKILL_MAX_TOTAL_BYTES) {
-        throw new SkillRunnerError('limit_exceeded', `Skill exceeds ${String(SKILL_MAX_TOTAL_BYTES)} bytes`)
-      }
-      accepted.push({ path: descriptor.relPath, content, bytes: bytes.byteLength })
+      skipped.push(relPath)
+      continue
     }
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    if (relPath === 'SKILL.md' && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
+      throw new SkillRunnerError('limit_exceeded', 'SKILL.md exceeds the total size limit')
+    }
+    if (relPath !== 'SKILL.md' && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
+      skipped.push(relPath)
+      continue
+    }
+    const content = decodeUtf8TextStrict(bytes)
+    if (content === null) {
+      if (relPath === 'SKILL.md') invalidSkill('SKILL.md is not valid UTF-8 text')
+      skipped.push(relPath)
+      continue
+    }
+    totalBytes += encoder.encode(content).byteLength
+    if (totalBytes > SKILL_MAX_TOTAL_BYTES) {
+      throw new SkillRunnerError('limit_exceeded', `Skill exceeds ${String(SKILL_MAX_TOTAL_BYTES)} bytes`)
+    }
+    accepted.push({ path: relPath, content, bytes: bytes.byteLength })
+  }
 
-    const skillMd = accepted.find(file => file.path === 'SKILL.md')
-    if (skillMd === undefined) invalidSkill('SKILL.md was not loaded')
-    const parsed = parseAndValidateSkillMd(skillMd.content)
-    const validation = validateSkillInstallPayload(parsed.name, accepted)
-    if (!validation.ok) {
-      throw new SkillRunnerError(
-        validation.code === 'too_large' ? 'limit_exceeded' : 'invalid_skill',
-        validation.message,
-      )
-    }
-    const encodedDir = encodeDirPath(spec.dirPath)
-    const sourceUrl = `https://github.com/${spec.owner}/${spec.repo}/tree/${encodeURIComponent(resolvedRef)}${encodedDir === '' ? '' : `/${encodedDir}`}`
-    return {
-      name: parsed.name,
-      description: parsed.description,
-      modelInvocable: parsed.modelInvocable,
-      userInvocable: parsed.userInvocable,
-      files: accepted,
-      totalBytes,
-      owner: spec.owner,
-      repo: spec.repo,
-      ref: resolvedRef,
-      dirPath: spec.dirPath,
-      sourceUrl,
-      partial: false,
-      skippedFiles: [...new Set(skipped)],
-    }
-  } catch (error) {
-    if (error instanceof RateLimitSignal) return await fallbackRateLimit()
-    throw error
+  const skillMd = accepted.find(file => file.path === 'SKILL.md')
+  if (skillMd === undefined) invalidSkill('SKILL.md was not loaded')
+  const parsed = parseAndValidateSkillMd(skillMd.content)
+  const validation = validateSkillInstallPayload(parsed.name, accepted)
+  if (!validation.ok) {
+    throw new SkillRunnerError(
+      validation.code === 'too_large' ? 'limit_exceeded' : 'invalid_skill',
+      validation.message,
+    )
+  }
+  const encodedDir = encodeGitHubRepoPath(spec.dirPath)
+  const sourceUrl = `https://github.com/${spec.owner}/${spec.repo}/tree/${encodeURIComponent(resolvedRef)}${encodedDir === '' ? '' : `/${encodedDir}`}`
+  return {
+    name: parsed.name,
+    description: parsed.description,
+    modelInvocable: parsed.modelInvocable,
+    userInvocable: parsed.userInvocable,
+    files: accepted,
+    totalBytes,
+    owner: spec.owner,
+    repo: spec.repo,
+    ref: resolvedRef,
+    dirPath: spec.dirPath,
+    sourceUrl,
+    partial: false,
+    skippedFiles: [...new Set(skipped)],
   }
 }
 
@@ -735,7 +690,7 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     ephemeral: 'Temporary mode: browser storage is unavailable. This install lasts only for this tab and will not survive a reload.',
     partial: 'GitHub rate limit fallback loaded only the main SKILL.md document; companion files were skipped.',
     userOnly: 'This skill has disabled /<name> slash invocation; it will be opened with a natural-language prompt instead.',
-    conflict: 'A skill with this name already exists. Overwrite will delete stale files from the previous version.',
+    conflict: 'Overwrite will delete stale files from the previous version.',
     overwrite: 'I understand and want to overwrite the existing skill',
     install: 'Install & Open',
     cancel: 'Cancel',
@@ -754,7 +709,7 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     ephemeral: '临时态提示：当前浏览器存储不可用，安装仅在本次标签页内有效，刷新后不会保留。',
     partial: 'GitHub 限流回退仅加载主文档 SKILL.md，未拉取同目录附加文件。',
     userOnly: '该 Skill 已禁用 /<name> 斜杠调用，将改为使用自然语言提示引导触发。',
-    conflict: '已存在同名 Skill。覆盖会先删除旧版残留文件。',
+    conflict: '覆盖会先删除旧版残留文件。',
     overwrite: '我了解并确认覆盖现有 Skill',
     install: '安装并打开',
     cancel: '取消',

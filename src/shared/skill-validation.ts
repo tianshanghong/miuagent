@@ -8,6 +8,12 @@ export const SKILL_MAX_FILES = 10
 export const SKILL_MAX_TOTAL_BYTES = 65_536
 export const SKILL_MAX_DEPTH = 3
 export const SKILL_MAX_SUBREQUESTS = 20
+export const SKILL_MAX_TREE_SUBREQUESTS = 10
+export const SKILL_TREE_PATH = '/_skill/tree'
+
+export const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/u
+export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
+export const GITHUB_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
 
 export const SKILL_IGNORED_DIRS = new Set(['node_modules', '__pycache__', 'dist', 'build', 'venv'])
 
@@ -58,6 +64,78 @@ export function decodeUtf8TextStrict(bytes: Uint8Array): string | null {
   } catch {
     return null
   }
+}
+
+export interface GitHubTreeQuery {
+  readonly owner?: string
+  readonly repo?: string
+  readonly ref?: string
+  readonly path?: string
+}
+
+export type GitHubTreeQueryValidation =
+  | { readonly ok: true; readonly owner: string; readonly repo: string; readonly ref: string | undefined; readonly dirPath: string }
+  | { readonly ok: false; readonly message: string }
+
+function hasEncodedPathHazard(value: string): boolean {
+  let current = value
+  for (let round = 0; round < 2; round += 1) {
+    if (/%(?:2e|2f|5c|00)/iu.test(current)) return true
+    if (!/%[0-9A-Fa-f]{2}/u.test(current)) break
+    try {
+      const decoded = decodeURIComponent(current)
+      if (decoded === current) break
+      current = decoded
+    } catch {
+      return true
+    }
+  }
+  return false
+}
+
+/** Validate shared GitHub tree coordinates for the gateway and browser parser. */
+export function validateGitHubTreeQuery(raw: GitHubTreeQuery): GitHubTreeQueryValidation {
+  const owner = typeof raw.owner === 'string' ? raw.owner : ''
+  if (owner.length < 1 || owner.length > 39 || !GITHUB_OWNER_PATTERN.test(owner)) {
+    return { ok: false, message: 'Invalid GitHub owner' }
+  }
+  const repo = typeof raw.repo === 'string' ? raw.repo : ''
+  if (repo.length < 1 || repo.length > 100 || repo === '.' || repo === '..' || !GITHUB_REPO_PATTERN.test(repo)) {
+    return { ok: false, message: 'Invalid GitHub repository' }
+  }
+  let ref: string | undefined
+  if (raw.ref !== undefined && raw.ref !== '') {
+    if (typeof raw.ref !== 'string' || raw.ref.length > 128 || !GITHUB_REF_PATTERN.test(raw.ref)) {
+      return { ok: false, message: 'Invalid Git ref' }
+    }
+    ref = raw.ref
+  }
+  const rawPath = raw.path === undefined ? '' : raw.path
+  if (typeof rawPath !== 'string') return { ok: false, message: 'Invalid directory path' }
+  let dirPath = ''
+  if (rawPath !== '') {
+    if (rawPath.length > 512) return { ok: false, message: 'Directory path is too long' }
+    if (/[\u0000-\u001f\u007f]/u.test(rawPath)) return { ok: false, message: 'Control characters are not allowed' }
+    if (rawPath.includes('\\')) return { ok: false, message: 'Backslashes are not allowed' }
+    if (rawPath.startsWith('/') || rawPath.endsWith('/')) return { ok: false, message: 'Leading or trailing slash is not allowed' }
+    if (rawPath.includes('//')) return { ok: false, message: 'Empty directory segment' }
+    if (hasEncodedPathHazard(rawPath)) return { ok: false, message: 'Encoded path traversal is not allowed' }
+    const segments = rawPath.split('/')
+    if (segments.length > 16) return { ok: false, message: 'Directory path is too deep' }
+    for (const segment of segments) {
+      if (segment === '' || segment === '.' || segment === '..' || segment.startsWith('.')) {
+        return { ok: false, message: 'Invalid directory segment' }
+      }
+    }
+    dirPath = rawPath
+  }
+  return { ok: true, owner, repo, ref, dirPath }
+}
+
+/** Encode a repository path segment-by-segment for GitHub URLs. */
+export function encodeGitHubRepoPath(path: string): string {
+  if (path === '') return ''
+  return path.split('/').map(segment => encodeURIComponent(segment)).join('/')
 }
 
 export interface SkillFilePayload {

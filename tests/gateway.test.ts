@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { getMimeType } from 'hono/utils/mime'
-import { HTML_CSP, WORKER_CSP, applySecurityHeaders, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions } from '../src/gateway/app.ts'
+import { HTML_CSP, WORKER_CSP, applySecurityHeaders, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions, type SkillTreeCache } from '../src/gateway/app.ts'
 import { QuotaDurableObject, handleCloudflareRequest, type CfEnv } from '../src/gateway/entry-cf.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { extractClientIp, maskIpPrefix, normalizeIp } from '../src/gateway/client-ip.ts'
@@ -1185,5 +1185,540 @@ describe('BYOK passthrough and header whitelist', () => {
     const text = await response.text()
     expect(text).not.toContain('secret.ts')
     expect(text).toContain('Upstream service unavailable')
+  })
+})
+
+
+describe('GET /_skill/tree skill discovery plane', () => {
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}): Response =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', ...headers } })
+  const requestUrl = (input: RequestInfo | URL): string =>
+    typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+  const treePath = (query: string): string => `http://localhost/_skill/tree?${query}`
+
+  const rootWithDirs = (firstEntryUrl = 'https://api.github.com/repos/octo/repo/contents/skills/demo/SKILL.md?ref=trunk'): unknown[] => [
+    { name: 'helper.py', type: 'file', size: 12, url: 'https://api.github.com/x?ref=trunk' },
+    { name: 'templates', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=trunk' },
+    { name: 'SKILL.md', type: 'file', size: 20, url: firstEntryUrl, download_url: 'https://evil.example/SKILL.md' },
+    { name: 'preview.png', type: 'file', size: 1024, url: 'https://api.github.com/x?ref=trunk' },
+    { name: 'oversized.txt', type: 'file', size: 70_000, url: 'https://api.github.com/x?ref=trunk' },
+    { name: '.hidden', type: 'file', size: 3, url: 'https://api.github.com/x?ref=trunk' },
+    { name: '.git', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=trunk' },
+    { name: 'node_modules', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=trunk' },
+    { name: 'link.py', type: 'symlink', size: 3, url: 'https://api.github.com/x?ref=trunk' },
+    { name: 'submodule', type: 'submodule', size: 0, url: 'https://api.github.com/x?ref=trunk' },
+  ]
+
+  class TestSkillTreeCache implements SkillTreeCache {
+    readonly entries = new Map<string, Response>()
+    readonly matchCalls: string[] = []
+    readonly putCalls: Array<{ readonly key: string; readonly response: Response }> = []
+    async match(key: string): Promise<Response | undefined> {
+      this.matchCalls.push(key)
+      return this.entries.get(key)?.clone()
+    }
+    async put(key: string, response: Response): Promise<void> {
+      this.putCalls.push({ key, response: response.clone() })
+      this.entries.set(key, response.clone())
+    }
+  }
+
+  it('lists multi-level metadata, filters trees, extracts ref from the first entry, and verifies upstream request controls', async () => {
+    const calls: Array<{ url: string; headers: Headers; init: RequestInit }> = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = requestUrl(input)
+      const headers = new Headers(init?.headers)
+      calls.push({ url, headers, init: init ?? {} })
+      if (url === 'https://api.github.com/repos/octo/repo/contents/skills/demo') {
+        return json(rootWithDirs())
+      }
+      if (url === 'https://api.github.com/repos/octo/repo/contents/skills/demo/templates?ref=trunk') {
+        return json([{ name: 'out.j2', type: 'file', size: 17 }])
+      }
+      throw new Error(`unexpected upstream URL ${url}`)
+    }
+    const { app } = makeApp({}, { fetchImpl })
+    const response = await app.request(treePath('owner=octo&repo=repo&path=skills%2Fdemo'), {}, envFor(IP_A))
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('public, max-age=60')
+    expect(response.headers.get('content-type')).toBe('application/json; charset=utf-8')
+    const body = await response.json() as Record<string, unknown>
+    expect(body).toEqual({
+      owner: 'octo',
+      repo: 'repo',
+      ref: 'trunk',
+      dirPath: 'skills/demo',
+      files: ['SKILL.md', 'helper.py', 'templates/out.j2'],
+      skippedFiles: ['preview.png', 'oversized.txt'],
+    })
+    expect(JSON.stringify(body)).not.toContain('download_url')
+    expect(JSON.stringify(body)).not.toContain('evil.example')
+    expect(calls).toHaveLength(2)
+    expect(calls[0]?.url).toBe('https://api.github.com/repos/octo/repo/contents/skills/demo')
+    expect(calls[1]?.url).toBe('https://api.github.com/repos/octo/repo/contents/skills/demo/templates?ref=trunk')
+    for (const call of calls) {
+      expect(call.init.method).toBe('GET')
+      expect(call.init.redirect).toBe('manual')
+      expect(call.init.signal).toBeInstanceOf(AbortSignal)
+      expect(call.headers.get('user-agent')).toBe('miuagent-skill-tree/1')
+      expect(call.headers.get('accept')).toBe('application/vnd.github+json')
+      expect(call.headers.get('x-github-api-version')).toBe('2022-11-28')
+      expect(call.headers.get('authorization')).toBeNull()
+    }
+  })
+
+  it('sends Authorization only when GITHUB_TOKEN is configured and trims whitespace', async () => {
+    const calls: Headers[] = []
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      calls.push(new Headers(init?.headers))
+      return json([{ name: 'SKILL.md', type: 'file', size: 5 }])
+    }
+    const noToken = makeApp({}, { fetchImpl })
+    const anonymous = await noToken.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(anonymous.status).toBe(200)
+    expect(calls[0]?.get('authorization')).toBeNull()
+
+    const withToken = makeApp({ GITHUB_TOKEN: '  ghp_secret_token  ' }, { fetchImpl })
+    const authed = await withToken.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_B))
+    expect(authed.status).toBe(200)
+    expect(calls[1]?.get('authorization')).toBe('Bearer ghp_secret_token')
+  })
+
+  it('retries anonymously once on a 401 from an expired token without leaking it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const headersSeen: Headers[] = []
+    let upstreamCalls = 0
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      upstreamCalls += 1
+      headersSeen.push(new Headers(init?.headers))
+      if (upstreamCalls === 1) return new Response('unauthorized', { status: 401 })
+      return json([{ name: 'SKILL.md', type: 'file', size: 5 }])
+    }
+    try {
+      const { app } = makeApp({ GITHUB_TOKEN: 'ghp_expired_secret' }, { fetchImpl })
+      const response = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+      expect(response.status).toBe(200)
+      expect(upstreamCalls).toBe(2)
+      expect(headersSeen[0]?.get('authorization')).toBe('Bearer ghp_expired_secret')
+      expect(headersSeen[1]?.get('authorization')).toBeNull()
+      const logged = JSON.stringify(warn.mock.calls)
+      expect(logged).not.toContain('ghp_expired_secret')
+      expect(warn).toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('refuses upstream redirects with 502 instead of following them', async () => {
+    for (const status of [301, 302] as const) {
+      let calls = 0
+      const fetchImpl: typeof fetch = async (_input, init) => {
+        calls += 1
+        expect(init?.redirect).toBe('manual')
+        return new Response(null, { status, headers: { location: 'https://evil.example/redirect' } })
+      }
+      const { app } = makeApp({}, { fetchImpl })
+      const response = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+      expect(response.status, String(status)).toBe(502)
+      expect((await response.json() as { error: { code: string } }).error.code).toBe('http_error')
+      expect(response.headers.get('cache-control')).toBe('no-store')
+      expect(calls).toBe(1)
+    }
+  })
+
+  it('rejects adversarial coordinates with 400 invalid_url without touching upstream', async () => {
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => { calls += 1; return json([]) }
+    const badQueries = [
+      'repo=repo',
+      'owner=octo',
+      'owner=..&repo=repo',
+      'owner=bad_owner&repo=repo',
+      'owner=octo&repo=..',
+      'owner=octo&repo=repo&path=..',
+      `owner=octo&repo=repo&path=${encodeURIComponent('../secret')}`,
+      'owner=octo&repo=repo&path=%2e%2e%2fsecret',
+      'owner=octo&repo=repo&path=%252e%252e%252fsecret',
+      `owner=octo&repo=repo&path=${encodeURIComponent('.git/config')}`,
+      `owner=octo&repo=repo&path=${encodeURIComponent('a\\b')}`,
+      `owner=octo&repo=repo&path=${encodeURIComponent('a\u0001b')}`,
+      `owner=octo&repo=repo&path=${'a'.repeat(513)}`,
+      `owner=octo&repo=repo&path=${Array.from({ length: 17 }, () => 'a').join('/')}`,
+      `owner=${'a'.repeat(40)}&repo=repo`,
+      `owner=octo&repo=${'a'.repeat(101)}`,
+      `owner=octo&repo=repo&ref=${'a'.repeat(129)}`,
+      `owner=octo&repo=repo&ref=${encodeURIComponent('../bad')}`,
+    ]
+    for (const query of badQueries) {
+      const { app } = makeApp({}, { fetchImpl })
+      const response = await app.request(treePath(query), {}, envFor(IP_A))
+      expect(response.status, query).toBe(400)
+      expect((await response.json() as { error: { code: string } }).error.code, query).toBe('invalid_url')
+      expect(response.headers.get('cache-control'), query).toBe('no-store')
+    }
+    expect(calls).toBe(0)
+  })
+
+  it('enforces 404, root SKILL.md gate, JSON shape, file budget, and directory request budget', async () => {
+    const notFound = makeApp({}, { fetchImpl: async () => new Response('not found', { status: 404 }) })
+    const missingResponse = await notFound.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(missingResponse.status).toBe(404)
+    expect((await missingResponse.json() as { error: { code: string } }).error.code).toBe('not_found')
+
+    let missingSkillCalls = 0
+    const missingSkill = makeApp({}, {
+      fetchImpl: async () => {
+        missingSkillCalls += 1
+        return json([{ name: 'README.md', type: 'file', size: 3 }, { name: 'templates', type: 'dir', size: 0 }])
+      },
+    })
+    const noSkill = await missingSkill.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(noSkill.status).toBe(422)
+    expect((await noSkill.json() as { error: { code: string } }).error.code).toBe('invalid_skill')
+    expect(missingSkillCalls).toBe(1)
+
+    const singleFile = makeApp({}, {
+      fetchImpl: async () => json({ name: 'SKILL.md', type: 'file', size: 3 }),
+    })
+    const notArray = await singleFile.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(notArray.status).toBe(422)
+    expect((await notArray.json() as { error: { code: string } }).error.code).toBe('invalid_skill')
+
+    let elevenCalls = 0
+    const elevenFiles = makeApp({}, {
+      fetchImpl: async () => {
+        elevenCalls += 1
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 3 },
+          ...Array.from({ length: 10 }, (_, index) => ({ name: `f${index}.txt`, type: 'file', size: 2 })),
+        ])
+      },
+    })
+    const tooMany = await elevenFiles.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(tooMany.status).toBe(422)
+    expect((await tooMany.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+    expect(elevenCalls).toBe(1)
+
+    const manyDirUrls: string[] = []
+    const manyDirs = makeApp({}, {
+      fetchImpl: async (input) => {
+        const url = requestUrl(input)
+        manyDirUrls.push(url)
+        if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+          return json([
+            { name: 'SKILL.md', type: 'file', size: 3 },
+            ...Array.from({ length: 10 }, (_, index) => ({ name: `d${index}`, type: 'dir', size: 0 })),
+          ])
+        }
+        return json([])
+      },
+    })
+    const tooManyDirs = await manyDirs.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(tooManyDirs.status).toBe(422)
+    expect((await tooManyDirs.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+    expect(manyDirUrls.length).toBeLessThanOrEqual(10)
+  })
+
+  it('maps GitHub 403 remaining=0 and 429 to 429 rate_limit, and enforces per-IP skillTreeRpm', async () => {
+    for (const status of [403, 429] as const) {
+      const { app } = makeApp({}, {
+        fetchImpl: async () => new Response('limited', {
+          status,
+          headers: status === 403 ? { 'x-ratelimit-remaining': '0' } : {},
+        }),
+      })
+      const response = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+      expect(response.status, String(status)).toBe(429)
+      expect(response.headers.get('retry-after')).toBe('60')
+      expect((await response.json() as { error: { code: string } }).error.code).toBe('rate_limit')
+      expect(response.headers.get('cache-control')).toBe('no-store')
+    }
+
+    let upstreamCalls = 0
+    const { app } = makeApp({ SKILL_TREE_RPM: '2' }, {
+      fetchImpl: async () => {
+        upstreamCalls += 1
+        return json([{ name: 'SKILL.md', type: 'file', size: 3 }])
+      },
+    })
+    for (let index = 0; index < 2; index++) {
+      const ok = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+      expect(ok.status).toBe(200)
+    }
+    const limited = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(limited.status).toBe(429)
+    expect(limited.headers.get('retry-after')).toBe('60')
+    expect((await limited.json() as { error: { code: string } }).error.code).toBe('rate_limit')
+    expect(upstreamCalls).toBe(2)
+  })
+
+  it('caches only successful responses in the canonical cache key and never charges fresh cache hits to IP RPM', async () => {
+    const clock = 1_700_000_000_000
+    const cache = new TestSkillTreeCache()
+    const upstreamUrls: string[] = []
+    const { app } = makeApp({ SKILL_TREE_RPM: '1' }, {
+      now: () => clock,
+      skillTreeCache: cache,
+      fetchImpl: async (input) => {
+        upstreamUrls.push(requestUrl(input))
+        return json([{ name: 'SKILL.md', type: 'file', size: 3 }], 200, { etag: '"etag-1"' })
+      },
+    })
+    const first = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(first.status).toBe(200)
+    expect(upstreamUrls).toHaveLength(1)
+    expect(cache.putCalls).toHaveLength(1)
+    const storedResponse = cache.putCalls[0]!.response
+    expect(storedResponse.headers.get('cache-control')).toBe('public, max-age=3600')
+    const envelope = await storedResponse.json() as {
+      freshUntil: number
+      rootEtag?: string
+      payload: { files: string[]; skippedFiles: string[]; ref: string }
+    }
+    expect(envelope.freshUntil).toBe(clock + 60_000)
+    expect(envelope.rootEtag).toBe('"etag-1"')
+    expect(envelope.payload).toEqual({
+      owner: 'octo', repo: 'repo', ref: 'HEAD', dirPath: '', files: ['SKILL.md'], skippedFiles: [],
+    })
+    expect(JSON.stringify(envelope.payload)).not.toContain('download_url')
+
+    const second = await app.request(treePath('owner=octo&repo=repo&foo=bar'), {}, envFor(IP_A))
+    expect(second.status).toBe(200)
+    expect(second.headers.get('cache-control')).toBe('public, max-age=60')
+    expect(await second.json()).toEqual(envelope.payload)
+    expect(upstreamUrls).toHaveLength(1)
+    expect(cache.matchCalls[0]).toBe(cache.matchCalls[1])
+    expect(cache.matchCalls[0]).not.toContain('foo=bar')
+    expect(cache.putCalls).toHaveLength(1)
+  })
+
+  it('never caches 404, 422, 429, or 502 failures', async () => {
+    const cases: Array<{ status: number; fetchImpl: typeof fetch }> = [
+      { status: 404, fetchImpl: async () => new Response('not found', { status: 404 }) },
+      { status: 422, fetchImpl: async () => json([{ name: 'README.md', type: 'file', size: 3 }]) },
+      { status: 429, fetchImpl: async () => new Response('limited', { status: 429 }) },
+      { status: 502, fetchImpl: async () => new Response('upstream failed', { status: 500 }) },
+    ]
+    for (const entry of cases) {
+      const cache = new TestSkillTreeCache()
+      const { app } = makeApp({}, { fetchImpl: entry.fetchImpl, skillTreeCache: cache })
+      const response = await app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+      expect(response.status, String(entry.status)).toBe(entry.status)
+      expect(response.headers.get('cache-control')).toBe('no-store')
+      expect(cache.putCalls, String(entry.status)).toHaveLength(0)
+    }
+  })
+
+  it('serves fresh cache hits for 60s and revalidates stale entries with a single If-None-Match 304 without subdirectory requests', async () => {
+    const clockStart = 1_700_000_000_000
+    let clock = clockStart
+    const cache = new TestSkillTreeCache()
+    const calls: Array<{ url: string; headers: Headers }> = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = requestUrl(input)
+      const headers = new Headers(init?.headers)
+      calls.push({ url, headers })
+      if (url === 'https://api.github.com/repos/octo/repo/contents/skills/demo?ref=main') {
+        if (headers.get('if-none-match') === '"etag-1"') {
+          return new Response(null, { status: 304, headers: { etag: '"etag-1"' } })
+        }
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 20, url: 'https://api.github.com/x?ref=main' },
+          { name: 'templates', type: 'dir', size: 0 },
+        ], 200, { etag: '"etag-1"' })
+      }
+      if (url === 'https://api.github.com/repos/octo/repo/contents/skills/demo/templates?ref=main') {
+        return json([{ name: 'out.j2', type: 'file', size: 10 }])
+      }
+      throw new Error(`unexpected upstream ${url}`)
+    }
+    const configured = makeApp({}, { now: () => clock, skillTreeCache: cache, fetchImpl })
+    const query = 'owner=octo&repo=repo&ref=main&path=skills%2Fdemo'
+    const first = await configured.app.request(treePath(query), {}, envFor(IP_A))
+    expect(first.status).toBe(200)
+    const firstBody = await first.json()
+    expect(firstBody).toMatchObject({ files: ['SKILL.md', 'templates/out.j2'], ref: 'main' })
+    expect(calls).toHaveLength(2)
+    expect(cache.putCalls).toHaveLength(1)
+
+    clock = clockStart + 30_000
+    const fresh = await configured.app.request(treePath(`${query}&x=1`), {}, envFor(IP_A))
+    expect(fresh.status).toBe(200)
+    expect(await fresh.json()).toEqual(firstBody)
+    expect(calls).toHaveLength(2)
+
+    clock = clockStart + 61_000
+    const revalidated = await configured.app.request(treePath(query), {}, envFor(IP_A))
+    expect(revalidated.status).toBe(200)
+    expect(await revalidated.json()).toEqual(firstBody)
+    expect(calls).toHaveLength(3)
+    expect(calls[2]?.url).toBe('https://api.github.com/repos/octo/repo/contents/skills/demo?ref=main')
+    expect(calls[2]?.headers.get('if-none-match')).toBe('"etag-1"')
+    expect(cache.putCalls).toHaveLength(2)
+    const updatedEnvelope = await cache.putCalls[1]!.response.json() as { freshUntil: number; rootEtag?: string }
+    expect(updatedEnvelope.freshUntil).toBe(clock + 60_000)
+    expect(updatedEnvelope.rootEtag).toBe('"etag-1"')
+
+    clock += 30_000
+    const freshAgain = await configured.app.request(treePath(query), {}, envFor(IP_A))
+    expect(freshAgain.status).toBe(200)
+    expect(calls).toHaveLength(3)
+  })
+
+  it('reuses a stale 200 response with a new ETag, and surfaces stale 404 instead of returning old payload', async () => {
+    const clockStart = 1_700_000_000_000
+    let clock = clockStart
+    const cache = new TestSkillTreeCache()
+    const calls: Array<{ url: string; headers: Headers }> = []
+    let mode: 'old' | 'new' | 'missing' = 'old'
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = requestUrl(input)
+      const headers = new Headers(init?.headers)
+      calls.push({ url, headers })
+      if (mode === 'missing') return new Response('missing', { status: 404 })
+      if (mode === 'new') {
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 20 },
+          { name: 'new.py', type: 'file', size: 5 },
+        ], 200, { etag: '"etag-2"' })
+      }
+      return json([
+        { name: 'SKILL.md', type: 'file', size: 20 },
+        { name: 'old.py', type: 'file', size: 5 },
+      ], 200, { etag: '"etag-1"' })
+    }
+    const { app } = makeApp({}, { now: () => clock, skillTreeCache: cache, fetchImpl })
+    const query = 'owner=octo&repo=repo'
+    const first = await app.request(treePath(query), {}, envFor(IP_A))
+    expect(await first.json()).toMatchObject({ files: ['SKILL.md', 'old.py'] })
+    expect(calls).toHaveLength(1)
+
+    clock += 61_000
+    mode = 'new'
+    const second = await app.request(treePath(query), {}, envFor(IP_A))
+    expect(second.status).toBe(200)
+    expect(await second.json()).toMatchObject({ files: ['SKILL.md', 'new.py'] })
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.headers.get('if-none-match')).toBe('"etag-1"')
+    const updatedEnvelope = await cache.putCalls[1]!.response.json() as { rootEtag?: string; freshUntil: number }
+    expect(updatedEnvelope.rootEtag).toBe('"etag-2"')
+    expect(updatedEnvelope.freshUntil).toBe(clock + 60_000)
+
+    clock += 30_000
+    const cachedNew = await app.request(treePath(query), {}, envFor(IP_A))
+    expect(await cachedNew.json()).toMatchObject({ files: ['SKILL.md', 'new.py'] })
+    expect(calls).toHaveLength(2)
+
+    clock += 31_000
+    mode = 'missing'
+    const staleMissing = await app.request(treePath(query), {}, envFor(IP_A))
+    expect(staleMissing.status).toBe(404)
+    expect((await staleMissing.json() as { error: { code: string } }).error.code).toBe('not_found')
+    expect(staleMissing.headers.get('cache-control')).toBe('no-store')
+    expect(cache.putCalls).toHaveLength(2)
+  })
+
+  it('omits both Authorization and If-None-Match on the anonymous retry after a stale 401', async () => {
+    const clockStart = 1_700_000_000_000
+    let clock = clockStart
+    const cache = new TestSkillTreeCache()
+    const headersSeen: Headers[] = []
+    let phase = 0
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      headersSeen.push(new Headers(init?.headers))
+      phase += 1
+      if (phase === 1) {
+        return json([{ name: 'SKILL.md', type: 'file', size: 20 }], 200, { etag: '"etag-1"' })
+      }
+      if (phase === 2) return new Response('unauthorized', { status: 401 })
+      return json([{ name: 'SKILL.md', type: 'file', size: 20 }, { name: 'v2.py', type: 'file', size: 4 }], 200, { etag: '"etag-2"' })
+    }
+    try {
+      const { app } = makeApp({ GITHUB_TOKEN: 'ghp_stale_secret' }, {
+        now: () => clock, skillTreeCache: cache, fetchImpl,
+      })
+      const query = 'owner=octo&repo=repo'
+      expect((await app.request(treePath(query), {}, envFor(IP_A))).status).toBe(200)
+      expect(headersSeen[0]?.get('authorization')).toBe('Bearer ghp_stale_secret')
+      clock += 61_000
+      const stale = await app.request(treePath(query), {}, envFor(IP_A))
+      expect(stale.status).toBe(200)
+      expect(await stale.json()).toMatchObject({ files: ['SKILL.md', 'v2.py'] })
+      expect(headersSeen[1]?.get('authorization')).toBe('Bearer ghp_stale_secret')
+      expect(headersSeen[1]?.get('if-none-match')).toBe('"etag-1"')
+      expect(headersSeen[2]?.get('authorization')).toBeNull()
+      expect(headersSeen[2]?.get('if-none-match')).toBeNull()
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('ghp_stale_secret')
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('routes Cloudflare GET /_skill/tree through the gateway with security headers, edge cache adapter, and waitUntil', async () => {
+    const cfBaseEnv = {
+      UPSTREAM_MODE: 'mock',
+      QUOTA_HMAC_SECRET: 'test-secret-0123456789-abcdefghijklmnopqrstuvwxyz',
+    }
+    let assetCalls = 0
+    const env = {
+      ...cfBaseEnv,
+      ASSETS: { fetch: async () => { assetCalls += 1; return new Response('asset') } },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    const bad = await handleCloudflareRequest(
+      new Request('https://miuagent.com/_skill/tree?owner=..&repo=repo'),
+      env,
+    )
+    expect(bad.status).toBe(400)
+    expect(assetCalls).toBe(0)
+    expect(bad.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(bad.headers.get('referrer-policy')).toBe('no-referrer')
+    expect(bad.headers.get('x-frame-options')).toBe('DENY')
+
+    const originalFetch = globalThis.fetch
+    const originalCaches = Object.getOwnPropertyDescriptor(globalThis, 'caches')
+    const cacheStore = new Map<string, Response>()
+    const fakeCache = {
+      async match(request: Request): Promise<Response | undefined> {
+        return cacheStore.get(request.url)?.clone()
+      },
+      async put(request: Request, response: Response): Promise<void> {
+        cacheStore.set(request.url, response.clone())
+      },
+    }
+    let upstreamCalls = 0
+    try {
+      Object.defineProperty(globalThis, 'caches', { configurable: true, writable: true, value: { default: fakeCache } })
+      globalThis.fetch = (async () => {
+        upstreamCalls += 1
+        return json([{ name: 'SKILL.md', type: 'file', size: 20 }])
+      }) as typeof fetch
+      const scheduled: Promise<unknown>[] = []
+      const request = (): Request => new Request('https://miuagent.com/_skill/tree?owner=octo&repo=repo', {
+        headers: { 'cf-connecting-ip': IP_B },
+      })
+      const response = await handleCloudflareRequest(request(), env, {
+        waitUntil(promise: Promise<unknown>) { scheduled.push(promise) },
+      })
+      await Promise.all(scheduled)
+      expect(response.status).toBe(200)
+      expect(response.headers.get('content-type')).toBe('application/json; charset=utf-8')
+      expect(response.headers.get('cache-control')).toBe('public, max-age=60')
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+      expect(response.headers.get('referrer-policy')).toBe('no-referrer')
+      expect(assetCalls).toBe(0)
+      expect(upstreamCalls).toBe(1)
+      expect(cacheStore.size).toBe(1)
+      const cached = await handleCloudflareRequest(request(), env)
+      expect(cached.status).toBe(200)
+      expect(await cached.json()).toMatchObject({ files: ['SKILL.md'] })
+      expect(upstreamCalls).toBe(1)
+      expect(assetCalls).toBe(0)
+    } finally {
+      globalThis.fetch = originalFetch
+      if (originalCaches === undefined) delete (globalThis as { caches?: unknown }).caches
+      else Object.defineProperty(globalThis, 'caches', originalCaches)
+    }
   })
 })

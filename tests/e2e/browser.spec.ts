@@ -2511,9 +2511,10 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
   const skillPage = await skillContext.newPage()
   const pageErrorsSkill: string[] = []
   const externalRequestsSkill: string[] = []
-  const apiCalls: string[] = []
+  const treeCalls: string[] = []
+  const apiGithubRequests: string[] = []
   const rawCalls: string[] = []
-  const skillRequests: string[] = []
+  const unexpectedSkillRequests: string[] = []
   const anthropicRequests: string[] = []
   const quotaRequests: string[] = []
   const anthropicBodies: string[] = []
@@ -2547,10 +2548,11 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
         }
       }
       if (url.includes('/_quota/')) quotaRequests.push(url)
-      if (url.includes('/_skill/')) skillRequests.push(url)
+      if (url.includes('/_skill/') && !url.includes('/_skill/tree')) unexpectedSkillRequests.push(url)
+      if (url.includes('api.github.com')) apiGithubRequests.push(url)
       if (/^https?:/u.test(url)) {
         const origin = new URL(url).origin
-        if (origin !== BASE_URL && origin !== 'https://api.github.com' && origin !== 'https://raw.githubusercontent.com') {
+        if (origin !== BASE_URL && origin !== 'https://raw.githubusercontent.com') {
           externalRequestsSkill.push(url)
         }
       }
@@ -2558,45 +2560,51 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
   }
   trackPage(skillPage)
 
-  await skillContext.route('https://api.github.com/**', async (route) => {
+  await skillContext.route(/\/_skill\/tree(?:\?|$)/u, async (route) => {
     const url = new URL(route.request().url())
-    apiCalls.push(url.href)
-    if (url.pathname.startsWith('/repos/demo/missing/')) {
-      await jsonFulfill(route, 404, { message: 'Not Found' })
+    treeCalls.push(url.href)
+    const owner = url.searchParams.get('owner') ?? ''
+    const repo = url.searchParams.get('repo') ?? ''
+    const treePath = url.searchParams.get('path') ?? ''
+    const treeRef = url.searchParams.get('ref') ?? 'main'
+    if (owner === 'demo' && repo === 'missing') {
+      await jsonFulfill(route, 404, { error: { type: 'not_found_error', message: 'Not found', code: 'not_found' } })
       return
     }
-    if (url.pathname.startsWith('/repos/demo/offline/')) {
+    if (owner === 'demo' && repo === 'offline') {
       await route.abort('failed')
       return
     }
-    if (url.pathname === '/repos/demo/repo/contents/skills/invoice-demo') {
-      const entries = demoVersion === 1
-        ? [
-          { name: 'SKILL.md', type: 'file', size: Buffer.byteLength(skillV1), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/SKILL.md?ref=main' },
-          { name: 'helper.py', type: 'file', size: Buffer.byteLength(helperV1), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/helper.py?ref=main' },
-          { name: 'templates', type: 'dir', size: 0, url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/templates?ref=main' },
-          { name: 'preview.png', type: 'file', size: 16, url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/preview.png?ref=main' },
-        ]
-        : [
-          { name: 'SKILL.md', type: 'file', size: Buffer.byteLength(skillV2), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/SKILL.md?ref=main' },
-          { name: 'v2.py', type: 'file', size: Buffer.byteLength(v2Script), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/v2.py?ref=main' },
-          { name: 'preview.png', type: 'file', size: 16, url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/preview.png?ref=main' },
-        ]
-      await jsonFulfill(route, 200, entries)
+    if (owner === 'demo' && repo === 'repo' && treePath === 'skills/invoice-demo') {
+      await jsonFulfill(route, 200, demoVersion === 1
+        ? {
+          owner: 'demo', repo: 'repo', ref: treeRef, dirPath: treePath,
+          files: ['SKILL.md', 'helper.py', 'templates/out.j2'], skippedFiles: ['preview.png'],
+        }
+        : {
+          owner: 'demo', repo: 'repo', ref: treeRef, dirPath: treePath,
+          files: ['SKILL.md', 'v2.py'], skippedFiles: ['preview.png'],
+        })
       return
     }
-    if (url.pathname === '/repos/demo/repo/contents/skills/invoice-demo/templates' && demoVersion === 1) {
-      await jsonFulfill(route, 200, [
-        { name: 'out.j2', type: 'file', size: Buffer.byteLength(templateV1), url: 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/templates/out.j2?ref=main' },
-      ])
+    if (owner === 'demo' && repo === 'repo' && treePath === 'skills/rate-limited') {
+      await jsonFulfill(route, 429, { error: { type: 'rate_limit_error', message: 'Rate limited', code: 'rate_limit' } })
       return
     }
-    await jsonFulfill(route, 404, { message: 'Not Found' })
+    await jsonFulfill(route, 404, { error: { type: 'not_found_error', message: 'Not found', code: 'not_found' } })
   })
 
   await skillContext.route('https://raw.githubusercontent.com/**', async (route) => {
     const url = new URL(route.request().url())
     rawCalls.push(url.href)
+    if (url.pathname === '/demo/repo/main/skills/rate-limited/SKILL.md') {
+      await route.fulfill({
+        status: 200,
+        headers: textHeaders,
+        body: '---\nname: rate-demo\ndescription: Rate limit fallback skill\n---\n# Rate Demo\n\nRATE_LIMITED_MARKER\n',
+      })
+      return
+    }
     const suffix = url.pathname.replace('/demo/repo/main/skills/invoice-demo/', '')
     if (suffix === 'SKILL.md') {
       await route.fulfill({ status: 200, headers: textHeaders, body: demoVersion === 1 ? skillV1 : skillV2 })
@@ -2643,7 +2651,9 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(launchDialog.locator('[data-miuagent-skill-launch="files-summary"]')).toContainText('3 files')
     await expect(launchDialog).toContainText('helper.py')
     await expect(launchDialog).toContainText('templates/out.j2')
-    expect(apiCalls.length).toBeGreaterThanOrEqual(1)
+    expect(treeCalls.length).toBeGreaterThanOrEqual(1)
+    expect(treeCalls[0]).toContain('/_skill/tree?owner=demo&repo=repo&ref=main&path=skills%2Finvoice-demo')
+    expect(apiGithubRequests).toEqual([])
     expect(rawCalls.some(url => url.endsWith('/skills/invoice-demo/SKILL.md'))).toBe(true)
     expect(rawCalls.some(url => url.includes('preview.png'))).toBe(false)
     expect(rawCalls.some(url => url.includes('download_url'))).toBe(false)
@@ -2652,7 +2662,8 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     expect(await readSkillOpfs(skillPage)).toEqual([])
     expect(anthropicRequests).toEqual([])
     expect(quotaRequests).toEqual([])
-    expect(skillRequests).toEqual([])
+    expect(unexpectedSkillRequests).toEqual([])
+    expect(apiGithubRequests).toEqual([])
     expect(externalRequestsSkill).toEqual([])
 
     // 2. Cancel clears ?gh= and performs zero writes.
@@ -2665,6 +2676,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
 
     // 3. Reopen and install; the prefill is NOT auto-sent, then a real send
     // injects <skill_content> via the native VFS watcher without any reload.
+    await skillPage.goto('about:blank')
     await skillPage.goto(ghUrl, { waitUntil: 'domcontentloaded' })
     await expect(launchDialog).toBeVisible({ timeout: 15_000 })
     await expect(installButton).toBeEnabled({ timeout: 60_000 })
@@ -2715,11 +2727,16 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     // 5. Reopen with a v2 bundle that removes helper.py and adds v2.py:
     // overwrite confirmation is required, and the old file tree is fully removed.
     demoVersion = 2
+    await skillPage.goto('about:blank')
     await skillPage.goto(ghUrl, { waitUntil: 'domcontentloaded' })
     await expect(launchDialog).toBeVisible({ timeout: 15_000 })
     const conflict = launchDialog.locator('[data-miuagent-skill-launch="conflict"]')
     await expect(conflict).toBeVisible({ timeout: 60_000 })
     await expect(conflict).toContainText('helper.py')
+    await expect(conflict).toContainText('Overwrite will delete stale files from the previous version.')
+    const conflictText = await conflict.innerText()
+    expect(conflictText.match(/already exists/gu) ?? []).toHaveLength(1)
+    expect(conflictText).not.toContain('A skill with this name already exists')
     await expect(installButton).toBeDisabled()
     const overwriteCheckbox = launchDialog.locator('[data-miuagent-skill-launch="overwrite-checkbox"]')
     await expect(overwriteCheckbox).not.toBeChecked()
@@ -2765,6 +2782,20 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(launchDialog).toHaveCount(0)
     expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
 
+    // 6b. A 429 from /_skill/tree keeps the honest raw SKILL.md fallback card.
+    await skillPage.goto(`${APP_URL}?gh=demo/repo/main/skills/rate-limited`, { waitUntil: 'commit' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="title"]')).toHaveText('rate-demo', { timeout: 30_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="partial-notice"]'))
+      .toContainText('loaded only the main SKILL.md document')
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="files-summary"]')).toContainText('1 files')
+    await expect(launchDialog).not.toContainText('helper.py')
+    expect(rawCalls.some(url => url.endsWith('/skills/rate-limited/SKILL.md'))).toBe(true)
+    expect(treeCalls.some(url => url.includes('owner=demo') && url.includes('path=skills%2Frate-limited'))).toBe(true)
+    await launchDialog.locator('[data-miuagent-skill-launch="cancel"]').click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+
     // 7. Ephemeral / no-OPFS fallback: the card shows a temporary-mode notice,
     // still installs into memory, and opens a prefilled working session.
     await skillPage.close()
@@ -2796,7 +2827,8 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     const ephemeralBanner = ephemeralPage.locator('#dsh-web-banner')
     await expect(ephemeralBanner).toContainText('temporary memory', { timeout: 30_000 })
 
-    expect(skillRequests).toEqual([])
+    expect(unexpectedSkillRequests).toEqual([])
+    expect(apiGithubRequests).toEqual([])
     expect(externalRequestsSkill).toEqual([])
     expect(pageErrorsSkill).toEqual([])
   } finally {

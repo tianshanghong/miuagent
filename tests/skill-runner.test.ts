@@ -7,8 +7,11 @@ import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/s
 import { HTML_CSP, WORKER_CSP } from '../src/gateway/app.ts'
 import { buildEarlyAccessUrl, EARLY_ACCESS_FORM_BASE_URLS } from '../src/shared/early-access.ts'
 import {
+  GITHUB_OWNER_PATTERN, GITHUB_REF_PATTERN, GITHUB_REPO_PATTERN,
   SKILL_BINARY_EXTS, SKILL_MAX_DEPTH, SKILL_MAX_FILES, SKILL_MAX_SUBREQUESTS, SKILL_MAX_TOTAL_BYTES,
-  decodeUtf8TextStrict, isValidSkillName, validateSkillInstallPayload, validateSkillRelativePath,
+  SKILL_MAX_TREE_SUBREQUESTS, SKILL_TREE_PATH,
+  decodeUtf8TextStrict, encodeGitHubRepoPath, isValidSkillName, validateGitHubTreeQuery,
+  validateSkillInstallPayload, validateSkillRelativePath,
   type SkillFilePayload,
 } from '../src/shared/skill-validation.ts'
 import {
@@ -233,19 +236,15 @@ function response(status: number, body: unknown, headers: Record<string, string>
 
 const ENTRY_SKILL_MD = '---\nname: invoice-demo\ndescription: Demo invoice helper\n---\n# Demo invoice skill\nFollow the steps.\n'
 
-function demoRootListing(ref = 'main'): unknown[] {
-  return [
-    { name: 'SKILL.md', type: 'file', size: ENTRY_SKILL_MD.length, url: `https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/SKILL.md?ref=${ref}`, download_url: 'https://evil.example/SKILL.md' },
-    { name: 'helper.py', type: 'file', size: 18, url: `https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/helper.py?ref=${ref}`, download_url: 'https://evil.example/helper.py' },
-    { name: 'templates', type: 'dir', size: 0, url: `https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/templates?ref=${ref}` },
-    { name: 'preview.png', type: 'file', size: 1024, url: `https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/preview.png?ref=${ref}` },
-  ]
-}
-
-function demoSubdirListing(ref = 'main'): unknown[] {
-  return [
-    { name: 'out.j2', type: 'file', size: 20, url: `https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/templates/out.j2?ref=${ref}` },
-  ]
+function demoTreePayload(ref = 'main'): Record<string, unknown> {
+  return {
+    owner: 'demo',
+    repo: 'repo',
+    ref,
+    dirPath: 'skills/invoice-demo',
+    files: ['SKILL.md', 'helper.py', 'templates/out.j2'],
+    skippedFiles: ['preview.png'],
+  }
 }
 
 function demoBundle(overrides: Partial<SkillBundle> = {}): SkillBundle {
@@ -274,8 +273,9 @@ function demoBundle(overrides: Partial<SkillBundle> = {}): SkillBundle {
 // ── CSP, early access, and gateway invariants ───────────────────────────────
 
 describe('V2.9 gateway, CSP and early-access constants', () => {
-  it('adds only the two GitHub read-only origins to HTML_CSP connect-src and leaves WORKER_CSP unchanged', () => {
-    expect(HTML_CSP).toContain("connect-src 'self' https://api.deepseek.com https://api.github.com https://raw.githubusercontent.com blob:")
+  it('tightens HTML_CSP connect-src to same-origin discovery plus raw data and leaves WORKER_CSP unchanged', () => {
+    expect(HTML_CSP).toContain("connect-src 'self' https://api.deepseek.com https://raw.githubusercontent.com blob:")
+    expect(HTML_CSP).not.toContain('api.github.com')
     expect(WORKER_CSP).not.toContain('api.github.com')
     expect(WORKER_CSP).not.toContain('raw.githubusercontent.com')
     expect(WORKER_CSP).toBe([
@@ -287,8 +287,9 @@ describe('V2.9 gateway, CSP and early-access constants', () => {
     ].join('; '))
     const root = resolve(process.cwd())
     const appSource = readFileSync(resolve(root, 'src', 'gateway', 'app.ts'), 'utf8')
-    expect(appSource).not.toContain('/_skill')
-    expect(readFileSync(resolve(root, 'src', 'gateway', 'entry-cf.ts'), 'utf8')).not.toContain('/_skill')
+    expect(appSource).not.toContain('/_skill/*')
+    expect(appSource).toContain('app.get(SKILL_TREE_PATH, handleSkillTree)')
+    expect(readFileSync(resolve(root, 'src', 'gateway', 'entry-cf.ts'), 'utf8')).toContain("pathname === '/_skill/tree'")
     expect(readFileSync(resolve(root, 'src', 'gateway', 'entry-node.ts'), 'utf8')).not.toContain('/_skill')
     const pyodideSandbox = readFileSync(resolve(root, 'src', 'web', 'pyodide-sandbox.ts'), 'utf8')
     expect(pyodideSandbox).toContain("connect-src blob:")
@@ -339,7 +340,37 @@ describe('shared skill validation invariants', () => {
     expect(SKILL_MAX_TOTAL_BYTES).toBe(65_536)
     expect(SKILL_MAX_DEPTH).toBe(3)
     expect(SKILL_MAX_SUBREQUESTS).toBe(20)
+    expect(SKILL_MAX_TREE_SUBREQUESTS).toBe(10)
+    expect(SKILL_TREE_PATH).toBe('/_skill/tree')
     expect(SKILL_BINARY_EXTS.has('.png')).toBe(true)
+    expect(GITHUB_OWNER_PATTERN.test('octo')).toBe(true)
+    expect(GITHUB_REPO_PATTERN.test('my.repo')).toBe(true)
+    expect(GITHUB_REF_PATTERN.test('release-1.2')).toBe(true)
+    expect(encodeGitHubRepoPath('skills/a b/c')).toBe('skills/a%20b/c')
+    expect(encodeGitHubRepoPath('')).toBe('')
+    expect(validateGitHubTreeQuery({ owner: 'octo', repo: 'my.repo' }))
+      .toEqual({ ok: true, owner: 'octo', repo: 'my.repo', ref: undefined, dirPath: '' })
+    expect(validateGitHubTreeQuery({ owner: 'octo', repo: 'my.repo', ref: '', path: '' }))
+      .toEqual({ ok: true, owner: 'octo', repo: 'my.repo', ref: undefined, dirPath: '' })
+    expect(validateGitHubTreeQuery({ owner: 'octo', repo: 'repo', ref: 'main', path: 'skills/demo' }))
+      .toEqual({ ok: true, owner: 'octo', repo: 'repo', ref: 'main', dirPath: 'skills/demo' })
+    for (const invalid of [
+      { owner: '', repo: 'repo' },
+      { owner: '..', repo: 'repo' },
+      { owner: 'a'.repeat(40), repo: 'repo' },
+      { owner: 'octo', repo: 'a'.repeat(101) },
+      { owner: 'octo', repo: 'repo', ref: 'a'.repeat(129) },
+      { owner: 'octo', repo: 'repo', path: '..' },
+      { owner: 'octo', repo: 'repo', path: '../secret' },
+      { owner: 'octo', repo: 'repo', path: '%2e%2e%2fsecret' },
+      { owner: 'octo', repo: 'repo', path: '.git/config' },
+      { owner: 'octo', repo: 'repo', path: 'a\\b' },
+      { owner: 'octo', repo: 'repo', path: 'a\u0001b' },
+      { owner: 'octo', repo: 'repo', path: 'a'.repeat(513) },
+      { owner: 'octo', repo: 'repo', path: Array.from({ length: 17 }, () => 'a').join('/') },
+    ]) {
+      expect(validateGitHubTreeQuery(invalid), JSON.stringify(invalid)).toMatchObject({ ok: false })
+    }
 
     expect(decodeUtf8TextStrict(new TextEncoder().encode('ok'))).toBe('ok')
     expect(decodeUtf8TextStrict(new Uint8Array([0x6f, 0x00, 0x6b]))).toBeNull()
@@ -411,6 +442,10 @@ describe('parseGitHubSkillSpec', () => {
       'https://github.com/octo/repo?x=1', 'https://github.com/octo/repo#frag',
       'https://github.com/octo/repo/blob/main/README.md', 'https://raw.githubusercontent.com/octo/repo/main/README.md',
       'https://github.com/octo/repo/issues/1', 'github.com/octo/repo',
+      `octo/repo/main/${'a'.repeat(513)}`,
+      `${'a'.repeat(40)}/repo`,
+      `octo/${'a'.repeat(101)}`,
+      `octo/repo/${'a'.repeat(129)}`,
     ]
     for (const candidate of invalid) {
       expect(() => parseGitHubSkillSpec(candidate), candidate).toThrowError(SkillRunnerError)
@@ -471,40 +506,22 @@ describe('parseAndValidateSkillMd', () => {
 // ── Direct GitHub bundle fetch (mocked, zero external network) ──────────────
 
 describe('fetchGitHubSkillBundle', () => {
-  it('fetches SKILL.md first, arbitrary subdirectories, skips binaries/links/hidden entries, and verifies fetch init', async () => {
+  const treeUrl = (query: string): string => `${SKILL_TREE_PATH}?${query}`
+
+  it('calls /_skill/tree once for discovery, downloads raw data, skips raw non-text files, and verifies fetch init', async () => {
     const badBytes = new Uint8Array([0xff, 0xfe, 0x00, 0x41])
     const handler: FetchHandler = (url) => {
-      if (url === 'https://api.github.com/repos/octo/repo/contents/skills/demo?ref=main') {
-        return response(200, [
-          { name: 'SKILL.md', type: 'file', size: ENTRY_SKILL_MD.length, url: 'https://api.github.com/x?ref=main', download_url: 'https://evil.example/SKILL.md' },
-          { name: '.hidden', type: 'file', size: 3, url: 'https://api.github.com/x?ref=main' },
-          { name: '.git', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=main' },
-          { name: 'node_modules', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=main' },
-          { name: 'preview.png', type: 'file', size: 1024, url: 'https://api.github.com/x?ref=main' },
-          { name: 'symlink.py', type: 'symlink', size: 3, url: 'https://api.github.com/x?ref=main' },
-          { name: 'submodule', type: 'submodule', size: 0, url: 'https://api.github.com/x?ref=main' },
-          { name: 'helper.py', type: 'file', size: 18, url: 'https://api.github.com/x?ref=main' },
-          { name: 'bad.txt', type: 'file', size: 4, url: 'https://api.github.com/x?ref=main' },
-          { name: 'templates', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=main' },
-        ])
+      if (url === treeUrl('owner=octo&repo=repo&ref=main&path=skills%2Fdemo')) {
+        return response(200, {
+          owner: 'octo', repo: 'repo', ref: 'main', dirPath: 'skills/demo',
+          files: ['SKILL.md', 'helper.py', 'templates/out.j2', 'bad.txt'],
+          skippedFiles: ['preview.png'],
+        })
       }
-      if (url === 'https://api.github.com/repos/octo/repo/contents/skills/demo/templates?ref=main') {
-        return response(200, [
-          { name: 'out.j2', type: 'file', size: 20, url: 'https://api.github.com/x?ref=main' },
-        ])
-      }
-      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/SKILL.md') {
-        return response(200, ENTRY_SKILL_MD)
-      }
-      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/helper.py') {
-        return response(200, 'print("helper")\n')
-      }
-      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/bad.txt') {
-        return response(200, badBytes)
-      }
-      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/templates/out.j2') {
-        return response(200, 'Hello {{ name }}\n')
-      }
+      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/SKILL.md') return response(200, ENTRY_SKILL_MD)
+      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/helper.py') return response(200, 'print("helper")\n')
+      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/bad.txt') return response(200, badBytes)
+      if (url === 'https://raw.githubusercontent.com/octo/repo/main/skills/demo/templates/out.j2') return response(200, 'Hello {{ name }}\n')
       throw new Error(`unexpected fetch ${url}`)
     }
     const { fetch, calls } = mockFetch(handler)
@@ -518,10 +535,14 @@ describe('fetchGitHubSkillBundle', () => {
     expect(bundle.skippedFiles).toEqual(['preview.png', 'bad.txt'])
     expect(bundle.sourceUrl).toBe('https://github.com/octo/repo/tree/main/skills/demo')
 
-    const rawCalls = calls.filter(call => call.url.startsWith('https://raw.githubusercontent.com/'))
-    expect(rawCalls[0]?.url).toBe('https://raw.githubusercontent.com/octo/repo/main/skills/demo/SKILL.md')
+    expect(calls[0]?.url).toBe(treeUrl('owner=octo&repo=repo&ref=main&path=skills%2Fdemo'))
+    expect(calls.filter(call => call.url.startsWith('/_skill/tree'))).toHaveLength(1)
+    expect(calls.some(call => call.url.includes('api.github.com'))).toBe(false)
     expect(calls.some(call => call.url.includes('download_url'))).toBe(false)
     expect(calls.some(call => call.url.includes('evil.example'))).toBe(false)
+    const rawCalls = calls.filter(call => call.url.startsWith('https://raw.githubusercontent.com/'))
+    expect(rawCalls).toHaveLength(4)
+    expect(rawCalls[0]?.url).toBe('https://raw.githubusercontent.com/octo/repo/main/skills/demo/SKILL.md')
     for (const call of calls) {
       expect(call.init.method).toBe('GET')
       expect(call.init.credentials).toBe('omit')
@@ -531,27 +552,20 @@ describe('fetchGitHubSkillBundle', () => {
       expect(call.init.headers).toBeUndefined()
       expect(call.init.signal).toBeInstanceOf(AbortSignal)
     }
-    // Re-fetching with reload uses the browser HTTP cache reload mode.
     const reloadMock = mockFetch(handler)
-    await fetchGitHubSkillBundle('octo/repo/main/skills/demo', {
-      fetch: reloadMock.fetch,
-      reload: true,
-    })
+    await fetchGitHubSkillBundle('octo/repo/main/skills/demo', { fetch: reloadMock.fetch, reload: true })
     expect(reloadMock.calls.every(call => call.init.cache === 'reload')).toBe(true)
   })
 
-  it('uses reload cache mode on explicit retry and resolves an omitted ref from the first listing item', async () => {
-    const rootListing = [
-      { name: 'SKILL.md', type: 'file', size: ENTRY_SKILL_MD.length, url: 'https://api.github.com/repos/octo/repo/contents/SKILL.md?ref=trunk' },
-    ]
+  it('uses reload cache mode and takes the server-resolved ref when the link omits ref', async () => {
     const handler: FetchHandler = (url) => {
-      if (url === 'https://api.github.com/repos/octo/repo/contents/') return response(200, rootListing)
-      if (url === 'https://raw.githubusercontent.com/octo/repo/trunk/SKILL.md') return response(200, ENTRY_SKILL_MD)
-      if (url === 'https://api.github.com/repos/octo/repo/contents/?ref=feature') {
-        return response(200, [
-          { name: 'SKILL.md', type: 'file', size: ENTRY_SKILL_MD.length, url: 'https://api.github.com/x?ref=feature' },
-        ])
+      if (url === treeUrl('owner=octo&repo=repo')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'trunk', dirPath: '', files: ['SKILL.md'], skippedFiles: [] })
       }
+      if (url === treeUrl('owner=octo&repo=repo&ref=feature')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'feature', dirPath: '', files: ['SKILL.md'], skippedFiles: [] })
+      }
+      if (url === 'https://raw.githubusercontent.com/octo/repo/trunk/SKILL.md') return response(200, ENTRY_SKILL_MD)
       if (url === 'https://raw.githubusercontent.com/octo/repo/feature/SKILL.md') return response(200, ENTRY_SKILL_MD)
       throw new Error(`unexpected fetch ${url}`)
     }
@@ -560,18 +574,20 @@ describe('fetchGitHubSkillBundle', () => {
     expect(bundle.ref).toBe('trunk')
     expect(bundle.sourceUrl).toBe('https://github.com/octo/repo/tree/trunk')
     expect(calls.every(call => call.init.cache === 'reload')).toBe(true)
+    expect(calls.filter(call => call.url.startsWith('/_skill/tree'))).toHaveLength(1)
 
     const explicitRef = mockFetch(handler)
     const feature = await fetchGitHubSkillBundle('octo/repo/feature', { fetch: explicitRef.fetch })
     expect(feature.ref).toBe('feature')
     expect(feature.sourceUrl).toBe('https://github.com/octo/repo/tree/feature')
+    expect(explicitRef.calls[0]?.url).toBe(treeUrl('owner=octo&repo=repo&ref=feature'))
   })
 
-  it('falls back to raw.githubusercontent.com/.../HEAD/.../SKILL.md on 403 rate limit and 429', async () => {
+  it('falls back to raw.githubusercontent.com/.../HEAD/.../SKILL.md on tree 403 rate limit and 429', async () => {
     for (const status of [403, 429] as const) {
       const handler: FetchHandler = (url) => {
-        if (url === 'https://api.github.com/repos/octo/repo/contents/') {
-          return response(status, { message: 'rate limited' }, status === 403 ? { 'x-ratelimit-remaining': '0' } : {})
+        if (url === treeUrl('owner=octo&repo=repo')) {
+          return response(status, { error: { code: 'rate_limit' } }, status === 403 ? { 'x-ratelimit-remaining': '0' } : {})
         }
         if (url === 'https://raw.githubusercontent.com/octo/repo/HEAD/SKILL.md') return response(200, ENTRY_SKILL_MD)
         throw new Error(`unexpected fetch ${url}`)
@@ -585,86 +601,116 @@ describe('fetchGitHubSkillBundle', () => {
       expect(bundle.ref).toBe('HEAD')
       expect(bundle.sourceUrl).toBe('https://github.com/octo/repo/tree/HEAD')
       expect(calls).toHaveLength(2)
+      expect(calls[0]?.url).toBe(treeUrl('owner=octo&repo=repo'))
     }
-    // 403 without remaining=0 is a normal HTTP error, not rate-limit fallback.
-    const { fetch } = mockFetch(() => response(403, { message: 'forbidden' }))
+    const { fetch } = mockFetch(() => response(403, { error: { code: 'forbidden' } }))
     await expect(fetchGitHubSkillBundle('octo/repo', { fetch })).rejects.toMatchObject({ code: 'http_error' })
   })
 
-  it('reports not_found for 404 and invalid_skill for missing SKILL.md, invalid YAML or legacy keys', async () => {
-    const notFound = mockFetch(() => response(404, { message: 'Not Found' }))
-    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: notFound.fetch }))
-      .rejects.toMatchObject({ code: 'not_found' })
+  it('maps 404, 400, 422, 5xx, invalid JSON and network failures to SkillRunnerError codes', async () => {
+    const rootTree = treeUrl('owner=octo&repo=repo')
+    const cases: Array<{ name: string; handler: FetchHandler; code: string }> = [
+      { name: '404', handler: () => response(404, { error: { code: 'not_found' } }), code: 'not_found' },
+      { name: '400', handler: () => response(400, { error: { code: 'invalid_url' } }), code: 'invalid_url' },
+      { name: '422 invalid', handler: () => response(422, { error: { code: 'invalid_skill' } }), code: 'invalid_skill' },
+      { name: '422 limit', handler: () => response(422, { error: { code: 'limit_exceeded' } }), code: 'limit_exceeded' },
+      { name: '500', handler: () => response(500, { error: { code: 'http_error' } }), code: 'http_error' },
+      { name: 'invalid json', handler: () => response(200, 'not json'), code: 'invalid_skill' },
+    ]
+    for (const entry of cases) {
+      const mock = mockFetch(entry.handler)
+      await expect(fetchGitHubSkillBundle('octo/repo', { fetch: mock.fetch }), entry.name)
+        .rejects.toMatchObject({ code: entry.code })
+      expect(mock.calls[0]?.url, entry.name).toBe(rootTree)
+    }
+    const offline = mockFetch(() => { throw new TypeError('network down') })
+    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: offline.fetch }))
+      .rejects.toMatchObject({ code: 'network_error' })
+  })
 
-    const missing = mockFetch((url) => {
-      if (url.includes('/contents/')) return response(200, [{ name: 'README.md', type: 'file', size: 3 }])
-      throw new Error(`unexpected ${url}`)
-    })
-    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: missing.fetch }))
-      .rejects.toMatchObject({ code: 'invalid_skill' })
+  it('rejects malicious /_skill/tree responses and enforces the client-side file limit', async () => {
+    const base = { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md'], skippedFiles: [] }
+    const invalidCases: Array<{ name: string; payload: unknown; code: string }> = [
+      { name: 'non-object', payload: [], code: 'invalid_skill' },
+      { name: 'missing ref', payload: { ...base, ref: '' }, code: 'invalid_skill' },
+      { name: 'bad ref', payload: { ...base, ref: '../main' }, code: 'invalid_skill' },
+      { name: 'non-array files', payload: { ...base, files: 'SKILL.md' }, code: 'invalid_skill' },
+      { name: 'empty files', payload: { ...base, files: [] }, code: 'invalid_skill' },
+      { name: 'missing SKILL.md', payload: { ...base, files: ['helper.py'] }, code: 'invalid_skill' },
+      { name: 'duplicate files', payload: { ...base, files: ['SKILL.md', 'SKILL.md'] }, code: 'invalid_skill' },
+      { name: 'invalid path', payload: { ...base, files: ['SKILL.md', '../evil.py'] }, code: 'invalid_skill' },
+      { name: 'hidden path', payload: { ...base, files: ['SKILL.md', '.secret'] }, code: 'invalid_skill' },
+      {
+        name: 'too many files',
+        payload: { ...base, files: ['SKILL.md', ...Array.from({ length: 10 }, (_, index) => `f${index}.txt`)] },
+        code: 'limit_exceeded',
+      },
+      { name: 'non-array skipped', payload: { ...base, skippedFiles: 'preview.png' }, code: 'invalid_skill' },
+      { name: 'bad skipped item', payload: { ...base, skippedFiles: [1] }, code: 'invalid_skill' },
+    ]
+    for (const entry of invalidCases) {
+      const mock = mockFetch(() => response(200, entry.payload))
+      await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: mock.fetch }), entry.name)
+        .rejects.toMatchObject({ code: entry.code })
+      expect(mock.calls, entry.name).toHaveLength(1)
+    }
+  })
+
+  it('reorders SKILL.md first, rejects invalid YAML or legacy frontmatter, and enforces total raw size limits', async () => {
+    const reorderHandler: FetchHandler = (url) => {
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['helper.py', 'SKILL.md'], skippedFiles: [] })
+      }
+      if (url.endsWith('/helper.py')) return response(200, 'print("helper")\n')
+      if (url.endsWith('/SKILL.md')) return response(200, ENTRY_SKILL_MD)
+      throw new Error(`unexpected fetch ${url}`)
+    }
+    const reordered = mockFetch(reorderHandler)
+    const bundle = await fetchGitHubSkillBundle('octo/repo/main', { fetch: reordered.fetch })
+    expect(bundle.files.map(file => file.path)).toEqual(['SKILL.md', 'helper.py'])
+    const rawCalls = reordered.calls.filter(call => call.url.startsWith('https://raw.githubusercontent.com/'))
+    expect(rawCalls[0]?.url).toBe('https://raw.githubusercontent.com/octo/repo/main/SKILL.md')
 
     const badSkill = '---\nname: demo\ndescription: d\ndisableModelInvocation: true\n---\n'
     const legacy = mockFetch((url) => {
-      if (url.includes('/contents/')) return response(200, [{ name: 'SKILL.md', type: 'file', size: badSkill.length }])
-      if (url.includes('/raw.githubusercontent.com/')) return response(200, badSkill)
-      throw new Error(`unexpected ${url}`)
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md'], skippedFiles: [] })
+      }
+      return response(200, badSkill)
     })
-    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: legacy.fetch }))
+    await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: legacy.fetch }))
       .rejects.toMatchObject({ code: 'invalid_skill' })
-  })
-
-  it('rejects >10 files, >64 KiB total bytes, and >20 requests', async () => {
-    const elevenFiles = [
-      { name: 'SKILL.md', type: 'file', size: 10 },
-      ...Array.from({ length: 10 }, (_, index) => ({ name: `f${index}.txt`, type: 'file', size: 2 })),
-    ]
-    const tooMany = mockFetch((url) => {
-      if (url.includes('/contents/')) return response(200, elevenFiles)
-      throw new Error(`unexpected ${url}`)
-    })
-    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: tooMany.fetch }))
-      .rejects.toMatchObject({ code: 'limit_exceeded' })
 
     const skillMd = `---\nname: demo\ndescription: d\n---\n${'a'.repeat(30_000)}`
     const big = 'b'.repeat(40_000)
     const tooLarge = mockFetch((url) => {
-      if (url.includes('/contents/')) {
-        return response(200, [
-          { name: 'SKILL.md', type: 'file', size: skillMd.length },
-          { name: 'big.txt', type: 'file', size: big.length },
-        ])
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md', 'big.txt'], skippedFiles: [] })
       }
       if (url.endsWith('/SKILL.md')) return response(200, skillMd)
       if (url.endsWith('/big.txt')) return response(200, big)
-      throw new Error(`unexpected ${url}`)
+      throw new Error(`unexpected fetch ${url}`)
     })
-    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: tooLarge.fetch }))
+    await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: tooLarge.fetch }))
       .rejects.toMatchObject({ code: 'limit_exceeded' })
 
-    const manyDirs = [
-      { name: 'SKILL.md', type: 'file', size: 10 },
-      ...Array.from({ length: 20 }, (_, index) => ({ name: `d${index}`, type: 'dir', size: 0 })),
-    ]
-    let dirRequests = 0
-    const tooManyRequests = mockFetch((url) => {
-      if (url === 'https://api.github.com/repos/octo/repo/contents/') return response(200, manyDirs)
-      dirRequests += 1
-      return response(200, [])
-    })
-    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: tooManyRequests.fetch }))
-      .rejects.toMatchObject({ code: 'limit_exceeded' })
-    expect(dirRequests).toBeLessThanOrEqual(19)
-  })
-
-  it('rejects a raw SKILL.md that is invalid UTF-8 or oversized', async () => {
     const invalidUtf8 = mockFetch((url) => {
-      if (url.includes('/contents/')) {
-        return response(200, [{ name: 'SKILL.md', type: 'file', size: 4 }])
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md'], skippedFiles: [] })
       }
       return response(200, new Uint8Array([0xff, 0xfe, 0xfd]))
     })
-    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: invalidUtf8.fetch }))
+    await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: invalidUtf8.fetch }))
       .rejects.toMatchObject({ code: 'invalid_skill' })
+
+    const oversizedSkill = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md'], skippedFiles: [] })
+      }
+      return response(200, new Uint8Array(65_537).fill(0x61))
+    })
+    await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: oversizedSkill.fetch }))
+      .rejects.toMatchObject({ code: 'limit_exceeded' })
   })
 })
 
@@ -757,7 +803,10 @@ describe('mountSkillLaunchModal', () => {
     expect(findOneByLaunch(backdrop, 'file-content').textContent).toContain('<script>alert(1)</script>')
     const details = findByLaunch(backdrop, 'source-viewer')
     expect(details.length).toBe(2)
-    expect(findOneByLaunch(backdrop, 'conflict').textContent).toContain('already exists')
+    const conflictText = findOneByLaunch(backdrop, 'conflict').textContent
+    expect(conflictText).toContain('A skill named "invoice-demo" already exists (SKILL.md, old.py). Overwrite will delete stale files from the previous version.')
+    expect(conflictText.match(/already exists/gu)).toHaveLength(1)
+    expect(findOneByLaunch(backdrop, 'conflict').textContent).not.toContain('A skill with this name already exists')
     const checkbox = findOneByLaunch(backdrop, 'overwrite-checkbox') as unknown as FakeElement
     expect(checkbox.getAttribute('type')).toBe('checkbox')
     expect(checkbox.checked).toBe(false)
@@ -778,6 +827,9 @@ describe('mountSkillLaunchModal', () => {
     expect(findOneByLaunch(backdrop, 'cloud-sandbox-link').getAttribute('href'))
       .toBe('https://tally.so/r/M159dl?interest=cloud_sandbox')
     expect(findOneByLaunch(backdrop, 'install').textContent).toBe('安装并打开')
+    const zhConflictText = findOneByLaunch(backdrop, 'conflict').textContent
+    expect(zhConflictText).toContain('已存在同名 Skill "invoice-demo"（SKILL.md, old.py）。覆盖会先删除旧版残留文件。')
+    expect(zhConflictText.match(/已存在同名 Skill/gu)).toHaveLength(1)
 
     // Unlock only after the overwrite checkbox is checked.
     const checkboxZh = findOneByLaunch(backdrop, 'overwrite-checkbox') as unknown as FakeElement
@@ -925,11 +977,8 @@ async function flush(): Promise<void> {
 
 function demoFetchHandler(): FetchHandler {
   return (url) => {
-    if (url === 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo?ref=main') {
-      return response(200, demoRootListing())
-    }
-    if (url === 'https://api.github.com/repos/demo/repo/contents/skills/invoice-demo/templates?ref=main') {
-      return response(200, demoSubdirListing())
+    if (url === '/_skill/tree?owner=demo&repo=repo&ref=main&path=skills%2Finvoice-demo') {
+      return response(200, demoTreePayload())
     }
     if (url === 'https://raw.githubusercontent.com/demo/repo/main/skills/invoice-demo/SKILL.md') {
       return response(200, ENTRY_SKILL_MD)
@@ -1093,8 +1142,8 @@ describe('SkillRunnerController', () => {
   it('uses the natural-language prompt for user-invocable: false skills', async () => {
     const nonUserSkill = '---\nname: admin-tool\ndescription: Admin-only helper\nuser-invocable: false\n---\nBody\n'
     const handler: FetchHandler = (url) => {
-      if (url.includes('api.github.com')) {
-        return response(200, [{ name: 'SKILL.md', type: 'file', size: nonUserSkill.length }])
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, { owner: 'demo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md'], skippedFiles: [] })
       }
       if (url.includes('raw.githubusercontent.com')) return response(200, nonUserSkill)
       throw new Error(`unexpected ${url}`)
@@ -1340,13 +1389,15 @@ describe('V2.9 dogfood skills and landing distribution', () => {
     const mainSource = readFileSync(resolve(root, 'dist', 'public', mainRel), 'utf8')
     expect(mainSource).not.toContain('api.github.com')
     expect(mainSource).not.toContain('raw.githubusercontent.com')
+    expect(mainSource).not.toContain('/_skill/tree')
     expect(mainSource).not.toContain('YAMLParseError')
     const assetsDir = resolve(root, 'dist', 'public', 'assets')
     const assetNames = readdirSync(assetsDir)
     const runnerChunks = assetNames.filter(name => /^skill-runner-.*\.js$/u.test(name))
     expect(runnerChunks.length).toBeGreaterThan(0)
     const runnerSource = readFileSync(resolve(assetsDir, runnerChunks[0]!), 'utf8')
-    expect(runnerSource).toContain('api.github.com')
+    expect(runnerSource).toContain('/_skill/tree')
     expect(runnerSource).toContain('raw.githubusercontent.com')
+    expect(runnerSource).not.toContain('api.github.com')
   })
 })

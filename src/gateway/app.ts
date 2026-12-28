@@ -12,11 +12,44 @@ import {
   TOKEN_TTL_MS, VAULT_SENTINEL, type ProxyMode, type QuotaChallenge, type QuotaClaimRequest, type QuotaClaimResponse,
 } from '../shared/protocol.ts'
 import { verifyPow } from '../shared/pow.ts'
+import {
+  GITHUB_REF_PATTERN,
+  SKILL_BINARY_EXTS,
+  SKILL_IGNORED_DIRS,
+  SKILL_MAX_DEPTH,
+  SKILL_MAX_FILES,
+  SKILL_MAX_TOTAL_BYTES,
+  SKILL_MAX_TREE_SUBREQUESTS,
+  SKILL_TREE_PATH,
+  encodeGitHubRepoPath,
+  validateGitHubTreeQuery,
+  validateSkillRelativePath,
+} from '../shared/skill-validation.ts'
 import { extractClientIp, maskIpPrefix } from './client-ip.ts'
 import { MemoryQuotaStore, type QuotaStore } from './quota-store.ts'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
+
+export interface SkillTreePayload {
+  readonly owner: string
+  readonly repo: string
+  readonly ref: string
+  readonly dirPath: string
+  readonly files: readonly string[]
+  readonly skippedFiles: readonly string[]
+}
+
+export interface SkillTreeCache {
+  match(key: string): Promise<Response | undefined>
+  put(key: string, response: Response): Promise<void>
+}
+
+interface SkillTreeCacheEnvelope {
+  readonly freshUntil: number
+  readonly rootEtag?: string
+  readonly payload: SkillTreePayload
+}
 
 export interface GatewayConfig {
   readonly upstreamMode: 'mock' | 'deepseek'
@@ -50,6 +83,13 @@ export interface GatewayConfig {
   readonly now: () => number
   readonly fetchImpl: typeof fetch
   readonly byokWindow?: Map<string, number[]>
+  readonly githubToken: string | undefined
+  readonly skillTreeRpm: number
+  readonly skillTreeCacheTtlSec: number
+  readonly skillTreeStaleTtlSec: number
+  readonly skillTreeTimeoutMs: number
+  readonly skillTreeWindow?: Map<string, number[]>
+  readonly skillTreeCache?: SkillTreeCache
 }
 
 export interface GatewayConfigOptions {
@@ -58,6 +98,13 @@ export interface GatewayConfigOptions {
   readonly now?: () => number
   readonly fetchImpl?: typeof fetch
   readonly byokWindow?: Map<string, number[]>
+  readonly githubToken?: string
+  readonly skillTreeRpm?: number
+  readonly skillTreeCacheTtlSec?: number
+  readonly skillTreeStaleTtlSec?: number
+  readonly skillTreeTimeoutMs?: number
+  readonly skillTreeWindow?: Map<string, number[]>
+  readonly skillTreeCache?: SkillTreeCache
 }
 
 type Env = Record<string, string | undefined>
@@ -116,6 +163,13 @@ export function resolveGatewayConfig(env: Env, options: GatewayConfigOptions = {
     now,
     fetchImpl: options.fetchImpl ?? ((input, init) => fetch(input, init)),
     ...(options.byokWindow === undefined ? {} : { byokWindow: options.byokWindow }),
+    githubToken: options.githubToken ?? ((env.GITHUB_TOKEN ?? '').trim() || undefined),
+    skillTreeRpm: options.skillTreeRpm ?? intEnv(env, 'SKILL_TREE_RPM', 30),
+    skillTreeCacheTtlSec: options.skillTreeCacheTtlSec ?? intEnv(env, 'SKILL_TREE_CACHE_TTL_SEC', 60),
+    skillTreeStaleTtlSec: options.skillTreeStaleTtlSec ?? intEnv(env, 'SKILL_TREE_STALE_TTL_SEC', 3600),
+    skillTreeTimeoutMs: options.skillTreeTimeoutMs ?? intEnv(env, 'SKILL_TREE_TIMEOUT_MS', 8_000),
+    ...(options.skillTreeWindow === undefined ? {} : { skillTreeWindow: options.skillTreeWindow }),
+    ...(options.skillTreeCache === undefined ? {} : { skillTreeCache: options.skillTreeCache }),
   }
 }
 
@@ -759,7 +813,7 @@ export const HTML_CSP = [
   "style-src 'self' 'unsafe-inline' blob:",
   "img-src 'self' data: blob:",
   "font-src 'self' data: blob:",
-  "connect-src 'self' https://api.deepseek.com https://api.github.com https://raw.githubusercontent.com blob:",
+  "connect-src 'self' https://api.deepseek.com https://raw.githubusercontent.com blob:",
   "worker-src 'self' blob:",
   "child-src 'self' blob:",
   "frame-src 'self' blob:",
@@ -789,6 +843,138 @@ export function applySecurityHeaders(headers: Headers, pathname: string): void {
   if (pathname.startsWith('/assets/') || pathname.startsWith('/vfs/') || pathname.startsWith('/wasm/') || pathname.startsWith('/pyodide/') || pathname.startsWith('/pdfjs/') || pathname.startsWith('/fonts/')) {
     headers.set('Cache-Control', 'public, max-age=31536000, immutable')
   }
+}
+
+// ── Skill discovery plane (GET /_skill/tree) ────────────────────────────────
+
+class SkillTreeLimitExceededError extends Error {}
+class SkillTreeUpstreamNetworkError extends Error {}
+
+interface GitHubSkillTreeEntry {
+  readonly name?: unknown
+  readonly type?: unknown
+  readonly size?: unknown
+  readonly url?: unknown
+}
+
+function skillTreeCacheKey(owner: string, repo: string, ref: string | undefined, dirPath: string): string {
+  const params = new URLSearchParams()
+  params.set('owner', owner)
+  params.set('repo', repo)
+  if (ref !== undefined) params.set('ref', ref)
+  if (dirPath !== '') params.set('path', dirPath)
+  return `https://miuagent.internal/_skill/tree?${params.toString()}`
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+function parseSkillTreeCacheEnvelope(raw: unknown): SkillTreeCacheEnvelope | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const envelope = raw as Record<string, unknown>
+  if (typeof envelope.freshUntil !== 'number' || !Number.isFinite(envelope.freshUntil)) return undefined
+  if (envelope.rootEtag !== undefined && typeof envelope.rootEtag !== 'string') return undefined
+  const payload = envelope.payload
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return undefined
+  const p = payload as Record<string, unknown>
+  if (typeof p.owner !== 'string' || typeof p.repo !== 'string' || typeof p.ref !== 'string' || typeof p.dirPath !== 'string') {
+    return undefined
+  }
+  if (!isStringArray(p.files) || !isStringArray(p.skippedFiles)) return undefined
+  return {
+    freshUntil: envelope.freshUntil,
+    ...(envelope.rootEtag === undefined ? {} : { rootEtag: envelope.rootEtag }),
+    payload: {
+      owner: p.owner,
+      repo: p.repo,
+      ref: p.ref,
+      dirPath: p.dirPath,
+      files: p.files,
+      skippedFiles: p.skippedFiles,
+    },
+  }
+}
+
+function createMemorySkillTreeCache(now: () => number, maxAgeMs: number): SkillTreeCache {
+  const entries = new Map<string, { readonly expiresAt: number; readonly response: Response }>()
+  const maxEntries = 500
+  return {
+    async match(key: string): Promise<Response | undefined> {
+      const entry = entries.get(key)
+      if (entry === undefined) return undefined
+      if (now() >= entry.expiresAt) {
+        entries.delete(key)
+        return undefined
+      }
+      entries.delete(key)
+      entries.set(key, entry)
+      return entry.response.clone()
+    },
+    async put(key: string, response: Response): Promise<void> {
+      const clone = response.clone()
+      entries.delete(key)
+      entries.set(key, { expiresAt: now() + Math.max(0, maxAgeMs), response: clone })
+      while (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value as string | undefined
+        if (oldest === undefined) break
+        entries.delete(oldest)
+      }
+    },
+  }
+}
+
+function extractGitHubTreeRef(entries: readonly unknown[]): string | undefined {
+  const first = entries[0]
+  if (first === null || typeof first !== 'object') return undefined
+  const url = (first as { url?: unknown }).url
+  if (typeof url !== 'string') return undefined
+  try {
+    const ref = new URL(url).searchParams.get('ref')
+    if (ref === null || ref.length === 0 || ref.length > 128) return undefined
+    return GITHUB_REF_PATTERN.test(ref) ? ref : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function inspectGitHubTreeListing(
+  entries: readonly unknown[],
+  relDir: string,
+  files: string[],
+  skipped: Set<string>,
+): string[] {
+  const dirs: string[] = []
+  for (const raw of entries) {
+    if (raw === null || typeof raw !== 'object') continue
+    const entry = raw as GitHubSkillTreeEntry
+    const name = entry.name
+    const type = entry.type
+    if (typeof name !== 'string' || name.length === 0) continue
+    if (name.startsWith('.') || name.includes('/') || name.includes('\\') || /[\u0000-\u001f\u007f]/u.test(name)) continue
+    if (SKILL_IGNORED_DIRS.has(name)) continue
+    if (type !== 'file' && type !== 'dir') continue
+    const relPath = relDir === '' ? name : `${relDir}/${name}`
+    if (type === 'dir') {
+      if (relPath.split('/').length > SKILL_MAX_DEPTH) continue
+      if (validateSkillRelativePath(relPath) === null) continue
+      dirs.push(relPath)
+      continue
+    }
+    if (validateSkillRelativePath(relPath) === null) continue
+    const lower = name.toLowerCase()
+    let binary = false
+    for (const ext of SKILL_BINARY_EXTS) {
+      if (lower.endsWith(ext)) { binary = true; break }
+    }
+    const size = typeof entry.size === 'number' && Number.isFinite(entry.size) ? entry.size : undefined
+    if (binary || (size !== undefined && size > SKILL_MAX_TOTAL_BYTES)) {
+      skipped.add(relPath)
+      continue
+    }
+    files.push(relPath)
+  }
+  return dirs
 }
 
 // ── App factory ─────────────────────────────────────────────────────────────
@@ -877,6 +1063,29 @@ export function createGatewayApp(config: GatewayConfig): Hono {
     return true
   }
 
+  const skillTreeWindow = config.skillTreeWindow ?? new Map<string, number[]>()
+  const skillTreeCache = config.skillTreeCache ?? (
+    config.ipMode === 'node' && config.upstreamMode === 'deepseek' && config.skillTreeCacheTtlSec > 0
+      ? createMemorySkillTreeCache(now, config.skillTreeStaleTtlSec * 1000)
+      : undefined
+  )
+  const allowSkillTree = (prefix: string, timestamp: number): boolean => {
+    const limit = Math.max(0, config.skillTreeRpm)
+    const recent = (skillTreeWindow.get(prefix) ?? []).filter(t => t > timestamp - 60_000)
+    if (recent.length >= limit) {
+      skillTreeWindow.set(prefix, recent)
+      return false
+    }
+    recent.push(timestamp)
+    skillTreeWindow.set(prefix, recent)
+    if (skillTreeWindow.size > 10_000) {
+      for (const [key, entries] of skillTreeWindow) {
+        if (entries.every(t => t <= timestamp - 60_000)) skillTreeWindow.delete(key)
+      }
+    }
+    return true
+  }
+
   // Security headers for every response; CSP only on HTML documents.
   app.use('*', async (c, next) => {
     await next()
@@ -956,6 +1165,259 @@ export function createGatewayApp(config: GatewayConfig): Hono {
     await config.store.incrementIpClaimCount(ipPrefix, timestamp)
     return jsonResponse(await issueToken(ipPrefix, timestamp))
   })
+
+  // ── Skill discovery plane (metadata only; file bodies stay browser-direct) ──
+  const handleSkillTree = async (c: Context): Promise<Response> => {
+    const validation = validateGitHubTreeQuery({
+      owner: c.req.query('owner'),
+      repo: c.req.query('repo'),
+      ref: c.req.query('ref'),
+      path: c.req.query('path'),
+    })
+    if (!validation.ok) {
+      return errorResponse(400, 'invalid_request_error', validation.message, {}, 'invalid_url')
+    }
+    const { owner, repo, ref, dirPath } = validation
+    const cacheKey = skillTreeCacheKey(owner, repo, ref, dirPath)
+    const freshTtlMs = Math.max(0, config.skillTreeCacheTtlSec * 1000)
+
+    let cachedEnvelope: SkillTreeCacheEnvelope | undefined
+    if (skillTreeCache !== undefined) {
+      try {
+        const cached = await skillTreeCache.match(cacheKey)
+        if (cached !== undefined) {
+          let raw: unknown
+          try {
+            raw = JSON.parse(await cached.text()) as unknown
+          } catch {
+            raw = undefined
+          }
+          cachedEnvelope = parseSkillTreeCacheEnvelope(raw)
+        }
+      } catch {
+        cachedEnvelope = undefined
+      }
+    }
+
+    const currentTime = now()
+    if (cachedEnvelope !== undefined && currentTime < cachedEnvelope.freshUntil) {
+      return jsonResponse(cachedEnvelope.payload, 200, {
+        'cache-control': `public, max-age=${String(config.skillTreeCacheTtlSec)}`,
+      })
+    }
+
+    const ipPrefix = clientPrefixOf(c)
+    if (!allowSkillTree(ipPrefix, currentTime)) {
+      return errorResponse(429, 'rate_limit_error', 'Too many skill tree requests', { 'retry-after': '60' }, 'rate_limit')
+    }
+
+    const staleEnvelope = cachedEnvelope !== undefined && cachedEnvelope.rootEtag !== undefined
+      ? cachedEnvelope
+      : undefined
+    const githubToken = typeof config.githubToken === 'string' && config.githubToken.length > 0
+      ? config.githubToken
+      : undefined
+    let subrequests = 0
+
+    const storeSkillTreeEnvelope = async (key: string, envelope: SkillTreeCacheEnvelope): Promise<void> => {
+      if (skillTreeCache === undefined) return
+      try {
+        const cacheResponse = new Response(JSON.stringify(envelope), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': `public, max-age=${String(config.skillTreeStaleTtlSec)}`,
+          },
+        })
+        await skillTreeCache.put(key, cacheResponse)
+      } catch {
+        // Cache writes are best effort and never affect normal discovery responses.
+      }
+    }
+
+    const directoryUrl = (repoDir: string, refValue: string | undefined): string =>
+      `https://api.github.com/repos/${owner}/${repo}/contents/${encodeGitHubRepoPath(repoDir)}${refValue !== undefined ? `?ref=${encodeURIComponent(refValue)}` : ''}`
+
+    const fetchDirectory = async (
+      repoDir: string,
+      refValue: string | undefined,
+      ifNoneMatch: string | undefined,
+    ): Promise<{ readonly response: Response; readonly conditional: boolean }> => {
+      if (subrequests >= SKILL_MAX_TREE_SUBREQUESTS) {
+        throw new SkillTreeLimitExceededError('Skill tree exceeds directory request budget')
+      }
+      subrequests += 1
+      let sendToken = githubToken !== undefined
+      let conditionalEtag = ifNoneMatch
+      let conditionalSent = conditionalEtag !== undefined
+      const doFetch = async (): Promise<Response> => {
+        const headers = new Headers()
+        headers.set('Accept', 'application/vnd.github+json')
+        headers.set('User-Agent', 'miuagent-skill-tree/1')
+        headers.set('X-GitHub-Api-Version', '2022-11-28')
+        if (sendToken && githubToken !== undefined) {
+          headers.set('Authorization', `Bearer ${githubToken}`)
+        }
+        if (conditionalEtag !== undefined) headers.set('If-None-Match', conditionalEtag)
+        try {
+          return await config.fetchImpl(directoryUrl(repoDir, refValue), {
+            method: 'GET',
+            headers,
+            redirect: 'manual',
+            signal: combineAbortSignals(c.req.raw.signal, config.skillTreeTimeoutMs),
+          })
+        } catch (error) {
+          throw new SkillTreeUpstreamNetworkError(error instanceof Error ? error.message : String(error))
+        }
+      }
+      let response = await doFetch()
+      if (response.status === 401 && sendToken) {
+        console.warn('dsh-web skill tree: GitHub token rejected (401); retrying anonymously')
+        if (subrequests >= SKILL_MAX_TREE_SUBREQUESTS) {
+          throw new SkillTreeLimitExceededError('Skill tree exceeds directory request budget')
+        }
+        subrequests += 1
+        sendToken = false
+        conditionalEtag = undefined
+        conditionalSent = false
+        response = await doFetch()
+      }
+      return { response, conditional: conditionalSent }
+    }
+
+    const mapUpstreamStatus = (response: Response): Response | undefined => {
+      const status = response.status
+      if (status === 404) {
+        return errorResponse(404, 'not_found_error', 'GitHub skill folder was not found', {}, 'not_found')
+      }
+      if (status === 429 || (status === 403 && response.headers.get('x-ratelimit-remaining') === '0')) {
+        return errorResponse(429, 'rate_limit_error', 'GitHub rate limit exceeded', { 'retry-after': '60' }, 'rate_limit')
+      }
+      if (status === 422) {
+        return errorResponse(422, 'invalid_request_error', 'GitHub repository contents are invalid', {}, 'invalid_skill')
+      }
+      if (status >= 300 && status < 400) {
+        return errorResponse(502, 'api_error', 'GitHub redirects are not allowed', {}, 'http_error')
+      }
+      if (status !== 200) {
+        return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+      }
+      return undefined
+    }
+
+    let rootResponse: Response
+    try {
+      if (staleEnvelope !== undefined) {
+        const fetched = await fetchDirectory(dirPath, ref, staleEnvelope.rootEtag)
+        if (fetched.response.status === 304 && fetched.conditional) {
+          const writeTime = now()
+          const updatedEtag = fetched.response.headers.get('etag') ?? staleEnvelope.rootEtag
+          await storeSkillTreeEnvelope(cacheKey, {
+            freshUntil: writeTime + freshTtlMs,
+            rootEtag: updatedEtag,
+            payload: staleEnvelope.payload,
+          })
+          return jsonResponse(staleEnvelope.payload, 200, {
+            'cache-control': `public, max-age=${String(config.skillTreeCacheTtlSec)}`,
+          })
+        }
+        rootResponse = fetched.response
+      } else {
+        const fetched = await fetchDirectory(dirPath, ref, undefined)
+        rootResponse = fetched.response
+      }
+    } catch (error) {
+      if (error instanceof SkillTreeLimitExceededError) {
+        return errorResponse(422, 'invalid_request_error', 'Skill tree exceeds the request limit', {}, 'limit_exceeded')
+      }
+      return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+    }
+
+    const rootMapped = mapUpstreamStatus(rootResponse)
+    if (rootMapped !== undefined) return rootMapped
+
+    let rootEntries: unknown[]
+    try {
+      const parsed = await rootResponse.json() as unknown
+      if (!Array.isArray(parsed)) {
+        return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not a directory listing', {}, 'invalid_skill')
+      }
+      rootEntries = parsed
+    } catch {
+      return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not valid JSON', {}, 'invalid_skill')
+    }
+    const hasRootSkill = rootEntries.some(raw => raw !== null && typeof raw === 'object'
+      && (raw as { type?: unknown }).type === 'file' && (raw as { name?: unknown }).name === 'SKILL.md')
+    if (!hasRootSkill) {
+      return errorResponse(422, 'invalid_request_error', 'The skill root is missing SKILL.md', {}, 'invalid_skill')
+    }
+
+    const resolvedRef = ref ?? extractGitHubTreeRef(rootEntries) ?? 'HEAD'
+    const rootEtag = rootResponse.headers.get('etag') ?? undefined
+    const skippedSet = new Set<string>()
+    const files: string[] = []
+    const rootDirs = inspectGitHubTreeListing(rootEntries, '', files, skippedSet)
+    if (files.length > SKILL_MAX_FILES) {
+      return errorResponse(422, 'invalid_request_error', 'Skill exceeds the file limit', {}, 'limit_exceeded')
+    }
+    const queue = [...rootDirs]
+    let cursor = 0
+    while (cursor < queue.length) {
+      const relDir = queue[cursor] as string
+      cursor += 1
+      const repoDir = dirPath === '' ? relDir : `${dirPath}/${relDir}`
+      let listingResponse: Response
+      try {
+        listingResponse = (await fetchDirectory(repoDir, resolvedRef, undefined)).response
+      } catch (error) {
+        if (error instanceof SkillTreeLimitExceededError) {
+          return errorResponse(422, 'invalid_request_error', 'Skill tree exceeds the request limit', {}, 'limit_exceeded')
+        }
+        return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+      }
+      const mapped = mapUpstreamStatus(listingResponse)
+      if (mapped !== undefined) return mapped
+      let listing: unknown
+      try {
+        listing = await listingResponse.json() as unknown
+      } catch {
+        return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not valid JSON', {}, 'invalid_skill')
+      }
+      if (!Array.isArray(listing)) {
+        return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not a directory listing', {}, 'invalid_skill')
+      }
+      const childDirs = inspectGitHubTreeListing(listing, relDir, files, skippedSet)
+      if (files.length > SKILL_MAX_FILES) {
+        return errorResponse(422, 'invalid_request_error', 'Skill exceeds the file limit', {}, 'limit_exceeded')
+      }
+      queue.push(...childDirs)
+    }
+    if (!files.includes('SKILL.md')) {
+      return errorResponse(422, 'invalid_request_error', 'The skill root is missing SKILL.md', {}, 'invalid_skill')
+    }
+    const skillIndex = files.indexOf('SKILL.md')
+    if (skillIndex > 0) {
+      const [skillMd] = files.splice(skillIndex, 1)
+      files.unshift(skillMd as string)
+    }
+    const payload: SkillTreePayload = {
+      owner,
+      repo,
+      ref: resolvedRef,
+      dirPath,
+      files,
+      skippedFiles: [...skippedSet],
+    }
+    await storeSkillTreeEnvelope(cacheKey, {
+      freshUntil: now() + freshTtlMs,
+      ...(rootEtag === undefined ? {} : { rootEtag }),
+      payload,
+    })
+    return jsonResponse(payload, 200, {
+      'cache-control': `public, max-age=${String(config.skillTreeCacheTtlSec)}`,
+    })
+  }
+  app.get(SKILL_TREE_PATH, handleSkillTree)
 
   // ── Reverse proxy ─────────────────────────────────────────────────────────
   const proxy = async (c: Context, targetPath: string): Promise<Response> => {

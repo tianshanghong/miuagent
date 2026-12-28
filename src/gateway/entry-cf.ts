@@ -1,5 +1,5 @@
 /** Cloudflare Workers entry: static assets binding + per-isolate gateway + SQLite-backed QuotaDurableObject. */
-import { applySecurityHeaders, createGatewayApp, resolveGatewayConfig } from './app.ts'
+import { applySecurityHeaders, createGatewayApp, resolveGatewayConfig, type SkillTreeCache } from './app.ts'
 import { CfQuotaStore, type DailyIpUsage, type DurableObjectStubLike } from './quota-store.ts'
 
 interface AssetsBinding {
@@ -20,7 +20,16 @@ export interface CfEnv {
   QUOTA_HMAC_SECRET?: string
   FREE_ALLOWED_MODELS?: string
   DAILY_FREE_BUDGET_USD?: string
+  GITHUB_TOKEN?: string
+  SKILL_TREE_RPM?: string
+  SKILL_TREE_CACHE_TTL_SEC?: string
+  SKILL_TREE_STALE_TTL_SEC?: string
+  SKILL_TREE_TIMEOUT_MS?: string
   [key: string]: unknown
+}
+
+export interface CfExecutionContext {
+  waitUntil(promise: Promise<unknown>): void
 }
 
 type SqlValue = string | number | null
@@ -218,22 +227,59 @@ function isGatewayPath(pathname: string): boolean {
     || pathname === '/models'
     || pathname.startsWith('/anthropic/')
     || pathname.startsWith('/v1/tools/')
+    || pathname === '/_skill/tree'
 }
 
 /** In-memory per-isolate BYOK throttle shared across per-request gateway instances. */
 const cfByokWindow = new Map<string, number[]>()
+const cfSkillTreeWindow = new Map<string, number[]>()
 
-function createGatewayAppFor(env: CfEnv): ReturnType<typeof createGatewayApp> {
+/** Cloudflare edge cache adapter for the skill discovery envelope (best effort). */
+function createCfSkillTreeCache(ctx?: CfExecutionContext): SkillTreeCache | undefined {
+  const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default
+  if (cache === undefined) return undefined
+  return {
+    async match(key: string): Promise<Response | undefined> {
+      try {
+        return await cache.match(new Request(key))
+      } catch {
+        return undefined
+      }
+    },
+    async put(key: string, response: Response): Promise<void> {
+      try {
+        const cloned = response.clone()
+        const write = cache.put(new Request(key), cloned).catch(() => {})
+        if (ctx !== undefined) {
+          ctx.waitUntil(write)
+          return
+        }
+        await write
+      } catch {
+        // Edge cache writes never break normal skill discovery responses.
+      }
+    },
+  }
+}
+
+function createGatewayAppFor(env: CfEnv, ctx?: CfExecutionContext): ReturnType<typeof createGatewayApp> {
   const stub = env.QUOTA_DO.get(env.QUOTA_DO.idFromName('global'))
+  const skillTreeCache = createCfSkillTreeCache(ctx)
   return createGatewayApp(resolveGatewayConfig(env as Record<string, string | undefined>, {
     ipMode: 'cf',
     store: new CfQuotaStore(stub),
     byokWindow: cfByokWindow,
+    skillTreeWindow: cfSkillTreeWindow,
+    ...(skillTreeCache === undefined ? {} : { skillTreeCache }),
   }))
 }
 
 /** Handle one Cloudflare Worker request with per-request gateway/DO stub construction. */
-export async function handleCloudflareRequest(request: Request, env: CfEnv): Promise<Response> {
+export async function handleCloudflareRequest(
+  request: Request,
+  env: CfEnv,
+  ctx?: CfExecutionContext,
+): Promise<Response> {
   const url = new URL(request.url)
   if (url.hostname.toLowerCase() === 'www.miuagent.com') {
     return Response.redirect(`https://miuagent.com${url.pathname}${url.search}`, 301)
@@ -254,7 +300,7 @@ export async function handleCloudflareRequest(request: Request, env: CfEnv): Pro
     }
   }
   if (isGatewayPath(url.pathname)) {
-    return await createGatewayAppFor(env).fetch(request, env as unknown as Record<string, unknown>)
+    return await createGatewayAppFor(env, ctx).fetch(request, env as unknown as Record<string, unknown>)
   }
   const needsTrailingSlash = isGetOrHead && (url.pathname === '/app' || url.pathname === '/zh')
   const assetRequest = needsTrailingSlash
@@ -267,7 +313,7 @@ export async function handleCloudflareRequest(request: Request, env: CfEnv): Pro
 }
 
 export default {
-  async fetch(request: Request, env: CfEnv): Promise<Response> {
-    return await handleCloudflareRequest(request, env)
+  async fetch(request: Request, env: CfEnv, ctx?: CfExecutionContext): Promise<Response> {
+    return await handleCloudflareRequest(request, env, ctx)
   },
 }

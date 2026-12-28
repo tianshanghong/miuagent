@@ -30,7 +30,7 @@ miuAgent 去掉了本地 Agent 运行时的安装与部署门槛，同时保留�
 - **浏览器里的真实工具链：** Worker Shell、双层沙盒 Python 3.13（59 个锁定离线 wheel 按 import 需求懒加载）、图片读取能力以及浏览器侧管理的 MCP 连接。
 - **浏览器完整 Bash Shell（V2.6）：** 独立的懒加载 shell-child Worker 内联打包 `just-bash` 3.6.5，支持 heredoc、条件/循环/case、数组/函数以及 `awk`、`jq`、`sed`、`find`、`xargs`、`gzip`、`stat` 等 Unix 工具，并配套流式 fflate `node:zlib` shim、二进制安全的 8 原语 Landlock 文件系统 RPC，以及保留的 `python3`/`python` 双层沙盒通道。
 - **Pyodide 59 包目录与动态重放（V2.8）：** 59 个锁定的离线科学计算、文档与数据 wheel；沿用静态 AST 导入预检快路径，并增加只读 `sys.meta_path` 缺失 wheel 探针，在动态/隐式导入时仅加载所需 wheel 并重放纯 Python 调用方。Host Worker 与 Page 的轮子缓存均为 32 MiB 字节 LRU，淘汰后回退到浏览器不可变 HTTP 磁盘缓存；全部 59 个 wheel 继续同源托管并通过 SHA-256 校验。
-- **Browser Skill Runner（V2.9）：** 打开 `/app?gh=<owner>/<repo>[/<ref>[/<dir>]]`（或 GitHub tree/blob/raw 链接）即可在页面启动时懒加载 Skill Runner，直连 `api.github.com` / `raw.githubusercontent.com` 拉取标准 `SKILL.md` 纯文本技能包——无任何后端技能接口。安全启动卡展示第三方代码、`/dsh/local`、临时态、限流回退与跳过文件提示，并在覆盖冲突确认后由 Host Worker 原子写入 `/dsh/home/skills/<name>/`（自动同步 OPFS 并被上游原生 VFS watcher 发现，不伪造事件），随后预填 `/<name> ` 会话。仓库 `skills/` 提供 3 个纯文本狗粮 Skill（`invoice-pdf-extractor`、`csv-reconcile`、`workspace-organizer`），配自托管 SVG 徽章与零 `<script>` 落地页表单；早期预约探针使用正式双语 Tally 表单。README 徽章模板：`[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)`。
+- **Browser Skill Runner（V2.9 / V2.9.1）：** 打开 `/app?gh=<owner>/<repo>[/<ref>[/<dir>]]`（或 GitHub tree/blob/raw 链接）即可在页面启动时懒加载 Skill Runner。发现面走同源极薄端点 `GET /_skill/tree`（受限 BFS 文件/目录/请求预算、60 秒新鲜缓存、1 小时 stale ETag/`If-None-Match` 304 零配额重验证、每 IP 限流，以及可选的服务端只读 `GITHUB_TOKEN` 与单次匿名重试），所有文件正文仍由浏览器直连 `raw.githubusercontent.com` 拉取——服务端绝不代理文件内容、不做 YAML 解析，浏览器零请求 `api.github.com`。安全启动卡展示第三方代码、`/dsh/local`、临时态、限流回退与跳过文件提示，并在覆盖冲突确认后由 Host Worker 原子写入 `/dsh/home/skills/<name>/`（自动同步 OPFS 并被上游原生 VFS watcher 发现，不伪造事件），随后预填 `/<name> ` 会话。仓库 `skills/` 提供 3 个纯文本狗粮 Skill（`invoice-pdf-extractor`、`csv-reconcile`、`workspace-organizer`），配自托管 SVG 徽章与零 `<script>` 落地页表单；早期预约探针使用正式双语 Tally 表单。README 徽章模板：`[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)`。
 - **右侧栏交互式终端（V2.7）：** 启用上游终端 UI 并懒加载 headless xterm，提供按行交互的 bash 兼容 Shell（支持的网页快捷键为 `Ctrl` + `` ` ``），与文件工具/Shell 共享同一 VFS、OPFS、`python3` Pyodide 桥接与 `/dsh/local` 挂载；支持持久 cwd/env、历史、Tab 补全、粘贴、诚实的 TUI/REPL 边界提示，并沿用凭据/平台配置写入防护。
 - **浏览器原生 PDF 渲染（V2.5）：** `document_render` 通过虚拟 `pdfinfo` / `pdftoppm` 桥接同源懒加载的 PDF.js，可直接视觉渲染多页与 CJK PDF——无外部 CDN、无原生 Poppler 二进制、首屏不加载任何 PDF.js 代码。
 - **跨浏览器与设备可迁移：** 通过 Local backup 导出/恢复即可在更换浏览器或设备时迁移会话与文件。
@@ -124,6 +124,8 @@ npm run deploy:cf:prod
 
 [`wrangler.jsonc`](./wrangler.jsonc) 是通用安全的公开模板，使用占位域名与保守的配额默认值。正式部署时推荐将其复制为已被 `.gitignore` 忽略的 `wrangler.prod.jsonc`，填入自有域名与配额参数后运行 `npm run deploy:cf:prod`；也可以直接修改 `wrangler.jsonc` 后运行 `npm run deploy:cf`。两个命令都会依次打包 VFS 镜像、生成生产版扩展 ZIP、构建落地页与工作台，并通过 Wrangler 部署。
 
+如需将生产 Skill 发现面额度从 GitHub 匿名 60 req/hr 提升到 5,000 req/hr 并叠加 Cloudflare 边缘缓存，可一次性配置零写入权限的公开只读 token：`npx wrangler secret put GITHUB_TOKEN --config wrangler.prod.jsonc`（仅 Public Repositories 只读的 Fine-grained PAT 或 0-scope Classic PAT）。未配置时网关自动匿名运行；严禁将任何真实 Token 写入 `wrangler.jsonc`、`wrangler.prod.jsonc` 或任何仓库文件。
+
 ## 项目结构
 
 仓库保持精简，将浏览器运行时、落地页、伴生扩展与部署入口放在同一项目中：
@@ -145,7 +147,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **15 个 Vitest 测试文件 / 266 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **21 条 Playwright 端到端场景**，包括 V2.9 Browser Skill Runner（GitHub 离线 Mock 直连、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、V2.7 右侧栏终端完整流程、V2.6 完整 Bash Shell 以及 V2.5/V2.8 的 59 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
+`npm test` 运行 **15 个 Vitest 测试文件 / 279 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **21 条 Playwright 端到端场景**，包括 V2.9 Browser Skill Runner（GitHub 离线 Mock 直连、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、V2.7 右侧栏终端完整流程、V2.6 完整 Bash Shell 以及 V2.5/V2.8 的 59 个 wheel 离线按需加载和真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线 wheel 加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复与伴生扩展桥接，并驱动 Browser Skill Runner 的离线 GitHub Mock 与零后端技能接口流程。
 
