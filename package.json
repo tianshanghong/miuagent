@@ -1,6 +1,6 @@
 {
   "name": "dsh-web",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "Zero-login browser-local DeepSeek Harness (dsh): OPFS workspace, Bash shell & terminal, 59-wheel offline Python 3.13 sandbox, PDF rendering, BYOK vault isolation, stateless Hono gateway",
