@@ -71,7 +71,7 @@ miuAgent 将用户数据保存在浏览器存储中，把凭据放入独立的�
 - **Origin 绑定 MCP 且 SSRF = 0：** 每个 MCP 凭据绑定到配置的服务器 Origin；网关只代理 DeepSeek 原生端点，绝不代用户抓取任意第三方 URL。
 - **双层沙盒离线 Python：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备路径授权与容量配额，并且完全断网。核心包包括 `numpy`、`pandas`、`matplotlib`、`scipy`、`scikit-learn`、`PyMuPDF`、`openpyxl`、`python-docx`、`python-pptx`、`reportlab`；所有包由同源静态托管并强制 SHA-256 校验。
 
-  <details><summary>Included offline Python packages</summary>
+  <details><summary>完整离线 Python 包清单</summary>
 
   numpy、pandas、matplotlib、scipy、scikit-learn、statsmodels、sympy、seaborn、networkx、pyarrow、PyMuPDF/fitz、reportlab、fpdf2、python-calamine、pydantic、Pillow、pypdf、openpyxl、xlrd、XlsxWriter、python-docx、python-pptx、lxml、beautifulsoup4、PyYAML、Jinja2、python-dateutil、pytz、tzdata、sqlite3、lzma、regex、orjson、tqdm、msgpack、charset-normalizer、tabulate、markdown 及其锁定依赖。
 
@@ -158,7 +158,7 @@ packages/            本地 miuAgent 品牌插件
 extension/           Companion MV3 伴生扩展源码
 public/              落地页、共享样式、字体、预览图与爬虫文件
 scripts/             VFS 镜像与生产版扩展打包脚本
-skills/             内置纯文本 SKILL.md 技能示例
+skills/              内置纯文本 SKILL.md 技能示例
 tests/               Vitest 单测与 Playwright 端到端测试
 ```
 

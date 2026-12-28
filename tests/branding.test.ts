@@ -41,6 +41,33 @@ function findAll(node: unknown, predicate: (node: VNode) => boolean): VNode[] {
   return out
 }
 
+function relativeLuminance(hex: string): number {
+  const channels = [1, 3, 5].map(offset => Number.parseInt(hex.slice(offset, offset + 2), 16) / 255)
+  const linear = channels.map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+  return 0.2126 * linear[0]! + 0.7152 * linear[1]! + 0.0722 * linear[2]!
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const first = relativeLuminance(foreground)
+  const second = relativeLuminance(background)
+  const lighter = Math.max(first, second)
+  const darker = Math.min(first, second)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+function extractRootTokens(css: string): Record<string, string> {
+  const start = css.indexOf(':root')
+  if (start < 0) return {}
+  const open = css.indexOf('{', start)
+  const close = css.indexOf('}', open)
+  if (open < 0 || close < 0) return {}
+  const tokens: Record<string, string> = {}
+  for (const match of css.slice(open + 1, close).matchAll(/(--[a-z0-9-]+)\s*:\s*(#[0-9A-Fa-f]{6})\b/gu)) {
+    tokens[match[1]!] = match[2]!
+  }
+  return tokens
+}
+
 describe('host shell bilingual i18n', () => {
   it('normalizes UI locale tags and detects the first zh*/en* browser preference', () => {
     for (const tag of ['zh', 'zh-CN', 'zh-TW', 'ZH-Hans', ' zh-HK ']) {
@@ -699,6 +726,27 @@ describe('packed miuAgent brand assets', () => {
     expect(landingCss).toContain("font-family: 'Inter'")
     expect(landingCss).toContain('--primary-text: #B44720')
     expect(landingCss).toContain('--text-muted: #6B6259')
+    const darkMediaStart = landingCss.indexOf('@media (prefers-color-scheme: dark)')
+    expect(darkMediaStart).toBeGreaterThan(0)
+    const modeTokens = {
+      light: extractRootTokens(landingCss.slice(0, darkMediaStart)),
+      dark: extractRootTokens(landingCss.slice(darkMediaStart)),
+    }
+    const contrastPairs = [
+      ['--text', '--bg'],
+      ['--text-secondary', '--bg'],
+      ['--text-muted', '--bg'],
+      ['--primary-text', '--bg'],
+      ['--on-primary', '--primary'],
+    ] as const
+    for (const [mode, tokens] of Object.entries(modeTokens)) {
+      for (const [foreground, background] of contrastPairs) {
+        expect(tokens[foreground], `${mode} ${foreground}`).toMatch(/^#[0-9A-Fa-f]{6}$/u)
+        expect(tokens[background], `${mode} ${background}`).toMatch(/^#[0-9A-Fa-f]{6}$/u)
+        expect(contrastRatio(tokens[foreground]!, tokens[background]!), `${mode} ${foreground} vs ${background}`)
+          .toBeGreaterThanOrEqual(4.5)
+      }
+    }
     const landingPages = [
       {
         path: 'index.html',
@@ -738,6 +786,20 @@ describe('packed miuAgent brand assets', () => {
       expect(skillsIndex, page.path).toBeGreaterThan(comparisonIndex)
       expect(html).toContain(`<title>${page.title}</title>`)
       expect(html).toContain(`<meta name="description" content="${page.description}" />`)
+      const metaDescription = /<meta name="description" content="([^"]*)"/u.exec(html)?.[1]
+      expect(metaDescription, page.path).toBe(page.description)
+      expect(metaDescription!.length, page.path).toBeLessThanOrEqual(page.lang === 'en' ? 160 : 90)
+      const navMatch = /<nav class="nav-links"[^>]*>([\s\S]*?)<\/nav>/u.exec(html)
+      expect(navMatch, page.path).not.toBeNull()
+      const navAnchors = [...(navMatch?.[1] ?? '').matchAll(/href="#([a-z0-9-]+)"/gu)].map(match => match[1] as string)
+      expect(navAnchors.length, page.path).toBeGreaterThan(0)
+      let previousAnchorIndex = -1
+      for (const anchor of navAnchors) {
+        const anchorIndex = html.indexOf(`id="${anchor}"`)
+        expect(anchorIndex, `${page.path} #${anchor}`).toBeGreaterThan(-1)
+        expect(anchorIndex, `${page.path} #${anchor}`).toBeGreaterThan(previousAnchorIndex)
+        previousAnchorIndex = anchorIndex
+      }
       expect(html).toContain(`<link rel="canonical" href="${page.canonical}" />`)
       expect(html).toContain('<link rel="alternate" hreflang="en" href="https://miuagent.com/" />')
       expect(html).toContain('<link rel="alternate" hreflang="zh-Hans" href="https://miuagent.com/zh" />')
@@ -838,11 +900,18 @@ describe('packed miuAgent brand assets', () => {
     expect(llms).toContain('/app?gh=')
     expect(llms.split('\n').filter(line => line.trim() !== '').length).toBeLessThanOrEqual(20)
 
+    for (const file of ['public/index.html', 'public/zh/index.html', 'public/llms.txt']) {
+      const content = readFileSync(resolve(process.cwd(), file), 'utf8')
+      expect(content, file).not.toMatch(/\bV2\.\d/u)
+      expect(content, file).not.toMatch(/\bdogfood\b/iu)
+    }
+
     for (const [file, other] of [['README.md', './README.zh-CN.md'], ['README.zh-CN.md', './README.md']] as const) {
       const readme = readFileSync(resolve(process.cwd(), file), 'utf8')
       expect(readme, file).toContain(other)
       expect(readme, file).not.toMatch(/\bV2\.\d/u)
-      expect(readme, file).not.toMatch(/\bdogfood\b|Tally/iu)
+      expect(readme, file).not.toMatch(/\bdogfood\b/iu)
+      expect(readme, file).not.toMatch(/Tally/iu)
       expect(readme, file).not.toContain('POW_INCREMENT_PER_CLAIM')
       expect(readme, file).toContain('./public/badge-run-skill.svg')
       expect(readme, file).toContain('https://miuagent.com/badge-run-skill.svg')
