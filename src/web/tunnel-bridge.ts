@@ -42,27 +42,45 @@ export interface TunnelBridgeEnv {
 export const TUNNEL_BRIDGED_PATHS: ReadonlySet<string> = new Set([
   '/api/session.export',
   '/api/session.markdown',
+  '/api/present.host',
+  '/api/present.open',
+  '/api/changes.summary',
+  '/api/changes.diff',
+  '/api/changes.open',
 ])
 
-/** Resolve an intercepted export/markdown URL; undefined means pass through to native fetch. */
-export function tunnelApiTarget(
-  input: RequestInfo | URL,
-  baseHref: string,
-  origin: string,
-): URL | undefined {
+/** Strip a trailing-slash `/app/` prefix from bridged API and desktop-probe paths. */
+export function normalizeBridgePathname(pathname: string): string {
+  if (pathname.startsWith('/app/api/') || pathname.startsWith('/app/open-in-app/')) {
+    return pathname.slice(4)
+  }
+  return pathname
+}
+
+function resolveBridgeUrl(input: RequestInfo | URL, baseHref: string): URL | undefined {
   let raw: string
   if (typeof input === 'string') raw = input
   else if (input instanceof URL) raw = input.href
   else if (typeof Request !== 'undefined' && input instanceof Request) raw = input.url
   else raw = String(input)
-  let url: URL
   try {
-    url = new URL(raw, baseHref)
+    return new URL(raw, baseHref)
   } catch {
     return undefined
   }
-  if (url.origin !== origin) return undefined
-  return TUNNEL_BRIDGED_PATHS.has(url.pathname) ? url : undefined
+}
+
+/** Resolve an intercepted API URL; undefined means pass through to native fetch. */
+export function tunnelApiTarget(
+  input: RequestInfo | URL,
+  baseHref: string,
+  origin: string,
+): URL | undefined {
+  const url = resolveBridgeUrl(input, baseHref)
+  if (url === undefined || url.origin !== origin) return undefined
+  const normalized = normalizeBridgePathname(url.pathname)
+  if (!TUNNEL_BRIDGED_PATHS.has(normalized)) return undefined
+  return new URL(`${normalized}${url.search}`, origin)
 }
 
 /** Install the `window.fetch` and `<a download>` bridges for session export routes. */
@@ -76,6 +94,22 @@ export function installTunnelBridge(tunnel: TunnelLike, env: TunnelBridgeEnv): v
   const schedule = env.schedule ?? ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs))
 
   win.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const resolved = resolveBridgeUrl(input, win.location.href)
+    if (resolved !== undefined && resolved.origin === win.location.origin
+      && normalizeBridgePathname(resolved.pathname) === '/open-in-app/apps') {
+      const method = (init?.method ?? (
+        typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET'
+      )).toUpperCase()
+      if (method === 'GET') {
+        return new Response(JSON.stringify({ apps: [] }), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        })
+      }
+    }
     const target = tunnelApiTarget(input, win.location.href, win.location.origin)
     if (target === undefined) return await nativeFetch(input, init)
     let initLike: RequestInit | undefined = init
@@ -95,8 +129,9 @@ export function installTunnelBridge(tunnel: TunnelLike, env: TunnelBridgeEnv): v
       } catch {
         url = undefined
       }
-      if (url !== undefined && url.origin === win.location.origin && url.pathname === '/api/session.export') {
-        const href = url.href
+      if (url !== undefined && url.origin === win.location.origin
+        && normalizeBridgePathname(url.pathname) === '/api/session.export') {
+        const href = `${url.origin}/api/session.export${url.search}`
         const downloadName = this.getAttribute('download') ?? ''
         void (async () => {
           try {

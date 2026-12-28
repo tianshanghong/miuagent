@@ -78,6 +78,17 @@ export interface SkillBundle {
   readonly skippedFiles: readonly string[]
 }
 
+/** Build the copyable Markdown badge for a fetched skill bundle. */
+export function buildSkillBadgeMarkdown(
+  bundle: Pick<SkillBundle, 'owner' | 'repo' | 'ref' | 'dirPath'>,
+  origin = 'https://miuagent.com',
+): string {
+  const ghPath = bundle.dirPath === ''
+    ? `${bundle.owner}/${bundle.repo}/${bundle.ref}`
+    : `${bundle.owner}/${bundle.repo}/${bundle.ref}/${bundle.dirPath}`
+  return `[![Run in miuAgent](${origin}/badge-run-skill.svg)](${origin}/app?gh=${ghPath})`
+}
+
 export interface FetchSkillBundleOptions {
   readonly fetch?: typeof fetch
   readonly signal?: AbortSignal
@@ -617,6 +628,8 @@ export interface SkillLaunchModalOptions {
   readonly onClose: () => void
   readonly onInstall: (overwrite: boolean) => void
   readonly onOverwriteChange: (checked: boolean) => void
+  readonly isBadgeCopied?: () => boolean
+  readonly onCopyBadge?: () => void
 }
 
 export interface SkillLaunchModalHandle {
@@ -693,6 +706,8 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     conflict: 'Overwrite will delete stale files from the previous version.',
     overwrite: 'I understand and want to overwrite the existing skill',
     install: 'Install & Open',
+    copyBadge: 'Copy badge',
+    copiedBadge: 'Copied',
     cancel: 'Cancel',
     retry: 'Retry',
     close: 'Close',
@@ -712,6 +727,8 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     conflict: '覆盖会先删除旧版残留文件。',
     overwrite: '我了解并确认覆盖现有 Skill',
     install: '安装并打开',
+    copyBadge: '复制徽章',
+    copiedBadge: '已复制',
     cancel: '取消',
     retry: '重试',
     close: '关闭',
@@ -939,6 +956,11 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
   footer.appendChild(cloudLink)
 
   const actions = createElement(doc, 'div', { class: 'dsh-skill-launch-actions', 'data-miuagent-skill-launch': 'actions' })
+  const badgeCopied = options.isBadgeCopied?.() === true
+  const copyBadgeButton = createElement(doc, 'button', {
+    type: 'button', class: 'dsh-skill-launch-button', 'data-miuagent-skill-launch': 'copy-badge',
+  }, copyFor(locale, badgeCopied ? 'copiedBadge' : 'copyBadge')) as HTMLButtonElement
+  copyBadgeButton.addEventListener('click', () => { options.onCopyBadge?.() })
   const cancelButton = createElement(doc, 'button', {
     type: 'button', class: 'dsh-skill-launch-button', 'data-miuagent-skill-launch': 'cancel',
   }, copyFor(locale, 'cancel')) as HTMLButtonElement
@@ -955,7 +977,7 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
     if (state.canInstall !== true || state.installing === true) return
     options.onInstall(conflict !== undefined && conflict.exists && conflict.checked)
   })
-  appendAll(actions, [cancelButton, installButton])
+  appendAll(actions, [copyBadgeButton, cancelButton, installButton])
   appendAll(card, [header, body, footer, actions])
   return card
 }
@@ -982,6 +1004,42 @@ export function mountSkillLaunchModal(options: SkillLaunchModalOptions): SkillLa
   })
   doc.body.appendChild(backdrop)
   let closed = false
+  let badgeCopied = false
+  let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+
+  function clearCopyTimer(): void {
+    if (copyResetTimer === undefined) return
+    clearTimeout(copyResetTimer)
+    copyResetTimer = undefined
+  }
+
+  async function copyBadge(): Promise<void> {
+    const bundle = options.getState().bundle
+    if (bundle === undefined) return
+    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+    if (clipboard === undefined || typeof clipboard.writeText !== 'function') return
+    try {
+      await clipboard.writeText(buildSkillBadgeMarkdown(bundle))
+    } catch {
+      return
+    }
+    if (closed) return
+    badgeCopied = true
+    clearCopyTimer()
+    render()
+    copyResetTimer = setTimeout(() => {
+      copyResetTimer = undefined
+      if (closed) return
+      badgeCopied = false
+      render()
+    }, 2_000)
+  }
+
+  const viewOptions: SkillLaunchModalOptions = {
+    ...options,
+    isBadgeCopied: () => badgeCopied,
+    onCopyBadge: () => { void copyBadge() },
+  }
 
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key === 'Escape') {
@@ -994,7 +1052,7 @@ export function mountSkillLaunchModal(options: SkillLaunchModalOptions): SkillLa
 
   function render(): void {
     if (closed) return
-    const card = buildLaunchCard(doc, options)
+    const card = buildLaunchCard(doc, viewOptions)
     backdrop.replaceChildren(card)
   }
   render()
@@ -1005,6 +1063,7 @@ export function mountSkillLaunchModal(options: SkillLaunchModalOptions): SkillLa
     close(): void {
       if (closed) return
       closed = true
+      clearCopyTimer()
       try { unsubscribeLocale() } catch { /* ignore */ }
       doc.removeEventListener?.('keydown', onKeyDown)
       backdrop.remove()

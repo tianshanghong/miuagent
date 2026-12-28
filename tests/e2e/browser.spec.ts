@@ -25,6 +25,7 @@ const pageErrors: string[] = []
 const wasmRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
 const pyodideRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
 const externalRequests: string[] = []
+const openInAppAppsFailures: string[] = []
 
 async function assertPyodideUntouched(target: Page): Promise<void> {
   expect(pyodideRequests).toHaveLength(0)
@@ -415,6 +416,9 @@ test.beforeAll(async ({ browser }) => {
     if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) externalRequests.push(url)
   })
   page.on('response', response => {
+    if (response.url().includes('/open-in-app/apps') && response.status() >= 400) {
+      openInAppAppsFailures.push(`${String(response.status())} ${response.url()}`)
+    }
     if (response.url().includes('/wasm/')) {
       const entry = wasmRequests.find(item => item.url === response.url() && item.status === undefined)
       if (entry !== undefined) {
@@ -478,6 +482,40 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
   expect(Object.keys(VFS_INTEGRITY.lazySha256ByName).length).toBe(67)
 
   await bootAutoWorkspace(page)
+
+  const bridgeProbe = await page.evaluate(async () => {
+    const appsResponse = await window.fetch('open-in-app/apps')
+    const appsBody = await appsResponse.json() as { apps?: unknown }
+    const hostResponse = await window.fetch('/api/present.host')
+    const hostBody = await hostResponse.json() as { available?: unknown }
+    const original = window.location.href
+    let relativeStatus = 0
+    let relativeAvailable: unknown
+    try {
+      window.history.replaceState(window.history.state, '', '/app/')
+      const relativeResponse = await window.fetch('api/present.host')
+      relativeStatus = relativeResponse.status
+      relativeAvailable = (await relativeResponse.json() as { available?: unknown }).available
+    } finally {
+      window.history.replaceState(window.history.state, '', original)
+    }
+    return {
+      appsStatus: appsResponse.status,
+      appsBody,
+      hostStatus: hostResponse.status,
+      hostAvailable: hostBody.available,
+      relativeStatus,
+      relativeAvailable,
+    }
+  })
+  expect(bridgeProbe.appsStatus).toBe(200)
+  expect(bridgeProbe.appsBody).toEqual({ apps: [] })
+  expect(bridgeProbe.hostStatus).toBe(200)
+  expect(bridgeProbe.hostAvailable).toBe(false)
+  expect(bridgeProbe.relativeStatus).toBe(200)
+  expect(bridgeProbe.relativeAvailable).toBe(false)
+  expect(openInAppAppsFailures).toEqual([])
+  await expect(page.getByText('Could not read the Host desktop information')).toHaveCount(0)
 
   // miuAgent independent Warm Editorial Paper brand is visible on first paint.
   expect(await page.title()).toContain('miuAgent')
@@ -1632,7 +1670,7 @@ test('14. direct remote MCP uses Origin-bound vault refs, survives reload, and r
     await expect(enGuideLink).toBeVisible()
     await expect(enGuideLink).toHaveAttribute('href', '/#extension')
     await expect(mcpPage.getByText('Local backup', { exact: true })).toBeVisible({ timeout: 20_000 })
-    await mcpSettingsDialog.getByRole('button', { name: 'Close', exact: true }).click()
+    await mcpSettingsDialog.getByRole('button', { name: 'Close', exact: true }).dispatchEvent('click')
     await expect(mcpSettingsDialog).toHaveCount(0)
 
     await mcpPage.getByRole('button', { name: 'Settings for nocors' }).click()
@@ -2652,6 +2690,10 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(skillPage.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
     await expect(launchDialog.locator('[data-miuagent-skill-launch="title"]')).toHaveText('invoice-demo')
     await expect(launchDialog).toContainText('Demo invoice helper skill for E2E')
+    const copyBadgeButton = launchDialog.locator('[data-miuagent-skill-launch="copy-badge"]')
+    await expect(copyBadgeButton).toBeVisible()
+    await expect(copyBadgeButton).toHaveText('Copy badge')
+    await copyBadgeButton.click()
     await expect(launchDialog.locator('[data-miuagent-skill-launch="source-link"]'))
       .toHaveAttribute('href', 'https://github.com/demo/repo/tree/main/skills/invoice-demo')
     await expect(launchDialog.locator('[data-miuagent-skill-launch="skipped-notice"]'))

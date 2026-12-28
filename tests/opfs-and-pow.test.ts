@@ -22,7 +22,7 @@ import {
   BROWSER_DSH_AGENTS_HOME, BROWSER_DSH_HOME, BROWSER_HOME, createBrowserStaticModules,
 } from '../src/worker/node-builtins.ts'
 import {
-  installTunnelBridge, tunnelApiTarget,
+  TUNNEL_BRIDGED_PATHS, installTunnelBridge, normalizeBridgePathname, tunnelApiTarget,
   type BridgeAnchor, type BridgeDocument, type BridgeWindow,
 } from '../src/web/tunnel-bridge.ts'
 
@@ -1430,5 +1430,195 @@ describe('tunnel bridge', () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('session export failed'))
     expect(nativeClicks).toHaveLength(3)
     errorSpy.mockRestore()
+  })
+
+  it('routes presentation and changes API paths through tunnel.fetch with request init preserved', async () => {
+    const tunnelCalls: Array<{ url: string; init: RequestInit | undefined }> = []
+    const tunnel = {
+      fetch: async (input: URL | string, init?: RequestInit) => {
+        tunnelCalls.push({ url: String(input), init })
+        return new Response('tunnel-ok')
+      },
+    }
+    const nativeCalls: string[] = []
+    const win: BridgeWindow = {
+      location: { href: `${origin}/app`, origin },
+      fetch: async (input) => {
+        nativeCalls.push(String(input))
+        return new Response('native-ok')
+      },
+    }
+    const proto = fakeAnchor()
+    const doc: BridgeDocument = { createElement: () => proto, body: null }
+    installTunnelBridge(tunnel, {
+      window: win, document: doc, anchorPrototype: proto,
+      urlApi: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
+      schedule: () => 0,
+    })
+    expect([...TUNNEL_BRIDGED_PATHS].sort()).toEqual([
+      '/api/changes.diff', '/api/changes.open', '/api/changes.summary',
+      '/api/present.host', '/api/present.open', '/api/session.export', '/api/session.markdown',
+    ])
+
+    const controller = new AbortController()
+    await win.fetch('/api/present.host', { headers: { 'x-test': '1' }, signal: controller.signal })
+    await win.fetch('/api/present.open?sessionId=s1', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"sessionId":"s1"}',
+    })
+    await win.fetch('/api/changes.summary?sessionId=s1', {
+      method: 'POST', headers: { accept: 'application/json' }, body: '{}',
+    })
+    await win.fetch('/api/changes.diff?sessionId=s1', { method: 'GET' })
+    await win.fetch('/api/changes.open?sessionId=s1', { method: 'POST', body: '{}' })
+    const request = new Request(`${origin}/api/changes.diff?sessionId=req`, {
+      method: 'POST', headers: { 'x-req': 'yes' },
+    })
+    await win.fetch(request)
+
+    expect(tunnelCalls.map(call => call.url)).toEqual([
+      `${origin}/api/present.host`,
+      `${origin}/api/present.open?sessionId=s1`,
+      `${origin}/api/changes.summary?sessionId=s1`,
+      `${origin}/api/changes.diff?sessionId=s1`,
+      `${origin}/api/changes.open?sessionId=s1`,
+      `${origin}/api/changes.diff?sessionId=req`,
+    ])
+    expect(tunnelCalls[0]?.init?.signal).toBe(controller.signal)
+    expect(new Headers(tunnelCalls[0]?.init?.headers).get('x-test')).toBe('1')
+    expect(tunnelCalls[1]?.init?.method).toBe('POST')
+    expect(tunnelCalls[1]?.init?.body).toBe('{"sessionId":"s1"}')
+    expect(tunnelCalls[2]?.init?.method).toBe('POST')
+    expect(tunnelCalls[3]?.init?.method).toBe('GET')
+    expect(tunnelCalls[4]?.init?.method).toBe('POST')
+    expect(tunnelCalls[5]?.init?.method).toBe('POST')
+    expect(new Headers(tunnelCalls[5]?.init?.headers).get('x-req')).toBe('yes')
+    expect(tunnelCalls[5]?.init?.signal).toBe(request.signal)
+    expect(nativeCalls).toEqual([])
+  })
+
+  it('normalizes /app/ trailing-slash paths for fetch, download anchors, and the local desktop probe', async () => {
+    expect(normalizeBridgePathname('/app/api/present.host')).toBe('/api/present.host')
+    expect(normalizeBridgePathname('/app/open-in-app/apps')).toBe('/open-in-app/apps')
+    expect(normalizeBridgePathname('/api/present.host')).toBe('/api/present.host')
+    expect(normalizeBridgePathname('/app/other')).toBe('/app/other')
+    expect(tunnelApiTarget('api/present.host', `${origin}/app/`, origin)?.href).toBe(`${origin}/api/present.host`)
+
+    const tunnelCalls: Array<{ url: string; init: RequestInit | undefined }> = []
+    const tunnel = {
+      fetch: async (input: URL | string, init?: RequestInit) => {
+        tunnelCalls.push({ url: String(input), init })
+        return new Response(new Blob([new Uint8Array([1, 2, 3])]), { status: 200 })
+      },
+    }
+    const nativeCalls: string[] = []
+    const nativeClicks: BridgeAnchor[] = []
+    const proto = fakeAnchor()
+    proto.click = function nativeClick(this: BridgeAnchor) { nativeClicks.push(this) }
+    const created: BridgeAnchor[] = []
+    const doc: BridgeDocument = {
+      createElement: () => {
+        const anchor = fakeAnchor()
+        created.push(anchor)
+        return anchor
+      },
+      body: { appendChild: () => {} },
+    }
+    const win: BridgeWindow = {
+      location: { href: `${origin}/app/`, origin },
+      fetch: async (input) => {
+        nativeCalls.push(String(input))
+        return new Response('native-ok')
+      },
+    }
+    installTunnelBridge(tunnel, {
+      window: win, document: doc, anchorPrototype: proto,
+      urlApi: { createObjectURL: () => 'blob:download', revokeObjectURL: () => {} },
+      schedule: () => 0,
+    })
+    const wrappedClick = proto.click
+
+    const apps = await win.fetch('open-in-app/apps')
+    expect(apps.status).toBe(200)
+    expect(apps.headers.get('content-type')).toBe('application/json; charset=utf-8')
+    expect(apps.headers.get('cache-control')).toBe('no-store')
+    expect(await apps.json()).toEqual({ apps: [] })
+    expect(tunnelCalls).toHaveLength(0)
+    expect(nativeCalls).toEqual([])
+
+    await win.fetch('api/present.host')
+    await win.fetch('api/session.export?sessionId=s1')
+    expect(tunnelCalls.map(call => call.url)).toEqual([
+      `${origin}/api/present.host`,
+      `${origin}/api/session.export?sessionId=s1`,
+    ])
+    expect(nativeCalls).toEqual([])
+
+    const downloadAnchor = fakeAnchor()
+    downloadAnchor.href = 'api/session.export?sessionId=anchor&x=1'
+    downloadAnchor.setAttribute('download', 'session.zip')
+    wrappedClick.call(downloadAnchor)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(tunnelCalls).toHaveLength(3)
+    expect(tunnelCalls[2]?.url).toBe(`${origin}/api/session.export?sessionId=anchor&x=1`)
+    expect(tunnelCalls[2]?.init?.method).toBe('GET')
+    expect(created).toHaveLength(1)
+    expect(nativeClicks).toHaveLength(1)
+    expect(nativeClicks[0]).not.toBe(downloadAnchor)
+  })
+
+  it('serves local empty apps only for same-origin GET and passes other probes or cross-origin APIs through', async () => {
+    const tunnelCalls: string[] = []
+    const tunnel = {
+      fetch: async (input: URL | string) => {
+        tunnelCalls.push(String(input))
+        return new Response('tunnel-ok')
+      },
+    }
+    const nativeCalls: Array<{ url: string; method: string }> = []
+    const win: BridgeWindow = {
+      location: { href: `${origin}/app/`, origin },
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        const method = (init?.method ?? (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')).toUpperCase()
+        nativeCalls.push({ url, method })
+        return new Response('native-ok')
+      },
+    }
+    const proto = fakeAnchor()
+    const doc: BridgeDocument = { createElement: () => proto, body: null }
+    installTunnelBridge(tunnel, {
+      window: win, document: doc, anchorPrototype: proto,
+      urlApi: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
+      schedule: () => 0,
+    })
+
+    for (const result of [
+      await win.fetch('/open-in-app/apps'),
+      await win.fetch('/app/open-in-app/apps', { method: 'get' }),
+      await win.fetch(new Request(`${origin}/open-in-app/apps`)),
+    ]) {
+      expect(result.status).toBe(200)
+      expect(result.headers.get('content-type')).toBe('application/json; charset=utf-8')
+      expect(await result.json()).toEqual({ apps: [] })
+    }
+    expect(tunnelCalls).toEqual([])
+    expect(nativeCalls).toEqual([])
+
+    await win.fetch('/open-in-app/apps', { method: 'POST', body: '{}' })
+    await win.fetch(new Request(`${origin}/open-in-app/apps`, { method: 'POST' }))
+    await win.fetch('https://evil.example/open-in-app/apps')
+    await win.fetch('/open-in-app/apps-extra')
+    await win.fetch('https://evil.example/api/present.host')
+    expect(tunnelCalls).toEqual([])
+    expect(nativeCalls).toEqual([
+      { url: '/open-in-app/apps', method: 'POST' },
+      { url: `${origin}/open-in-app/apps`, method: 'POST' },
+      { url: 'https://evil.example/open-in-app/apps', method: 'GET' },
+      { url: '/open-in-app/apps-extra', method: 'GET' },
+      { url: 'https://evil.example/api/present.host', method: 'GET' },
+    ])
+
+    expect(await (await win.fetch('/api/present.host')).text()).toBe('tunnel-ok')
+    expect(tunnelCalls).toEqual([`${origin}/api/present.host`])
   })
 })

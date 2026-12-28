@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { HTML_CSP, WORKER_CSP } from '../src/gateway/app.ts'
 import { buildEarlyAccessUrl, EARLY_ACCESS_FORM_BASE_URLS } from '../src/shared/early-access.ts'
@@ -15,7 +15,7 @@ import {
   type SkillFilePayload,
 } from '../src/shared/skill-validation.ts'
 import {
-  SkillRunnerController, SkillRunnerError, fetchGitHubSkillBundle, mountSkillLaunchModal,
+  SkillRunnerController, SkillRunnerError, buildSkillBadgeMarkdown, fetchGitHubSkillBundle, mountSkillLaunchModal,
   parseAndValidateSkillMd, parseGitHubSkillSpec,
   type SkillBundle, type SkillLaunchViewState, type SkillRunnerEnvironment,
 } from '../src/web/skill-runner.ts'
@@ -908,6 +908,72 @@ describe('mountSkillLaunchModal', () => {
     expect(harness.calls.cancel).toBe(1)
     harness.handle.close()
   })
+
+  it('copies the badge Markdown with bilingual feedback, silent clipboard failure, and timer cleanup', async () => {
+    const writeText = vi.fn((_text: string): Promise<void> => Promise.resolve())
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    vi.useFakeTimers()
+    try {
+      const doc = new FakeDocument()
+      const state = {
+        status: 'ready' as const,
+        bundle: demoBundle(),
+        conflict: { exists: false, existingFiles: [], checked: false, checkPending: false },
+        canInstall: true,
+      }
+      const harness = baseOptions(doc, state)
+      const backdrop = harness.handle.element as unknown as FakeElement
+      const copyButton = (): FakeElement => findOneByLaunch(backdrop, 'copy-badge') as unknown as FakeElement
+      expect(copyButton().textContent).toBe('Copy badge')
+      copyButton().click()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(writeText).toHaveBeenCalledWith(buildSkillBadgeMarkdown(state.bundle))
+      expect(copyButton().textContent).toBe('Copied')
+      harness.setLocale('zh')
+      expect(copyButton().textContent).toBe('已复制')
+      harness.setLocale('en')
+      expect(copyButton().textContent).toBe('Copied')
+      vi.advanceTimersByTime(1_999)
+      expect(copyButton().textContent).toBe('Copied')
+      vi.advanceTimersByTime(1)
+      expect(copyButton().textContent).toBe('Copy badge')
+
+      harness.setLocale('zh')
+      expect(copyButton().textContent).toBe('复制徽章')
+      writeText.mockRejectedValueOnce(new Error('clipboard denied'))
+      copyButton().click()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(copyButton().textContent).toBe('复制徽章')
+      expect(vi.getTimerCount()).toBe(0)
+
+      writeText.mockResolvedValueOnce(undefined)
+      copyButton().click()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(copyButton().textContent).toBe('已复制')
+      expect(vi.getTimerCount()).toBe(1)
+      harness.handle.close()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(doc.root.inert).toBe(false)
+
+      const doc2 = new FakeDocument()
+      vi.stubGlobal('navigator', {})
+      const harness2 = baseOptions(doc2, state)
+      const backdrop2 = harness2.handle.element as unknown as FakeElement
+      const copy2 = findOneByLaunch(backdrop2, 'copy-badge') as unknown as FakeElement
+      copy2.click()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(copy2.textContent).toBe('Copy badge')
+      expect(vi.getTimerCount()).toBe(0)
+      harness2.handle.close()
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 // ── Controller integration with Worker frames ───────────────────────────────
@@ -1360,6 +1426,13 @@ describe('V2.9 dogfood skills and landing distribution', () => {
     expect(badge).toContain('viewBox="0 0 196 32"')
     expect(badge).toContain('#C4532A')
     expect(badge).toContain('Run in miuAgent')
+    expect(badge).toContain('transform="translate(4 4) scale(0.75)"')
+    expect(badge).toContain('M8.8 11.2 L15 8.8 L15 20.8 L8.8 23.2 Z M17 8.8 L23.2 11.2 L23.2 23.2 L17 20.8 Z')
+    expect(badge).toContain('#1C1917')
+    expect(badge).toContain('#352F2B')
+    expect(badge).toContain('#FAF8F4')
+    expect(badge).toContain("-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif")
+    expect(badge).not.toContain('Newsreader')
     expect(badge.toLowerCase()).not.toContain('<script')
 
     for (const [locale, page] of [['en', 'index.html'], ['zh', join('zh', 'index.html')]] as const) {
@@ -1376,6 +1449,15 @@ describe('V2.9 dogfood skills and landing distribution', () => {
       expect(html, locale).toContain('id="skill-gh-input" name="gh"')
       expect(html, locale).toContain('required />')
     }
+  })
+
+  it('builds copyable Markdown badges for root and nested skill coordinates', () => {
+    expect(buildSkillBadgeMarkdown({ owner: 'demo', repo: 'repo', ref: 'main', dirPath: '' }))
+      .toBe('[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=demo/repo/main)')
+    expect(buildSkillBadgeMarkdown(
+      { owner: 'demo', repo: 'repo', ref: 'main', dirPath: 'skills/invoice-demo' },
+      'https://example.test',
+    )).toBe('[![Run in miuAgent](https://example.test/badge-run-skill.svg)](https://example.test/app?gh=demo/repo/main/skills/invoice-demo)')
   })
 
   it('builds an isolated lazy skill-runner chunk with no GitHub/YAML code in the /app main bundle', () => {
