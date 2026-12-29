@@ -1288,9 +1288,17 @@ async function preflightPackages(action, task) {
       break;
     }
   }
+  const desiredFonts = collectNeededFonts(collected.sources, imports, []);
   const fonts = collectNeededFonts(collected.sources, imports, Array.from(loadedFonts));
   if (fonts.length > 0) await loadFonts(fonts, matplotlibExpected);
-  else if (matplotlibExpected && loadedFonts.size > 0) configureMatplotlibFonts(Array.from(loadedFonts));
+  if (matplotlibExpected && desiredFonts.length > 0) {
+    const materializedDesired = [];
+    for (let i = 0; i < desiredFonts.length; i++) {
+      const name = desiredFonts[i];
+      if (loadedFonts.has(name) && fonts.indexOf(name) === -1) materializedDesired.push(name);
+    }
+    if (materializedDesired.length > 0) configureMatplotlibFonts(materializedDesired);
+  }
 }
 
 async function runTask(task) {

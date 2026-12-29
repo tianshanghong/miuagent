@@ -56,10 +56,12 @@
       try {
         entry.port.postMessage({ type: 'keepalive', id: data.id })
       } catch {
+        const wasActive = active.get(data.id) === entry
         clearKeepalive(entry)
-        if (active.get(data.id) === entry) active.delete(data.id)
+        if (wasActive) active.delete(data.id)
         entry.removed = true
         try { entry.port.disconnect() } catch { /* port already closed */ }
+        if (wasActive) postToPage({ type: 'error', id: data.id, message: 'MCP bridge port disconnected' })
       }
     }, KEEPALIVE_INTERVAL_MS)
     port.onMessage.addListener((message) => {

@@ -961,12 +961,16 @@ describe('MV3 companion extension 20s keepalive heartbeat', () => {
       expect(pageMessages.some(message => message.type === 'error' && message.id === 4)).toBe(true)
       expect(vi.getTimerCount()).toBe(0)
 
-      // Send failure catches and clears the keepalive timer as well.
+      // Send failure catches, clears the keepalive timer, and notifies the
+      // page so the pending Host Worker request fails instead of hanging.
       startRequest(5)
       expect(vi.getTimerCount()).toBe(1)
       throwOnKeepalive = true
       vi.advanceTimersByTime(20_000)
       expect(vi.getTimerCount()).toBe(0)
+      expect(pageMessages).toContainEqual(expect.objectContaining({
+        type: 'error', id: 5, message: 'MCP bridge port disconnected',
+      }))
     } finally {
       vi.useRealTimers()
       delete (globalThis as Record<string, unknown>).DshMcpBridgeCore

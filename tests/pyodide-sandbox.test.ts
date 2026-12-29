@@ -756,6 +756,8 @@ describe('Pyodide CJK font selection, lazy loading and replay', () => {
     ]) {
       expect(source, token).toContain(token)
     }
+    expect(source).toContain('collectNeededFonts(collected.sources, imports, [])')
+    expect(source).not.toContain('else if (matplotlibExpected && loadedFonts.size > 0)')
     expect(source).not.toContain("FONT_DIR = '/dsh")
     expect(source).toContain("walk('/dsh')")
     expect(source).toContain("shutil.rmtree('/dsh', ignore_errors=True)")
