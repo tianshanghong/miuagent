@@ -29,7 +29,7 @@ export interface PdfRenderTask {
 
 export interface PdfPage {
   getViewport(params: { scale: number }): { width: number; height: number }
-  render(params: { canvasContext: PdfCanvasContext; viewport: unknown }): PdfRenderTask
+  render(params: { canvasContext: PdfCanvasContext; viewport: unknown; intent?: 'display' | 'print' }): PdfRenderTask
   cleanup(): void
 }
 
@@ -195,7 +195,7 @@ export function createPdfPageRenderer(options: PdfPageRendererOptions): PdfPageR
           if (context === null) throw new Error('Could not acquire 2D canvas context for PDF rendering')
           context.fillStyle = '#FFFFFF'
           context.fillRect(0, 0, width, height)
-          const renderTask = page.render({ canvasContext: context, viewport })
+          const renderTask = page.render({ canvasContext: context, viewport, intent: 'print' })
           currentRenderTask = renderTask
           await renderTask.promise
           if (cancelledIds.has(frame.reqId)) return

@@ -295,8 +295,16 @@ export function classifyProxyPath(pathname: string): ProxyTarget | { readonly ok
   if (pathname === '/anthropic/messages' || pathname === '/anthropic/v1/messages') {
     return { ok: true, kind: 'messages', path: pathname }
   }
-  if (pathname === '/anthropic/files' || /^\/anthropic\/files\/[A-Za-z0-9_-]+$/.test(pathname)) {
-    return { ok: true, kind: pathname === '/anthropic/files' ? 'files' : 'file', path: pathname }
+  if (
+    pathname === '/anthropic/files'
+    || pathname === '/anthropic/v1/files'
+    || /^\/anthropic\/(?:v1\/)?files\/[A-Za-z0-9_-]+$/.test(pathname)
+  ) {
+    return {
+      ok: true,
+      kind: pathname === '/anthropic/files' || pathname === '/anthropic/v1/files' ? 'files' : 'file',
+      path: pathname,
+    }
   }
   if (pathname === '/v1/tools/search') return { ok: true, kind: 'tools-search', path: pathname }
   if (pathname === '/v1/tools/fetch') return { ok: true, kind: 'tools-fetch', path: pathname }
@@ -828,20 +836,29 @@ export const HTML_CSP = [
  * bundles receive WORKER_CSP so the Host Worker can reach configured remote
  * MCP origins while the page document remain strictly same-origin.
  */
-export function applySecurityHeaders(headers: Headers, pathname: string): void {
+export function applySecurityHeaders(headers: Headers, pathname: string, status = 200): void {
   headers.set('X-Content-Type-Options', 'nosniff')
   headers.set('Referrer-Policy', 'no-referrer')
   headers.set('X-Frame-Options', 'DENY')
+  const cacheableStatus = (status >= 200 && status < 300) || status === 304
   const contentType = (headers.get('content-type') ?? '').toLowerCase()
   if (contentType.includes('text/html')) {
     if (!contentType.includes('charset=')) headers.set('Content-Type', 'text/html; charset=utf-8')
     headers.set('Content-Security-Policy', HTML_CSP)
     if (!headers.has('cache-control')) headers.set('cache-control', 'no-cache')
-  } else if (pathname.startsWith('/assets/') && contentType.includes('javascript')) {
+  } else if (cacheableStatus && pathname.startsWith('/assets/') && contentType.includes('javascript')) {
     headers.set('Content-Security-Policy', WORKER_CSP)
   }
-  if (pathname.startsWith('/assets/') || pathname.startsWith('/vfs/') || pathname.startsWith('/wasm/') || pathname.startsWith('/pyodide/') || pathname.startsWith('/pdfjs/') || pathname.startsWith('/fonts/')) {
-    headers.set('Cache-Control', 'public, max-age=31536000, immutable')
+  if (
+    pathname.startsWith('/assets/')
+    || pathname.startsWith('/vfs/')
+    || pathname.startsWith('/wasm/')
+    || pathname.startsWith('/pyodide/')
+    || pathname.startsWith('/pdfjs/')
+    || pathname.startsWith('/fonts/')
+  ) {
+    if (cacheableStatus) headers.set('Cache-Control', 'public, max-age=31536000, immutable')
+    else headers.set('Cache-Control', 'no-store')
   }
 }
 
@@ -1095,7 +1112,7 @@ export function createGatewayApp(config: GatewayConfig): Hono {
   // Security headers for every response; CSP only on HTML documents.
   app.use('*', async (c, next) => {
     await next()
-    applySecurityHeaders(c.res.headers, new URL(c.req.url).pathname)
+    applySecurityHeaders(c.res.headers, new URL(c.req.url).pathname, c.res.status)
   })
 
   app.onError((_error, _c) => errorResponse(500, 'api_error', 'Internal gateway error'))
@@ -1496,7 +1513,9 @@ export function createGatewayApp(config: GatewayConfig): Hono {
             method,
             headers,
             signal: upstreamSignal,
-            ...(method === 'GET' || method === 'HEAD' ? {} : { body: bodyBytes as BodyInit }),
+            ...(method === 'GET' || method === 'HEAD' || (method === 'DELETE' && bodyBytes.byteLength === 0)
+              ? {}
+              : { body: bodyBytes as BodyInit }),
           })
       } catch {
         return errorResponse(502, 'api_error', 'Upstream request failed')

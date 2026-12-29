@@ -2336,11 +2336,54 @@ test('18. real PDF document_render resolves office skill, lazily loads same-orig
     await expect(pdfPage.getByText('Skill result:', { exact: false }).last())
       .toBeVisible({ timeout: 120_000 })
 
-    await sendMessage(pdfPage, `render doc: ${DEFAULT_WORKSPACE}/sample.pdf pages=1,2 dpi=144`)
-    const rendered = pdfPage.getByText('Document render result (images=2):', { exact: false }).last()
-    await expect(rendered).toBeVisible({ timeout: 120_000 })
-    const renderedText = await rendered.innerText()
-    expect(renderedText).toContain(`Rendered 2 images of ${DEFAULT_WORKSPACE}/sample.pdf (2 in the document) at 144 DPI with poppler.`)
+    // Simulate a background tab: rAF never fires until we restore it below.
+    await pdfPage.evaluate(() => {
+      const state = window as unknown as {
+        __dshOriginalRaf?: typeof window.requestAnimationFrame
+        __dshBlockedRafCalls?: number
+        __dshBlockedPdfRafCalls?: number
+      }
+      state.__dshOriginalRaf = window.requestAnimationFrame
+      state.__dshBlockedRafCalls = 0
+      state.__dshBlockedPdfRafCalls = 0
+      window.requestAnimationFrame = ((_callback: FrameRequestCallback): number => {
+        state.__dshBlockedRafCalls = (state.__dshBlockedRafCalls ?? 0) + 1
+        const stack = new Error().stack ?? ''
+        if (stack.includes('/assets/pdf-') || stack.includes('pdf.mjs')) {
+          state.__dshBlockedPdfRafCalls = (state.__dshBlockedPdfRafCalls ?? 0) + 1
+        }
+        return 0
+      }) as typeof window.requestAnimationFrame
+    })
+    try {
+      const startedAt = Date.now()
+      await sendMessage(pdfPage, `render doc: ${DEFAULT_WORKSPACE}/sample.pdf pages=1,2 dpi=144`)
+      const rendered = pdfPage.getByText('Document render result (images=2):', { exact: false }).last()
+      await expect(rendered).toBeVisible({ timeout: 30_000 })
+      expect(Date.now() - startedAt).toBeLessThan(30_000)
+      const renderedText = await rendered.innerText()
+      expect(renderedText).toContain(`Rendered 2 images of ${DEFAULT_WORKSPACE}/sample.pdf (2 in the document) at 144 DPI with poppler.`)
+      const blockedRaf = await pdfPage.evaluate(() => {
+        const state = window as unknown as {
+          __dshBlockedRafCalls?: number
+          __dshBlockedPdfRafCalls?: number
+        }
+        return { calls: state.__dshBlockedRafCalls ?? -1, pdfCalls: state.__dshBlockedPdfRafCalls ?? -1 }
+      })
+      expect(blockedRaf.pdfCalls).toBe(0)
+    } finally {
+      await pdfPage.evaluate(() => {
+        const state = window as unknown as {
+          __dshOriginalRaf?: typeof window.requestAnimationFrame
+          __dshBlockedRafCalls?: number
+          __dshBlockedPdfRafCalls?: number
+        }
+        if (state.__dshOriginalRaf !== undefined) window.requestAnimationFrame = state.__dshOriginalRaf
+        delete state.__dshOriginalRaf
+        delete state.__dshBlockedRafCalls
+        delete state.__dshBlockedPdfRafCalls
+      })
+    }
     await expect.poll(() => pdfRequests.some(item => item.url === `${BASE_URL}/pdfjs/${PDFJS_INTEGRITY.workerFile}`)).toBe(true)
     const workerRequest = pdfRequests.find(item => item.url === `${BASE_URL}/pdfjs/${PDFJS_INTEGRITY.workerFile}`)
     expect(workerRequest?.status).toBe(200)

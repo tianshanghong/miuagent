@@ -308,7 +308,7 @@ export async function handleCloudflareRequest(
     : request
   const response = await env.ASSETS.fetch(assetRequest)
   const headers = new Headers(response.headers)
-  applySecurityHeaders(headers, url.pathname)
+  applySecurityHeaders(headers, url.pathname, response.status)
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
 

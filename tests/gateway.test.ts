@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { getMimeType } from 'hono/utils/mime'
-import { HTML_CSP, WORKER_CSP, applySecurityHeaders, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions, type SkillTreeCache } from '../src/gateway/app.ts'
+import { HTML_CSP, WORKER_CSP, applySecurityHeaders, classifyProxyPath, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions, type SkillTreeCache } from '../src/gateway/app.ts'
 import { QuotaDurableObject, handleCloudflareRequest, type CfEnv } from '../src/gateway/entry-cf.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { extractClientIp, maskIpPrefix, normalizeIp } from '../src/gateway/client-ip.ts'
@@ -482,6 +482,124 @@ describe('free pool guardrails', () => {
     await byok.text()
   })
 
+  it('classifies /anthropic/v1/files routes, enforces free-pool 403, and proxies BYOK list/upload/query/delete parity', async () => {
+    expect(classifyProxyPath('/anthropic/v1/files')).toEqual({ ok: true, kind: 'files', path: '/anthropic/v1/files' })
+    expect(classifyProxyPath('/anthropic/v1/files/file_123')).toEqual({ ok: true, kind: 'file', path: '/anthropic/v1/files/file_123' })
+    expect(classifyProxyPath('/anthropic/files')).toEqual({ ok: true, kind: 'files', path: '/anthropic/files' })
+    expect(classifyProxyPath('/anthropic/files/file_123')).toEqual({ ok: true, kind: 'file', path: '/anthropic/files/file_123' })
+    for (const malformed of [
+      '/anthropic/v1/files/', '/anthropic/v1/files/a/b', '/anthropic/v1/files/%2e%2e', '/anthropic/v2/files',
+    ]) {
+      expect(classifyProxyPath(malformed), malformed).toEqual({ ok: false })
+    }
+
+    const calls: Array<{
+      url: string
+      method: string
+      headers: Headers
+      body: Uint8Array | undefined
+      hasBody: boolean
+    }> = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const body = init?.body instanceof Uint8Array ? new Uint8Array(init.body) : undefined
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        headers: new Headers(init?.headers),
+        body,
+        hasBody: init !== undefined && Object.prototype.hasOwnProperty.call(init, 'body'),
+      })
+      return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const { app } = makeApp({
+      UPSTREAM_MODE: 'deepseek', UPSTREAM_BASE_URL: 'https://upstream.example', DEEPSEEK_API_KEY: 'server-key',
+    }, { fetchImpl })
+    const token = await getToken(app)
+
+    for (const [method, path] of [
+      ['GET', '/anthropic/v1/files'],
+      ['POST', '/anthropic/v1/files'],
+      ['GET', '/anthropic/v1/files/file_123'],
+      ['DELETE', '/anthropic/v1/files/file_123'],
+    ] as const) {
+      const response = await app.request(`http://localhost${path}`, {
+        method, headers: { 'x-api-key': token },
+      }, envFor(IP_A))
+      expect(response.status, `${method} ${path}`).toBe(403)
+      expect((await response.json() as { error: { code: string } }).error.code).toBe('files_not_allowed_on_free_pool')
+    }
+
+    const boundary = '----dshfilesboundary'
+    const multipart = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.pdf"\r\nContent-Type: application/pdf\r\n\r\nPDFDATA\r\n--${boundary}--\r\n`
+    const post = await app.request('http://localhost/anthropic/v1/files', {
+      method: 'POST',
+      headers: {
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+        'anthropic-beta': 'files-api-2025-04-14',
+        'anthropic-version': '2023-06-01',
+        'x-api-key': 'test-key-byok',
+      },
+      body: multipart,
+    }, envFor(IP_A))
+    expect(post.status).toBe(200)
+    await post.text()
+    expect(calls[0]).toMatchObject({
+      url: 'https://upstream.example/anthropic/v1/files',
+      method: 'POST',
+      hasBody: true,
+    })
+    expect(calls[0]?.headers.get('content-type')).toBe(`multipart/form-data; boundary=${boundary}`)
+    expect(calls[0]?.headers.get('anthropic-beta')).toBe('files-api-2025-04-14')
+    expect(calls[0]?.headers.get('anthropic-version')).toBe('2023-06-01')
+    expect(calls[0]?.headers.get('x-api-key')).toBe('test-key-byok')
+    expect(new TextDecoder().decode(calls[0]?.body)).toBe(multipart)
+
+    const list = await app.request('http://localhost/anthropic/v1/files?limit=50&after_id=file_1', {
+      method: 'GET', headers: { 'x-api-key': 'test-key-byok' },
+    }, envFor(IP_A))
+    expect(list.status).toBe(200)
+    await list.text()
+    expect(calls[1]).toMatchObject({
+      url: 'https://upstream.example/anthropic/v1/files?limit=50&after_id=file_1',
+      method: 'GET',
+      body: undefined,
+      hasBody: false,
+    })
+
+    const getFile = await app.request('http://localhost/anthropic/v1/files/file_123', {
+      method: 'GET', headers: { 'x-api-key': 'test-key-byok' },
+    }, envFor(IP_A))
+    expect(getFile.status).toBe(200)
+    await getFile.text()
+    expect(calls[2]).toMatchObject({
+      url: 'https://upstream.example/anthropic/v1/files/file_123',
+      method: 'GET',
+      body: undefined,
+      hasBody: false,
+    })
+
+    const removeFile = await app.request('http://localhost/anthropic/v1/files/file_123', {
+      method: 'DELETE', headers: { 'x-api-key': 'test-key-byok' },
+    }, envFor(IP_A))
+    expect(removeFile.status).toBe(200)
+    await removeFile.text()
+    expect(calls[3]).toMatchObject({
+      url: 'https://upstream.example/anthropic/v1/files/file_123',
+      method: 'DELETE',
+      body: undefined,
+      hasBody: false,
+    })
+
+    for (const malformed of [
+      '/anthropic/v1/files/', '/anthropic/v1/files/a/b', '/anthropic/v1/files/%2e%2e', '/anthropic/v2/files',
+    ]) {
+      const response = await app.request(`http://localhost${malformed}`, {
+        method: 'GET', headers: { 'x-api-key': 'test-key-byok' },
+      }, envFor(IP_A))
+      expect(response.status, malformed).toBe(404)
+    }
+  })
+
   it('returns 402 quota-exceeded headers when FREE_ALLOW_SPEECH is disabled and keeps BYOK speech up to 6 MiB', async () => {
     const disabled = makeApp({ UPSTREAM_MODE: 'mock', FREE_ALLOW_SPEECH: '0' })
     const disabledToken = await getToken(disabled.app)
@@ -736,8 +854,37 @@ describe('gateway configuration fail-closed checks', () => {
 
     const { app } = makeApp()
     const response = await app.request('http://localhost/wasm/sqlite3.test.wasm')
-    expect(response.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(response.status).toBe(404)
+    expect(response.headers.get('cache-control')).toBe('no-store')
     expect(response.headers.get('content-security-policy')).toBeNull()
+  })
+
+  it('applies immutable caching only to 2xx/304 static assets and no-store to error responses', () => {
+    const cases: Array<[string, string]> = [
+      ['/pyodide/fonts/NotoSerifSC-Regular.test.ttf', 'font/ttf'],
+      ['/assets/worker-abc.js', 'application/javascript'],
+      ['/wasm/sqlite3.test.wasm', 'application/wasm'],
+    ]
+    for (const [path, contentType] of cases) {
+      for (const [status, expected] of [
+        [200, 'public, max-age=31536000, immutable'],
+        [304, 'public, max-age=31536000, immutable'],
+        [404, 'no-store'],
+        [500, 'no-store'],
+      ] as const) {
+        const headers = new Headers({ 'content-type': contentType })
+        applySecurityHeaders(headers, path, status)
+        expect(headers.get('cache-control'), `${path} ${status}`).toBe(expected)
+        expect(headers.get('x-content-type-options'), `${path} ${status}`).toBe('nosniff')
+        expect(headers.get('referrer-policy'), `${path} ${status}`).toBe('no-referrer')
+        expect(headers.get('x-frame-options'), `${path} ${status}`).toBe('DENY')
+        if (path.startsWith('/assets/') && (status === 200 || status === 304)) {
+          expect(headers.get('content-security-policy'), `${path} ${status}`).toBe(WORKER_CSP)
+        } else {
+          expect(headers.get('content-security-policy'), `${path} ${status}`).toBeNull()
+        }
+      }
+    }
   })
 
   it('rejects missing or short QUOTA_HMAC_SECRET when UPSTREAM_MODE=deepseek', () => {
@@ -935,6 +1082,32 @@ describe('Cloudflare production entry, config and extension packaging', () => {
       { url: 'https://miuagent.com/zh/', method: 'GET' },
       { url: 'https://miuagent.com/zh/', method: 'HEAD' },
     ])
+  })
+
+  it('serves immutable caching for 200 static assets and no-store for missing static assets through ASSETS', async () => {
+    for (const [status, expected] of [
+      [200, 'public, max-age=31536000, immutable'],
+      [404, 'no-store'],
+    ] as const) {
+      const env = {
+        ...cfBase,
+        ASSETS: {
+          fetch: async (request: Request) => {
+            expect(request.url).toBe('https://miuagent.com/pyodide/fonts/NotoSerifSC-Regular.test.ttf')
+            return new Response(status === 200 ? new Uint8Array([0, 1]) : 'not found', {
+              status,
+              headers: { 'content-type': status === 200 ? 'font/ttf' : 'text/plain' },
+            })
+          },
+        },
+        QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+      } as unknown as CfEnv
+      const response = await handleCloudflareRequest(
+        new Request('https://miuagent.com/pyodide/fonts/NotoSerifSC-Regular.test.ttf'), env,
+      )
+      expect(response.status, String(status)).toBe(status)
+      expect(response.headers.get('cache-control'), String(status)).toBe(expected)
+    }
   })
 
   it('serves downloads as 200 without forcing immutable caching in security headers', async () => {

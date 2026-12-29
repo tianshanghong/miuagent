@@ -340,7 +340,11 @@ describe('pdf-renderer lazy serial page renderer', () => {
     expect(canvas.context.fillRect).toHaveBeenCalledWith(0, 0, 1224, 1584)
     expect(canvas.width).toBe(0)
     expect(canvas.height).toBe(0)
-    expect(mock.render).toHaveBeenCalledWith(expect.objectContaining({ canvasContext: canvas.context }))
+    expect(mock.render).toHaveBeenCalledWith({
+      canvasContext: canvas.context,
+      viewport: { width: 1224, height: 1584 },
+      intent: 'print',
+    })
     expect((mock.page.cleanup as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1)
     expect((mock.doc.destroy as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1)
     const frame = posts[0]?.frame as { t: string; reqId: number; ok: boolean; pageCount?: number; pngs?: ArrayBuffer[] }

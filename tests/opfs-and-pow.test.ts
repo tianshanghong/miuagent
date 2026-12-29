@@ -6,8 +6,8 @@ import { MemoryVfs, loadVfsOverlay } from '@deepseek-ai/dsh-experimental-webwork
 import { packTar, parseTar } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/tar.ts'
 import { hasLeadingZeroBits, sha256, solvePow, verifyPow } from '../src/shared/pow.ts'
 import {
-  DEFAULT_BACKUP_LIMITS, OpfsPersistence, inflateGzipBounded, isCredentialsPath, isOpfsExcludedRelativePath,
-  isPlatformConfigRelativePath, openOpfs, opfsPathFor, parseAndValidateBackup, snapshotVfsToTarGz,
+  DEFAULT_BACKUP_LIMITS, OpfsPersistence, inflateGzipBounded, isCredentialsPath, isEphemeralCacheRelativePath,
+  isOpfsExcludedRelativePath, isPlatformConfigRelativePath, openOpfs, opfsPathFor, parseAndValidateBackup, snapshotVfsToTarGz,
 } from '../src/worker/opfs.ts'
 import { LocalBackupClient } from '../src/web/local-backup.ts'
 import type { PageToWorkerFrame } from '../src/shared/protocol.ts'
@@ -380,6 +380,98 @@ describe('OPFS platform config exclusion and image runtime persona', () => {
     expect(root2.getDirectory('home')?.children.has('cordis.patch.yml')).toBe(false)
     expect(root2.getDirectory('home')?.children.has('cordis.patch.yml.tmp')).toBe(false)
     expect(root2.getDirectory('home/profiles/web')?.children.has('cordis.patch.yml')).toBe(true)
+  })
+
+  it('excludes ephemeral upstream cache and attachment staging only on exact path boundaries', () => {
+    for (const relative of [
+      'home/cache',
+      'home/cache/attachments/request-images/ab/cd',
+      'home/attachments/v1/tmp',
+      'home/attachments/v1/tmp/uuid-1',
+    ]) {
+      expect(isEphemeralCacheRelativePath(relative), relative).toBe(true)
+      expect(isOpfsExcludedRelativePath(relative), relative).toBe(true)
+    }
+    for (const relative of [
+      'home/cache-custom/x',
+      'home/attachments/v1/tmp2/x',
+      'home/attachments/v1/objects/ab/cd',
+      'home/attachments/v1/files/ab/cd',
+      'workspace/home/cache/x',
+    ]) {
+      expect(isEphemeralCacheRelativePath(relative), relative).toBe(false)
+      expect(isOpfsExcludedRelativePath(relative), relative).toBe(false)
+    }
+  })
+
+  it('skips ephemeral cache/tmp in OPFS mutations, hydrate, snapshots and legacy backups while preserving attachments', async () => {
+    const root = new FakeOpfsDirHandle('root')
+    const persistence = new OpfsPersistence(root as unknown as never)
+    await persistence.persistMutation({
+      kind: 'write', path: '/dsh/home/cache/attachments/request-images/a/b', bytes: encoder.encode('cached'),
+      mode: 0o644, entryChanged: true,
+    })
+    await persistence.persistMutation({
+      kind: 'write', path: '/dsh/home/attachments/v1/tmp/stage-1', bytes: encoder.encode('staged'),
+      mode: 0o644, entryChanged: true,
+    })
+    await persistence.persistMutation({
+      kind: 'write', path: '/dsh/home/attachments/v1/objects/ab/cd', bytes: encoder.encode('object'),
+      mode: 0o644, entryChanged: true,
+    })
+    await persistence.persistMutation({
+      kind: 'write', path: '/dsh/home/attachments/v1/files/ab/cd', bytes: encoder.encode('file'),
+      mode: 0o644, entryChanged: true,
+    })
+    await persistence.flush()
+    expect(root.getDirectory('home/cache')).toBeUndefined()
+    expect(root.getDirectory('home/attachments')?.children.has('tmp')).toBe(false)
+    expect(await fakeFileText(root, 'home/attachments/v1/objects/ab/cd')).toBe('object')
+    expect(await fakeFileText(root, 'home/attachments/v1/files/ab/cd')).toBe('file')
+
+    const hydrateRoot = new FakeOpfsDirHandle('hydrate-root')
+    hydrateRoot.addFile('home/cache/attachments/request-images/ab/cd', encoder.encode('cached'))
+    hydrateRoot.addFile('home/attachments/v1/tmp/uuid-1', encoder.encode('staged'))
+    hydrateRoot.addFile('home/attachments/v1/objects/ab/cd', encoder.encode('keep-object'))
+    hydrateRoot.addFile('workspace/keep.txt', encoder.encode('keep'))
+    const overlay = await new OpfsPersistence(hydrateRoot as unknown as never).hydrate()
+    expect(overlay).toBeDefined()
+    const hydratedVfs = loadVfsOverlay(new Uint8Array(gunzipSync(overlay as Uint8Array)), '/dsh', new MemoryVfs())
+    expect(hydratedVfs.existsSync('/dsh/home/cache')).toBe(false)
+    expect(hydratedVfs.existsSync('/dsh/home/attachments/v1/tmp')).toBe(false)
+    expect(hydratedVfs.existsSync('/dsh/home/attachments/v1/objects/ab/cd')).toBe(true)
+    expect(hydratedVfs.existsSync('/dsh/workspace/keep.txt')).toBe(true)
+
+    const vfs = new MemoryVfs()
+    vfs.seed('/dsh/home/cache/attachments/request-images/ab/cd', 'cache')
+    vfs.seed('/dsh/home/attachments/v1/tmp/stage-1', 'stage')
+    vfs.seed('/dsh/home/attachments/v1/objects/ab/cd', 'object')
+    vfs.seed('/dsh/home/settings.json', '{}')
+    // MemoryVfs keeps serving these paths even though OPFS/backups exclude them.
+    expect(new TextDecoder().decode(vfs.readFileSync('/dsh/home/cache/attachments/request-images/ab/cd') as Uint8Array)).toBe('cache')
+    expect(new TextDecoder().decode(vfs.readFileSync('/dsh/home/attachments/v1/tmp/stage-1') as Uint8Array)).toBe('stage')
+    const snapshot = await snapshotVfsToTarGz(vfs)
+    const snapshotNames = parseTar(new Uint8Array(gunzipSync(snapshot))).map(entry => entry.name)
+    expect(snapshotNames.some(name => name === 'home/cache' || name.startsWith('home/cache/'))).toBe(false)
+    expect(snapshotNames.some(name => name === 'home/attachments/v1/tmp' || name.startsWith('home/attachments/v1/tmp/'))).toBe(false)
+    expect(snapshotNames).toContain('home/attachments/v1/objects/ab/cd')
+    expect(snapshotNames).toContain('home/settings.json')
+
+    const legacy = makeTarGz([
+      { name: 'home/cache/', typeflag: 0x35 },
+      { name: 'home/cache/attachments/request-images/ab/cd', bytes: encoder.encode('legacy-cache') },
+      { name: 'home/attachments/v1/tmp/', typeflag: 0x35 },
+      { name: 'home/attachments/v1/tmp/stage-old', bytes: encoder.encode('legacy-stage') },
+      { name: 'home/attachments/v1/objects/ab/cd', bytes: encoder.encode('legacy-object') },
+      { name: 'home/settings.json', bytes: encoder.encode('{"legacy":true}') },
+    ])
+    const validated = await parseAndValidateBackup(legacy)
+    expect([...validated.files.keys()].sort()).toEqual(['home/attachments/v1/objects/ab/cd', 'home/settings.json'])
+    expect(validated.files.has('home/cache/attachments/request-images/ab/cd')).toBe(false)
+    expect(validated.files.has('home/attachments/v1/tmp/stage-old')).toBe(false)
+    expect([...validated.directories].some(directory =>
+      directory === 'home/cache' || directory.startsWith('home/cache/')
+      || directory === 'home/attachments/v1/tmp' || directory.startsWith('home/attachments/v1/tmp/'))).toBe(false)
   })
 
   it('disables desktop harness-dev-context and packs miuagent-branding runtime prompt without shadowing', async () => {

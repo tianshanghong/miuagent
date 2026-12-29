@@ -106,9 +106,19 @@ export function isPlatformConfigRelativePath(relative: string): boolean {
   return relative === 'home/cordis.patch.yml' || relative.startsWith('home/cordis.patch.yml.')
 }
 
-/** Whether an OPFS-relative path must never be hydrated or persisted (credentials + platform config). */
+/** Ephemeral/regenerable upstream cache and atomic staging directories excluded from OPFS and backups. */
+export function isEphemeralCacheRelativePath(relative: string): boolean {
+  return relative === 'home/cache'
+    || relative.startsWith('home/cache/')
+    || relative === 'home/attachments/v1/tmp'
+    || relative.startsWith('home/attachments/v1/tmp/')
+}
+
+/** Whether an OPFS-relative path must never be hydrated or persisted (credentials + platform config + ephemeral cache). */
 export function isOpfsExcludedRelativePath(relative: string): boolean {
-  return isCredentialsRelativePath(relative) || isPlatformConfigRelativePath(relative)
+  return isCredentialsRelativePath(relative)
+    || isPlatformConfigRelativePath(relative)
+    || isEphemeralCacheRelativePath(relative)
 }
 
 /** Whether a VFS path is the plaintext credentials document or its atomic-write temp/lock sibling. */
