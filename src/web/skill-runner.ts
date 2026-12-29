@@ -660,6 +660,10 @@ const LAUNCH_STYLE = [
   '.dsh-skill-launch-conflict{padding:11px 12px;border-radius:10px;border:1px solid var(--miu-warning,#8E5312);background:var(--miu-warning-bg,#FDF2DC);color:var(--miu-warning,#8E5312);font-size:12px;line-height:1.55;}',
   '.dsh-skill-launch-conflict label{display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-weight:600;cursor:pointer;}',
   '.dsh-skill-launch-error{padding:12px;border-radius:10px;border:1px solid var(--miu-error,#B4322B);background:var(--miu-error-bg,#FDECEB);color:var(--miu-error,#B4322B);font-size:13px;line-height:1.55;}',
+  '.dsh-skill-launch-source-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;}',
+  '.dsh-skill-launch-badge-action{appearance:none;border:0;background:transparent;padding:0;margin:0;font:inherit;font-size:12px;font-weight:500;color:var(--miu-text-muted,#8A8075);cursor:pointer;text-decoration:underline;text-underline-offset:2px;}',
+  '.dsh-skill-launch-badge-action:hover,.dsh-skill-launch-badge-action[data-copied="true"]{color:var(--miu-primary,#C4532A);}',
+  '.dsh-skill-launch-badge-action:focus-visible{outline:2px solid var(--miu-primary,#C4532A);outline-offset:2px;}',
   '.dsh-skill-launch-footer-guide{margin:0;font-size:12px;color:var(--miu-text-muted,#8A8075);}',
   '.dsh-skill-launch-footer{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:12px 24px;border-top:1px solid var(--miu-border,#E4DDD3);background:var(--miu-sidebar,#F2EFE9);}',
   '.dsh-skill-launch-footer a{color:var(--miu-primary,#C4532A);font-weight:600;font-size:12px;text-decoration:underline;text-underline-offset:2px;}',
@@ -706,8 +710,9 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     conflict: 'Overwrite will delete stale files from the previous version.',
     overwrite: 'I understand and want to overwrite the existing skill',
     install: 'Install & Open',
-    copyBadge: 'Copy badge',
-    copiedBadge: 'Copied',
+    copyBadge: 'Copy README badge',
+    copiedBadge: 'Copied Markdown',
+    copyBadgeTitle: 'Copy Markdown badge for your GitHub README',
     cancel: 'Cancel',
     retry: 'Retry',
     close: 'Close',
@@ -727,8 +732,9 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     conflict: '覆盖会先删除旧版残留文件。',
     overwrite: '我了解并确认覆盖现有 Skill',
     install: '安装并打开',
-    copyBadge: '复制徽章',
-    copiedBadge: '已复制',
+    copyBadge: '复制 README 徽章',
+    copiedBadge: '已复制 Markdown',
+    copyBadgeTitle: '复制可用于 GitHub README 的 Markdown 徽章代码',
     cancel: '取消',
     retry: '重试',
     close: '关闭',
@@ -836,6 +842,7 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
   }
 
   const bundle = state.bundle as SkillBundle
+  const badgeCopied = options.isBadgeCopied?.() === true
   const header = createElement(doc, 'div', { class: 'dsh-skill-launch-header' })
   const sourceLink = createElement(doc, 'a', {
     class: 'dsh-skill-launch-source',
@@ -844,11 +851,24 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
     target: '_blank',
     rel: 'noopener noreferrer',
   }, `GitHub · ${bundle.owner}/${bundle.repo}@${bundle.ref}`)
+  const copyBadgeButton = createElement(doc, 'button', {
+    type: 'button',
+    class: 'dsh-skill-launch-badge-action',
+    'data-miuagent-skill-launch': 'copy-badge',
+    title: copyFor(locale, 'copyBadgeTitle'),
+    ...(badgeCopied ? { 'data-copied': 'true' } : {}),
+  }, copyFor(locale, badgeCopied ? 'copiedBadge' : 'copyBadge')) as HTMLButtonElement
+  copyBadgeButton.addEventListener('click', () => { options.onCopyBadge?.() })
+  const sourceRow = createElement(doc, 'div', {
+    class: 'dsh-skill-launch-source-row',
+    'data-miuagent-skill-launch': 'source-row',
+  })
+  appendAll(sourceRow, [sourceLink, copyBadgeButton])
   appendAll(header, [
     createElement(doc, 'div', { class: 'dsh-skill-launch-kicker', 'data-miuagent-skill-launch': 'kicker' }, copyFor(locale, 'skillKicker')),
     createElement(doc, 'h2', { class: 'dsh-skill-launch-title', 'data-miuagent-skill-launch': 'title' }, bundle.name),
     createElement(doc, 'p', { class: 'dsh-skill-launch-desc', 'data-miuagent-skill-launch': 'description' }, bundle.description),
-    sourceLink,
+    sourceRow,
   ])
 
   const body = createElement(doc, 'div', { class: 'dsh-skill-launch-body', 'data-miuagent-skill-launch': 'body' })
@@ -956,11 +976,6 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
   footer.appendChild(cloudLink)
 
   const actions = createElement(doc, 'div', { class: 'dsh-skill-launch-actions', 'data-miuagent-skill-launch': 'actions' })
-  const badgeCopied = options.isBadgeCopied?.() === true
-  const copyBadgeButton = createElement(doc, 'button', {
-    type: 'button', class: 'dsh-skill-launch-button', 'data-miuagent-skill-launch': 'copy-badge',
-  }, copyFor(locale, badgeCopied ? 'copiedBadge' : 'copyBadge')) as HTMLButtonElement
-  copyBadgeButton.addEventListener('click', () => { options.onCopyBadge?.() })
   const cancelButton = createElement(doc, 'button', {
     type: 'button', class: 'dsh-skill-launch-button', 'data-miuagent-skill-launch': 'cancel',
   }, copyFor(locale, 'cancel')) as HTMLButtonElement
@@ -977,7 +992,7 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
     if (state.canInstall !== true || state.installing === true) return
     options.onInstall(conflict !== undefined && conflict.exists && conflict.checked)
   })
-  appendAll(actions, [copyBadgeButton, cancelButton, installButton])
+  appendAll(actions, [cancelButton, installButton])
   appendAll(card, [header, body, footer, actions])
   return card
 }
