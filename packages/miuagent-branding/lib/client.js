@@ -174,6 +174,18 @@ window.__ModuleLoader__.load({
       '.miu-backup-note[data-kind="status"]{color:var(--miu-success);}',
       '.miu-backup-note[data-kind="alert"]{color:var(--miu-error);}',
       '@media (max-width:640px){.miu-backup-row{flex-direction:column;align-items:stretch;gap:12px;}.miu-backup-actions{justify-content:flex-start;}}',
+      '.miu-launcher-root{flex:1;min-width:0;}',
+      '.miu-launcher-trigger{user-select:none;display:flex;align-items:center;width:100%;height:44px;gap:8px;padding:6px 8px;border:0;box-sizing:border-box;border-radius:10px;background:transparent;color:var(--miu-text);font:inherit;font-size:14px;cursor:pointer;}',
+      '.miu-launcher-trigger:hover{background-color:var(--miu-primary-tint);}',
+      '.miu-launcher-trigger:focus-visible{outline:2px solid var(--miu-primary);outline-offset:2px;}',
+      '.miu-launcher-trigger[data-collapsed="true"]{width:36px;height:36px;justify-content:center;gap:0;padding:0;}',
+      '.miu-launcher-trigger-icon{display:flex;align-items:center;justify-content:center;flex:none;color:var(--miu-text-secondary);}',
+      '.miu-launcher-trigger-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.miu-launcher-menu{box-sizing:border-box;min-width:140px;max-width:280px;padding:4px;border:1px solid var(--miu-border);border-radius:10px;background:var(--miu-elevated);color:var(--miu-text);box-shadow:0 12px 32px rgba(28,25,23,.18);}',
+      '.miu-launcher-item{box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;min-height:36px;padding:8px 10px;border:0;border-radius:8px;background:transparent;color:var(--miu-text);font:inherit;font-size:14px;line-height:22px;text-align:left;text-decoration:none;cursor:pointer;}',
+      '.miu-launcher-item:hover:not(:disabled){background-color:var(--miu-primary-tint);}',
+      '.miu-launcher-item:focus-visible{outline:2px solid var(--miu-primary);outline-offset:-2px;background-color:var(--miu-primary-tint);}',
+      '.miu-launcher-item:disabled{color:var(--miu-text-secondary);opacity:.55;cursor:not-allowed;}',
       '@supports not (top: anchor(bottom)){body > [data-menu-material="translucent"][role="menu"], body > [data-menu-material="translucent"][data-menu-popup]{top:auto;bottom:16px;left:12px;right:12px;margin-inline:auto;max-width:min(360px,calc(100vw - 24px));}}',
       '.miu-welcome-backdrop{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(28,25,23,.42);}',
       '.miu-welcome-card{width:min(600px,100%);max-height: calc(100dvh - 32px); display: flex; flex-direction: column;background:var(--miu-elevated);color:var(--miu-text);border:1px solid var(--miu-border);border-radius:18px;box-shadow:0 24px 64px rgba(28,25,23,.24);overflow:hidden;}',
@@ -548,6 +560,187 @@ window.__ModuleLoader__.load({
       }
       return dialog
     }
+    function launcherIcon() {
+      return React.createElement('svg', {
+        width: 14,
+        height: 14,
+        viewBox: '0 0 14 14',
+        fill: 'none',
+        'aria-hidden': 'true'
+      },
+      React.createElement('circle', { cx: 3, cy: 7, r: 1.15, fill: 'currentColor' }),
+      React.createElement('circle', { cx: 7, cy: 7, r: 1.15, fill: 'currentColor' }),
+      React.createElement('circle', { cx: 11, cy: 7, r: 1.15, fill: 'currentColor' }))
+    }
+    function SidebarLauncherMenu(props) {
+      var safeProps = props || {}
+      var t = typeof safeProps.t === 'function' ? safeProps.t : function (key) { return key }
+      function tr(key) {
+        var value = t(key)
+        if (typeof value === 'string' && value !== key) return value
+        var fallback = DICTIONARIES && DICTIONARIES.en ? DICTIONARIES.en[key] : undefined
+        return typeof fallback === 'string' ? fallback : key
+      }
+      var openHook = React.useState(false)
+      var open = openHook[0]
+      var setOpen = openHook[1]
+      var triggerRef = React.useRef(null)
+      var menuRef = React.useRef(null)
+      var settingsOpen = Boolean(safeProps.settingsOpen)
+      var wide = safeProps.wide !== false
+
+      React.useEffect(function () {
+        if (settingsOpen) setOpen(false)
+      }, [settingsOpen])
+
+      React.useEffect(function () {
+        if (!open) return function () {}
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+          return function () {}
+        }
+        function handlePointerDown(event) {
+          var target = event && event.target
+          var triggerEl = triggerRef.current
+          var menuEl = menuRef.current
+          if (triggerEl && typeof triggerEl.contains === 'function' && triggerEl.contains(target)) return
+          if (menuEl && typeof menuEl.contains === 'function' && menuEl.contains(target)) return
+          setOpen(false)
+        }
+        function handleKeyDown(event) {
+          if (!event || event.key !== 'Escape') return
+          if (typeof event.preventDefault === 'function') event.preventDefault()
+          setOpen(false)
+          var triggerEl = triggerRef.current
+          if (triggerEl && typeof triggerEl.focus === 'function') triggerEl.focus()
+        }
+        document.addEventListener('pointerdown', handlePointerDown, true)
+        document.addEventListener('keydown', handleKeyDown)
+        return function () {
+          if (typeof document.removeEventListener === 'function') {
+            document.removeEventListener('pointerdown', handlePointerDown, true)
+            document.removeEventListener('keydown', handleKeyDown)
+          }
+        }
+      }, [open])
+
+      var effectiveOpen = Boolean(open) && !settingsOpen
+
+      function handleTriggerClick() {
+        setOpen(function (value) { return settingsOpen ? false : !value })
+      }
+
+      function handleSettings() {
+        setOpen(false)
+        var triggerEl = triggerRef.current
+        if (triggerEl && typeof triggerEl.focus === 'function') triggerEl.focus()
+        if (typeof safeProps.openSettings === 'function') safeProps.openSettings()
+      }
+
+      function readFeedbackUrl() {
+        var bridge = typeof window !== 'undefined' ? window.__DSH_SKILL_RUNNER__ : undefined
+        if (!bridge || typeof bridge.feedbackUrl !== 'function') return ''
+        var url
+        try {
+          url = bridge.feedbackUrl('sidebar_menu')
+        } catch (error) {
+          return ''
+        }
+        if (typeof url !== 'string' || !/^https:\/\//i.test(url)) return ''
+        return url
+      }
+
+      function menuStyle() {
+        var style = {
+          position: 'fixed',
+          zIndex: 2147483640,
+          minWidth: '140px',
+          maxWidth: '280px'
+        }
+        var triggerEl = triggerRef.current
+        var rect = null
+        if (triggerEl && typeof triggerEl.getBoundingClientRect === 'function') {
+          try { rect = triggerEl.getBoundingClientRect() } catch (error) { rect = null }
+        }
+        var viewportWidth = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0
+        var viewportHeight = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 0
+        if (rect) {
+          var maxLeft = viewportWidth > 0 ? Math.max(8, viewportWidth - 288) : rect.left
+          style.left = Math.max(8, Math.min(rect.left, maxLeft)) + 'px'
+          if (viewportHeight > 0) {
+            style.bottom = Math.max(8, viewportHeight - rect.top + 6) + 'px'
+          } else {
+            style.top = Math.max(8, rect.top - 6) + 'px'
+            style.transform = 'translateY(-100%)'
+          }
+        } else {
+          style.left = '12px'
+          style.bottom = '60px'
+        }
+        return style
+      }
+
+      var trigger = React.createElement('button', {
+        ref: triggerRef,
+        type: 'button',
+        className: 'miu-launcher-trigger',
+        'data-miuagent-launcher': 'trigger',
+        'data-collapsed': wide ? 'false' : 'true',
+        'aria-label': tr('launcher.menu'),
+        'aria-haspopup': 'menu',
+        'aria-expanded': effectiveOpen,
+        onClick: handleTriggerClick
+      },
+      React.createElement('span', { className: 'miu-launcher-trigger-icon' }, launcherIcon()),
+      wide ? React.createElement('span', { className: 'miu-launcher-trigger-label' }, tr('launcher.more')) : null)
+
+      var root = React.createElement('div', {
+        className: 'miu-launcher-root',
+        'data-miuagent-launcher': 'root'
+      }, trigger)
+      if (!effectiveOpen) return root
+
+      var feedbackUrl = readFeedbackUrl()
+      var feedbackItem = feedbackUrl
+        ? React.createElement('a', {
+          className: 'miu-launcher-item',
+          role: 'menuitem',
+          href: feedbackUrl,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          'data-miuagent-launcher': 'feedback',
+          onClick: function () { setOpen(false) }
+        }, tr('launcher.feedback'))
+        : React.createElement('button', {
+          className: 'miu-launcher-item',
+          type: 'button',
+          role: 'menuitem',
+          disabled: true,
+          'aria-disabled': 'true',
+          'data-miuagent-launcher': 'feedback'
+        }, tr('launcher.feedback'))
+      var menu = React.createElement('div', {
+        ref: menuRef,
+        role: 'menu',
+        className: 'miu-launcher-menu',
+        'data-miuagent-launcher': 'menu',
+        'aria-label': tr('launcher.menu'),
+        style: menuStyle()
+      },
+      React.createElement('button', {
+        className: 'miu-launcher-item',
+        type: 'button',
+        role: 'menuitem',
+        'data-miuagent-launcher': 'settings',
+        onClick: handleSettings
+      }, tr('launcher.settings')),
+      feedbackItem)
+      var reactDom = getReactDom()
+      if (reactDom && typeof reactDom.createPortal === 'function'
+        && typeof document !== 'undefined' && document.body) {
+        return React.createElement(React.Fragment, null, root, reactDom.createPortal(menu, document.body))
+      }
+      return React.createElement(React.Fragment, null, root, menu)
+    }
     var DICTIONARIES = {
       en: {
         heroHeadline: 'Your workspace, right in the browser.',
@@ -577,7 +770,11 @@ window.__ModuleLoader__.load({
         'backup.importing': 'Importing…',
         'backup.importConfirm': 'Importing this backup will overwrite all current sessions, workspaces, and settings, then reload the page. API keys and MCP secrets are not affected. Continue?',
         'backup.downloaded': 'Backup downloaded',
-        'backup.ephemeral': 'Restore is unavailable in private/ephemeral mode.'
+        'backup.ephemeral': 'Restore is unavailable in private/ephemeral mode.',
+        'launcher.menu': 'More menu',
+        'launcher.more': 'More',
+        'launcher.settings': 'Settings',
+        'launcher.feedback': 'Feedback'
       },
       zh: {
         heroHeadline: '就在浏览器里的本地工作台',
@@ -607,7 +804,11 @@ window.__ModuleLoader__.load({
         'backup.importing': '导入中…',
         'backup.importConfirm': '导入备份将覆盖当前全部会话、工作区和设置，完成后自动刷新页面（不影响 API Key 与 MCP 密钥）。确定继续吗？',
         'backup.downloaded': '备份已下载',
-        'backup.ephemeral': '临时/无痕模式下无法恢复备份。'
+        'backup.ephemeral': '临时/无痕模式下无法恢复备份。',
+        'launcher.menu': '更多菜单',
+        'launcher.more': '更多',
+        'launcher.settings': '设置',
+        'launcher.feedback': '意见反馈'
       }
     }
     function apply(ctx) {
@@ -676,6 +877,13 @@ window.__ModuleLoader__.load({
           id: 'miuagent-hero-frame',
           locale: 'miuagent.branding'
         }, HeroFrame)
+      })
+      ctx.slots.inject('settings.launcher', function () {
+        return ctx.slots.register({
+          name: 'settings.launcher',
+          id: 'miuagent-launcher',
+          locale: 'miuagent.branding'
+        }, SidebarLauncherMenu)
       })
       ctx.slots.inject('settings.general.group.data.item', function () {
         return ctx.slots.register({

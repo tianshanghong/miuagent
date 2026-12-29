@@ -4,8 +4,9 @@
  * independently as defence in depth.
  */
 
-export const SKILL_MAX_FILES = 10
-export const SKILL_MAX_TOTAL_BYTES = 65_536
+export const SKILL_MAX_FILES = 20
+export const SKILL_MD_MAX_BYTES = 65_536
+export const SKILL_MAX_TOTAL_BYTES = 524_288
 export const SKILL_MAX_DEPTH = 3
 export const SKILL_MAX_SUBREQUESTS = 20
 export const SKILL_MAX_TREE_SUBREQUESTS = 10
@@ -193,8 +194,14 @@ export function validateSkillInstallPayload(
     if (file.content.includes('\0')) {
       return { ok: false, code: 'invalid_content', message: `Skill file contains a NUL byte: ${path}` }
     }
-    totalBytes += encoder.encode(file.content).byteLength
-    if (path === 'SKILL.md') hasSkillMd = true
+    const bytes = encoder.encode(file.content).byteLength
+    if (path === 'SKILL.md') {
+      if (bytes > SKILL_MD_MAX_BYTES) {
+        return { ok: false, code: 'too_large', message: `SKILL.md exceeds ${String(SKILL_MD_MAX_BYTES)} bytes` }
+      }
+      hasSkillMd = true
+    }
+    totalBytes += bytes
   }
   if (!hasSkillMd) {
     return { ok: false, code: 'missing_skill_md', message: 'Skill must contain SKILL.md' }

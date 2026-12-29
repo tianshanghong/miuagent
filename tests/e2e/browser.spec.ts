@@ -1037,7 +1037,7 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
   await fallbackContext.close()
 
   // Real-time bilingual UI follows dsh Settings -> General -> Language.
-  await page.getByRole('button', { name: 'Account menu' }).click()
+  await page.getByRole('button', { name: 'More menu' }).click()
   await page.getByRole('menuitem', { name: 'Settings' }).click()
   await page.getByRole('button', { name: 'General', exact: true }).click()
   const settingsDialog = page.getByRole('dialog')
@@ -1201,10 +1201,85 @@ test('3. second tab hits navigator.locks conflict and shows the minimal banner',
   await expect(zhBanner).toHaveText('检测到另一个标签页正在运行 miuAgent，为防止本地数据冲突已暂停加载，请关闭其他标签页后刷新。')
   await zhBrowser.close()
   await assertPyodideUntouched(page)
+
+  // The zero-login launcher replaces upstream account and message-feedback surfaces with
+  // exactly Settings and a locale-specific external Feedback link.
+  await expect(page.getByRole('button', { name: 'Account menu' })).toHaveCount(0)
+  await expect(page.locator('button[aria-label="Good response"], button[aria-label="Bad response"]')).toHaveCount(0)
+  const launcherTrigger = page.getByRole('button', { name: 'More menu' })
+  await expect(launcherTrigger).toBeVisible()
+  await expect(launcherTrigger).toHaveAttribute('data-miuagent-launcher', 'trigger')
+  await launcherTrigger.click()
+  const launcherMenu = page.locator('[data-miuagent-launcher="menu"]')
+  await expect(launcherMenu).toBeVisible()
+  await expect(launcherMenu.getByRole('menuitem')).toHaveCount(2)
+  await expect(launcherMenu.getByRole('menuitem', { name: 'Settings', exact: true })).toBeVisible()
+  const feedbackItem = launcherMenu.getByRole('menuitem', { name: 'Feedback', exact: true })
+  await expect(feedbackItem).toHaveAttribute('href', 'https://tally.so/r/kb55Wo?source=sidebar_menu')
+  await expect(feedbackItem).toHaveAttribute('target', '_blank')
+  await expect(feedbackItem).toHaveAttribute('rel', 'noopener noreferrer')
+  const launcherGeometry = await page.evaluate(() => {
+    const trigger = document.querySelector('[data-miuagent-launcher="trigger"]') as HTMLElement | null
+    const menu = document.querySelector('[data-miuagent-launcher="menu"]') as HTMLElement | null
+    if (trigger === null || menu === null) throw new Error('missing launcher geometry elements')
+    const triggerRect = trigger.getBoundingClientRect()
+    const menuRect = menu.getBoundingClientRect()
+    return {
+      position: getComputedStyle(menu).position,
+      menuBottom: menuRect.bottom,
+      triggerTop: triggerRect.top,
+      expanded: trigger.getAttribute('aria-expanded'),
+    }
+  })
+  expect(launcherGeometry.position).toBe('fixed')
+  expect(launcherGeometry.expanded).toBe('true')
+  expect(launcherGeometry.menuBottom).toBeLessThanOrEqual(launcherGeometry.triggerTop)
+  await page.keyboard.press('Escape')
+  await expect(launcherMenu).toHaveCount(0)
+  await expect(launcherTrigger).toBeFocused()
+
+  // Settings keeps only zero-login surfaces and no upstream account/session-log feedback rows.
+  await launcherTrigger.click()
+  await launcherMenu.getByRole('menuitem', { name: 'Settings', exact: true }).click()
+  const launcherSettings = page.getByRole('dialog')
+  await expect(launcherSettings).toBeVisible({ timeout: 20_000 })
+  await expect(launcherSettings.getByRole('button', { name: 'Account', exact: true })).toHaveCount(0)
+  await expect(launcherSettings).not.toContainText('Upload session log')
+  await expect(launcherSettings).not.toContainText('Sign in to DeepSeek')
+  await launcherSettings.getByRole('button', { name: 'General', exact: true }).click()
+  await launcherSettings.getByRole('button', { name: 'English', exact: true }).click()
+  await page.getByRole('menuitem', { name: '中文' }).click()
+  await expect(page.getByText('本地备份', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  const zhLauncherTrigger = page.getByRole('button', { name: '更多菜单' })
+  await expect(zhLauncherTrigger).toBeVisible()
+  await zhLauncherTrigger.click()
+  await expect(launcherMenu.getByRole('menuitem')).toHaveCount(2)
+  await expect(launcherMenu.getByRole('menuitem', { name: '设置', exact: true })).toBeVisible()
+  const zhFeedbackItem = launcherMenu.getByRole('menuitem', { name: '意见反馈', exact: true })
+  await expect(zhFeedbackItem).toHaveAttribute('href', 'https://tally.so/r/LDXXYl?source=sidebar_menu')
+  await page.keyboard.press('Escape')
+  await expect(launcherMenu).toHaveCount(0)
+  await zhLauncherTrigger.click()
+  await launcherMenu.getByRole('menuitem', { name: '设置', exact: true }).click()
+  const zhLauncherSettings = page.getByRole('dialog')
+  await expect(zhLauncherSettings).toBeVisible({ timeout: 20_000 })
+  await zhLauncherSettings.getByRole('button', { name: '通用设置', exact: true }).click()
+  const zhLanguageButton = zhLauncherSettings.getByRole('button', { name: '中文', exact: true })
+  await expect(zhLanguageButton).toBeVisible({ timeout: 20_000 })
+  await zhLanguageButton.click()
+  await page.getByRole('menuitem', { name: 'English' }).click()
+  await expect(page.getByText('Local backup', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'More menu' })).toBeVisible()
+  expect(pageErrors).toEqual([])
+  await assertPyodideUntouched(page)
 })
 
 test('4. Settings write stores BYOK key in private IndexedDB and VFS credentials file contains only the sentinel', async () => {
-  await page.getByRole('button', { name: 'Account menu' }).click()
+  await page.getByRole('button', { name: 'More menu' }).click()
   await page.getByRole('menuitem', { name: 'Settings' }).click()
   await expect(page.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Models', exact: true }).click()
@@ -1857,7 +1932,7 @@ test('14. direct remote MCP uses Origin-bound vault refs, survives reload, and r
   try {
     await bootAutoWorkspace(mcpPage)
     // Configure BYOK first so the remote MCP setup must coexist with the persisted key.
-    await mcpPage.getByRole('button', { name: 'Account menu' }).click()
+    await mcpPage.getByRole('button', { name: 'More menu' }).click()
     await mcpPage.getByRole('menuitem', { name: 'Settings' }).click()
     await expect(mcpPage.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
     await mcpPage.getByRole('button', { name: 'Models', exact: true }).click()
@@ -1916,7 +1991,7 @@ test('14. direct remote MCP uses Origin-bound vault refs, survives reload, and r
     await expect(mcpPage.getByText(/Connected,\s*1\s+tools?/i)).toBeVisible({ timeout: 60_000 })
 
     // Rewriting the DeepSeek API key must keep the MCP namedRef intact.
-    await mcpPage.getByRole('button', { name: 'Account menu' }).click()
+    await mcpPage.getByRole('button', { name: 'More menu' }).click()
     await mcpPage.getByRole('menuitem', { name: 'Settings' }).click()
     await expect(mcpPage.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
     await mcpPage.getByRole('button', { name: 'Models', exact: true }).click()
@@ -1955,7 +2030,7 @@ test('14. direct remote MCP uses Origin-bound vault refs, survives reload, and r
     expect(await installGuide.getAttribute('href')).toBe('/#extension')
 
     // Switching dsh language live re-renders plugin copy, backup row and the visible banner.
-    await mcpPage.getByRole('button', { name: 'Account menu' }).click()
+    await mcpPage.getByRole('button', { name: 'More menu' }).click()
     await mcpPage.getByRole('menuitem', { name: 'Settings' }).click()
     await mcpPage.getByRole('button', { name: 'General', exact: true }).click()
     const mcpSettingsDialog = mcpPage.getByRole('dialog')
@@ -2105,7 +2180,7 @@ test('16. Settings Data management exports and restores a local full backup whil
       return files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/backup-e2e.txt')?.text ?? ''
     }, { timeout: 20_000 }).toContain('backup-payload-243')
 
-    await backupPage.getByRole('button', { name: 'Account menu' }).click()
+    await backupPage.getByRole('button', { name: 'More menu' }).click()
     await backupPage.getByRole('menuitem', { name: 'Settings' }).click()
     await expect(backupPage.getByRole('button', { name: 'Models', exact: true })).toBeVisible()
     await backupPage.getByRole('button', { name: 'Models', exact: true }).click()
@@ -2966,6 +3041,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
   const skillV2 = '---\nname: invoice-demo\ndescription: Demo invoice helper skill v2\n---\n# Invoice Demo v2\n\nSKILL_INVOICE_MARKER_V2\n'
   const helperV1 = 'print("helper-v1")\n'
   const templateV1 = 'Hello {{ name }}\n'
+  const largeV1 = 'L'.repeat(196 * 1024)
   const v2Script = 'print("v2")\n'
   let demoVersion: 1 | 2 = 1
   const corsHeaders = {
@@ -3022,7 +3098,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
       await jsonFulfill(route, 200, demoVersion === 1
         ? {
           owner: 'demo', repo: 'repo', ref: treeRef, dirPath: treePath,
-          files: ['SKILL.md', 'helper.py', 'templates/out.j2'], skippedFiles: ['preview.png'],
+          files: ['SKILL.md', 'helper.py', 'templates/out.j2', 'large.txt'], skippedFiles: ['preview.png'],
         }
         : {
           owner: 'demo', repo: 'repo', ref: treeRef, dirPath: treePath,
@@ -3061,6 +3137,10 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
       await route.fulfill({ status: 200, headers: textHeaders, body: templateV1 })
       return
     }
+    if (suffix === 'large.txt' && demoVersion === 1) {
+      await route.fulfill({ status: 200, headers: textHeaders, body: largeV1 })
+      return
+    }
     if (suffix === 'v2.py' && demoVersion === 2) {
       await route.fulfill({ status: 200, headers: textHeaders, body: v2Script })
       return
@@ -3097,8 +3177,8 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(launchDialog.locator('[data-miuagent-skill-launch="source-link"]'))
       .toHaveAttribute('href', 'https://github.com/demo/repo/tree/main/skills/invoice-demo')
     await expect(launchDialog.locator('[data-miuagent-skill-launch="skipped-notice"]'))
-      .toContainText('Skipped 1 non-text file(s): preview.png')
-    await expect(launchDialog.locator('[data-miuagent-skill-launch="files-summary"]')).toContainText('3 files')
+      .toContainText('Skipped 1 unsupported or oversized file(s): preview.png')
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="files-summary"]')).toContainText('4 files')
     await expect(launchDialog).toContainText('helper.py')
     await expect(launchDialog).toContainText('templates/out.j2')
     expect(treeCalls.length).toBeGreaterThanOrEqual(1)
@@ -3159,10 +3239,11 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect.poll(async () => {
       const files = await readSkillOpfs(skillPage)
       return files.map(file => file.path.replace('home/skills/invoice-demo/', '')).sort()
-    }, { timeout: 30_000 }).toEqual(['SKILL.md', 'helper.py', 'templates/out.j2'])
+    }, { timeout: 30_000 }).toEqual(['SKILL.md', 'helper.py', 'large.txt', 'templates/out.j2'])
     const persisted = await readSkillOpfs(skillPage)
     expect(persisted.find(file => file.path.endsWith('/SKILL.md'))?.text).toContain('SKILL_INVOICE_MARKER_V1')
     expect(persisted.find(file => file.path.endsWith('/helper.py'))?.text).toBe(helperV1)
+    expect(persisted.find(file => file.path.endsWith('/large.txt'))?.text).toBe(largeV1)
     expect(persisted.find(file => file.path.endsWith('/templates/out.j2'))?.text).toBe(templateV1)
 
     await composer.fill('')
@@ -3204,6 +3285,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     expect(overwritten.find(file => file.path.endsWith('/SKILL.md'))?.text).toContain('SKILL_INVOICE_MARKER_V2')
     expect(overwritten.find(file => file.path.endsWith('/v2.py'))?.text).toBe(v2Script)
     expect(overwritten.some(file => file.path.endsWith('/helper.py'))).toBe(false)
+    expect(overwritten.some(file => file.path.endsWith('/large.txt'))).toBe(false)
     expect(overwritten.some(file => file.path.includes('/templates/'))).toBe(false)
 
     // 6. 404 and network failure render the bilingual-safe error card with a

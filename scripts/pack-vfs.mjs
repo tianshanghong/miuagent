@@ -162,7 +162,14 @@ function configOf(row) {
 const composed = composeEntries(allPatches)
 const overrides = [
   ['session-persistence-jsonl', (config) => ({ id: 'session-persistence-jsonl', config: { ...config, compression: 'none' } })],
-  ['session-log-deepseek', (config) => ({ id: 'session-log-deepseek', config: { ...config, enabled: false } })],
+  ['deepseek-account', () => ({ id: 'deepseek-account', disabled: true })],
+  ['ui-settings-account', () => ({ id: 'ui-settings-account', disabled: true })],
+  ['ui-account-notifications', () => ({ id: 'ui-account-notifications', disabled: true })],
+  ['session-log-deepseek', () => ({ id: 'session-log-deepseek', disabled: true })],
+  ['ui-settings-session-log', () => ({ id: 'ui-settings-session-log', disabled: true })],
+  ['ui-message-feedback', () => ({ id: 'ui-message-feedback', disabled: true })],
+  ['message-feedback', () => ({ id: 'message-feedback', disabled: true })],
+  ['command-feedback', () => ({ id: 'command-feedback', disabled: true })],
   ['session-telemetry-otel', () => ({ id: 'session-telemetry-otel', disabled: true })],
   ['llm-deepseek-account', () => ({ id: 'llm-deepseek-account', disabled: true })],
   ['web', (config) => ({

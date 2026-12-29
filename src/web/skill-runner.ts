@@ -13,6 +13,7 @@ import {
   GITHUB_REPO_PATTERN,
   SKILL_MAX_FILES,
   SKILL_MAX_TOTAL_BYTES,
+  SKILL_MD_MAX_BYTES,
   SKILL_TREE_PATH,
   decodeUtf8TextStrict,
   encodeGitHubRepoPath,
@@ -463,7 +464,7 @@ export async function fetchGitHubSkillBundle(
       throw new SkillRunnerError('rate_limit', 'GitHub rate limit fallback could not fetch SKILL.md')
     }
     const bytes = new Uint8Array(await response.arrayBuffer())
-    if (bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
+    if (bytes.byteLength > SKILL_MD_MAX_BYTES) {
       throw new SkillRunnerError('rate_limit', 'Fallback SKILL.md exceeds the size limit')
     }
     const content = decodeUtf8TextStrict(bytes)
@@ -547,8 +548,8 @@ export async function fetchGitHubSkillBundle(
       continue
     }
     const bytes = new Uint8Array(await response.arrayBuffer())
-    if (relPath === 'SKILL.md' && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
-      throw new SkillRunnerError('limit_exceeded', 'SKILL.md exceeds the total size limit')
+    if (relPath === 'SKILL.md' && bytes.byteLength > SKILL_MD_MAX_BYTES) {
+      throw new SkillRunnerError('limit_exceeded', 'SKILL.md exceeds the size limit')
     }
     if (relPath !== 'SKILL.md' && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
       skipped.push(relPath)
@@ -894,8 +895,8 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
   if (bundle.skippedFiles.length > 0) {
     const names = bundle.skippedFiles.join(', ')
     const skippedText = locale === 'zh'
-      ? `已跳过 ${String(bundle.skippedFiles.length)} 个非文本文件：${names}`
-      : `Skipped ${String(bundle.skippedFiles.length)} non-text file(s): ${names}`
+      ? `已跳过 ${String(bundle.skippedFiles.length)} 个不支持或超限文件：${names}`
+      : `Skipped ${String(bundle.skippedFiles.length)} unsupported or oversized file(s): ${names}`
     notices.appendChild(createElement(doc, 'p', {
       class: 'dsh-skill-launch-notice', 'data-miuagent-skill-launch': 'skipped-notice',
     }, skippedText))

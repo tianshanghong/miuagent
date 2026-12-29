@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { extractClientIp, maskIpPrefix, normalizeIp } from '../src/gateway/client-ip.ts'
 import { MemoryQuotaStore } from '../src/gateway/quota-store.ts'
 import { solvePow, verifyPow } from '../src/shared/pow.ts'
+import { SKILL_MAX_FILES, SKILL_MAX_TOTAL_BYTES, SKILL_MD_MAX_BYTES } from '../src/shared/skill-validation.ts'
 import {
   BYOK_MAX_BODY_BYTES, FREE_ASR_MAX_BODY_BYTES, FREE_MAX_BODY_BYTES,
   HEADER_DAILY_BUDGET_EXHAUSTED, HEADER_PROXY_MODE, HEADER_QUOTA_REMAINING,
@@ -1443,7 +1444,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
     { name: 'templates', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=trunk' },
     { name: 'SKILL.md', type: 'file', size: 20, url: firstEntryUrl, download_url: 'https://evil.example/SKILL.md' },
     { name: 'preview.png', type: 'file', size: 1024, url: 'https://api.github.com/x?ref=trunk' },
-    { name: 'oversized.txt', type: 'file', size: 70_000, url: 'https://api.github.com/x?ref=trunk' },
+    { name: 'oversized.txt', type: 'file', size: 600_000, url: 'https://api.github.com/x?ref=trunk' },
     { name: '.hidden', type: 'file', size: 3, url: 'https://api.github.com/x?ref=trunk' },
     { name: '.git', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=trunk' },
     { name: 'node_modules', type: 'dir', size: 0, url: 'https://api.github.com/x?ref=trunk' },
@@ -1638,20 +1639,51 @@ describe('GET /_skill/tree skill discovery plane', () => {
     expect(notArray.status).toBe(422)
     expect((await notArray.json() as { error: { code: string } }).error.code).toBe('invalid_skill')
 
-    let elevenCalls = 0
-    const elevenFiles = makeApp({}, {
+    let twentyOneCalls = 0
+    const twentyOneFiles = makeApp({}, {
       fetchImpl: async () => {
-        elevenCalls += 1
+        twentyOneCalls += 1
         return json([
           { name: 'SKILL.md', type: 'file', size: 3 },
-          ...Array.from({ length: 10 }, (_, index) => ({ name: `f${index}.txt`, type: 'file', size: 2 })),
+          ...Array.from({ length: SKILL_MAX_FILES }, (_, index) => ({ name: `f${index}.txt`, type: 'file', size: 2 })),
         ])
       },
     })
-    const tooMany = await elevenFiles.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    const tooMany = await twentyOneFiles.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
     expect(tooMany.status).toBe(422)
     expect((await tooMany.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
-    expect(elevenCalls).toBe(1)
+    expect(twentyOneCalls).toBe(1)
+
+    const twentyFiles = makeApp({}, {
+      fetchImpl: async () => json([
+        { name: 'SKILL.md', type: 'file', size: 3 },
+        ...Array.from({ length: SKILL_MAX_FILES - 1 }, (_, index) => ({ name: `f${index}.txt`, type: 'file', size: 2 })),
+      ]),
+    })
+    const atLimit = await twentyFiles.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(atLimit.status).toBe(200)
+    expect((await atLimit.json() as { files: string[] }).files).toHaveLength(SKILL_MAX_FILES)
+
+    let rootBytesCalls = 0
+    const rootBytes = makeApp({}, {
+      fetchImpl: async (input) => {
+        rootBytesCalls += 1
+        const url = requestUrl(input)
+        if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+          return json([
+            { name: 'SKILL.md', type: 'file', size: 100 },
+            { name: 'a.txt', type: 'file', size: 300_000 },
+            { name: 'b.txt', type: 'file', size: 300_000 },
+            { name: 'templates', type: 'dir', size: 0 },
+          ])
+        }
+        throw new Error(`unexpected child request ${url}`)
+      },
+    })
+    const tooManyBytes = await rootBytes.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(tooManyBytes.status).toBe(422)
+    expect((await tooManyBytes.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+    expect(rootBytesCalls).toBe(1)
 
     const manyDirUrls: string[] = []
     const manyDirs = makeApp({}, {
@@ -1677,15 +1709,126 @@ describe('GET /_skill/tree skill discovery plane', () => {
       fetchImpl: async () => {
         oversizedRootCalls += 1
         return json([
-          { name: 'SKILL.md', type: 'file', size: 70_000 },
+          { name: 'SKILL.md', type: 'file', size: SKILL_MD_MAX_BYTES + 1 },
           { name: 'templates', type: 'dir', size: 0 },
         ])
       },
     })
     const oversizedSkill = await oversizedRoot.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
     expect(oversizedSkill.status).toBe(422)
-    expect((await oversizedSkill.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+    const oversizedSkillBody = await oversizedSkill.json() as { error: { code: string; message: string } }
+    expect(oversizedSkillBody.error.code).toBe('limit_exceeded')
+    expect(oversizedSkillBody.error.message).toBe('SKILL.md exceeds 65536 bytes')
     expect(oversizedRootCalls).toBe(1)
+
+    const skillBoundary = makeApp({}, {
+      fetchImpl: async (input) => {
+        const url = requestUrl(input)
+        if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+          return json([
+            { name: 'SKILL.md', type: 'file', size: SKILL_MD_MAX_BYTES },
+            { name: 'templates', type: 'dir', size: 0 },
+          ])
+        }
+        return json([{ name: 'out.j2', type: 'file', size: 12 }])
+      },
+    })
+    const boundaryResponse = await skillBoundary.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(boundaryResponse.status).toBe(200)
+    expect(await boundaryResponse.json()).toMatchObject({ files: ['SKILL.md', 'templates/out.j2'] })
+  })
+
+  it('skips non-SKILL binary and >512KiB single files, accumulates knownBytes, and fails after root/child limits', async () => {
+    const skippedCalls: string[] = []
+    const skippedFetch: typeof fetch = async (input) => {
+      const url = requestUrl(input)
+      skippedCalls.push(url)
+      if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 100 },
+          { name: 'preview.png', type: 'file', size: 50 },
+          { name: 'huge.txt', type: 'file', size: SKILL_MAX_TOTAL_BYTES + 1 },
+          { name: 'sub', type: 'dir', size: 0 },
+        ])
+      }
+      if (url === 'https://api.github.com/repos/octo/repo/contents/sub?ref=HEAD') {
+        return json([
+          { name: 'a.txt', type: 'file', size: 200_000 },
+          { name: 'b.txt', type: 'file', size: 200_000 },
+          { name: 'diagram.pdf', type: 'file', size: 10 },
+        ])
+      }
+      throw new Error(`unexpected upstream URL ${url}`)
+    }
+    const skipped = makeApp({}, { fetchImpl: skippedFetch })
+    const skippedResponse = await skipped.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(skippedResponse.status).toBe(200)
+    expect(await skippedResponse.json()).toMatchObject({
+      files: ['SKILL.md', 'sub/a.txt', 'sub/b.txt'],
+      skippedFiles: ['preview.png', 'huge.txt', 'sub/diagram.pdf'],
+    })
+    expect(skippedCalls).toHaveLength(2)
+
+    const childBytesFetch: typeof fetch = async (input) => {
+      const url = requestUrl(input)
+      if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 100 },
+          { name: 'sub', type: 'dir', size: 0 },
+        ])
+      }
+      if (url === 'https://api.github.com/repos/octo/repo/contents/sub?ref=HEAD') {
+        return json([
+          { name: 'a.txt', type: 'file', size: 300_000 },
+          { name: 'b.txt', type: 'file', size: 300_000 },
+        ])
+      }
+      throw new Error(`unexpected upstream URL ${url}`)
+    }
+    const childBytes = makeApp({}, { fetchImpl: childBytesFetch })
+    const childBytesResponse = await childBytes.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(childBytesResponse.status).toBe(422)
+    expect((await childBytesResponse.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+
+    const childSkillFetch: typeof fetch = async (input) => {
+      const url = requestUrl(input)
+      if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 100 },
+          { name: 'sub', type: 'dir', size: 0 },
+        ])
+      }
+      if (url === 'https://api.github.com/repos/octo/repo/contents/sub?ref=HEAD') {
+        return json([{ name: 'SKILL.md', type: 'file', size: SKILL_MD_MAX_BYTES + 1 }])
+      }
+      throw new Error(`unexpected upstream URL ${url}`)
+    }
+    const childSkill = makeApp({}, { fetchImpl: childSkillFetch })
+    const childSkillResponse = await childSkill.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(childSkillResponse.status).toBe(422)
+    expect((await childSkillResponse.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+
+    let childCallsAfterLimit = 0
+    const childCountFetch: typeof fetch = async (input) => {
+      childCallsAfterLimit += 1
+      const url = requestUrl(input)
+      if (url === 'https://api.github.com/repos/octo/repo/contents/') {
+        return json([
+          { name: 'SKILL.md', type: 'file', size: 100 },
+          { name: 'sub', type: 'dir', size: 0 },
+          ...Array.from({ length: SKILL_MAX_FILES - 1 }, (_, index) => ({ name: `f${index}.txt`, type: 'file', size: 2 })),
+        ])
+      }
+      if (url === 'https://api.github.com/repos/octo/repo/contents/sub?ref=HEAD') {
+        return json([{ name: 'overflow.txt', type: 'file', size: 2 }])
+      }
+      throw new Error(`unexpected upstream URL ${url}`)
+    }
+    const childCount = makeApp({}, { fetchImpl: childCountFetch })
+    const childCountResponse = await childCount.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(childCountResponse.status).toBe(422)
+    expect((await childCountResponse.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+    expect(childCallsAfterLimit).toBe(2)
   })
 
   it('maps GitHub 403 remaining=0 and 429 to 429 rate_limit, and enforces per-IP skillTreeRpm', async () => {
@@ -1757,7 +1900,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
     expect(await second.json()).toEqual(envelope.payload)
     expect(upstreamUrls).toHaveLength(1)
     expect(cache.matchCalls[0]).toBe(cache.matchCalls[1])
-    expect(cache.matchCalls[0]).toBe('http://localhost/__cache/skill-tree/v1?owner=octo&repo=repo')
+    expect(cache.matchCalls[0]).toBe('http://localhost/__cache/skill-tree/v2?owner=octo&repo=repo')
     expect(cache.matchCalls[0]).not.toContain('foo=bar')
     expect(cache.putCalls).toHaveLength(1)
   })
@@ -1980,7 +2123,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
       expect(assetCalls).toBe(0)
       expect(upstreamCalls).toBe(1)
       expect(cacheStore.size).toBe(1)
-      expect([...cacheStore.keys()][0]).toBe('https://miuagent.com/__cache/skill-tree/v1?owner=octo&repo=repo')
+      expect([...cacheStore.keys()][0]).toBe('https://miuagent.com/__cache/skill-tree/v2?owner=octo&repo=repo')
       const cached = await handleCloudflareRequest(request(), env)
       expect(cached.status).toBe(200)
       expect(await cached.json()).toMatchObject({ files: ['SKILL.md'] })

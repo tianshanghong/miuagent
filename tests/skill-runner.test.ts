@@ -5,11 +5,11 @@ import { join, resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { HTML_CSP, WORKER_CSP } from '../src/gateway/app.ts'
-import { buildEarlyAccessUrl, EARLY_ACCESS_FORM_BASE_URLS } from '../src/shared/early-access.ts'
+import { buildEarlyAccessUrl, buildFeedbackUrl, EARLY_ACCESS_FORM_BASE_URLS, FEEDBACK_FORM_BASE_URLS, isSafeFeedbackUrl } from '../src/shared/early-access.ts'
 import {
   GITHUB_OWNER_PATTERN, GITHUB_REF_PATTERN, GITHUB_REPO_PATTERN,
   SKILL_BINARY_EXTS, SKILL_MAX_DEPTH, SKILL_MAX_FILES, SKILL_MAX_SUBREQUESTS, SKILL_MAX_TOTAL_BYTES,
-  SKILL_MAX_TREE_SUBREQUESTS, SKILL_TREE_PATH,
+  SKILL_MAX_TREE_SUBREQUESTS, SKILL_MD_MAX_BYTES, SKILL_TREE_PATH,
   decodeUtf8TextStrict, encodeGitHubRepoPath, isValidSkillName, validateGitHubTreeQuery,
   validateSkillInstallPayload, validateSkillRelativePath,
   type SkillFilePayload,
@@ -295,7 +295,7 @@ describe('V2.9 gateway, CSP and early-access constants', () => {
     expect(pyodideSandbox).toContain("connect-src blob:")
   })
 
-  it('builds the four official bilingual early-access URLs and keeps Tally URLs out of client.js', () => {
+  it('builds the four official bilingual early-access URLs and feedback URLs while keeping Tally literals out of client and index', () => {
     expect(EARLY_ACCESS_FORM_BASE_URLS).toEqual({
       en: 'https://tally.so/r/zEeaJg',
       zh: 'https://tally.so/r/M159dl',
@@ -305,10 +305,34 @@ describe('V2.9 gateway, CSP and early-access constants', () => {
     expect(buildEarlyAccessUrl('cloud_sandbox', 'en')).toBe('https://tally.so/r/zEeaJg?interest=cloud_sandbox')
     expect(buildEarlyAccessUrl('cloud_sandbox', 'zh')).toBe('https://tally.so/r/M159dl?interest=cloud_sandbox')
     expect(buildEarlyAccessUrl('cloud_sandbox')).toBe('https://tally.so/r/zEeaJg?interest=cloud_sandbox')
+    expect(FEEDBACK_FORM_BASE_URLS).toEqual({
+      en: 'https://tally.so/r/kb55Wo',
+      zh: 'https://tally.so/r/LDXXYl',
+    })
+    expect(buildFeedbackUrl('sidebar_menu', 'en')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(buildFeedbackUrl('sidebar_menu', 'zh')).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu')
+    expect(buildFeedbackUrl('sidebar_menu')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(buildFeedbackUrl('unsupported' as 'sidebar_menu', 'en')).toBe('')
+    expect(isSafeFeedbackUrl('https://tally.so/r/kb55Wo?source=sidebar_menu')).toBe(true)
+    expect(isSafeFeedbackUrl('https://tally.so/r/LDXXYl?source=sidebar_menu')).toBe(true)
+    for (const unsafe of [
+      'http://tally.so/r/kb55Wo', 'javascript:alert(1)', 'https://evil.example/r/kb55Wo',
+      'https://tally.so/r/other', 'https://user:pass@tally.so/r/kb55Wo', '',
+    ]) {
+      expect(isSafeFeedbackUrl(unsafe), unsafe).toBe(false)
+    }
     const clientSource = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
-    expect(clientSource).not.toContain('tally.so')
-    expect(clientSource).not.toContain('zEeaJg')
-    expect(clientSource).not.toContain('M159dl')
+    const pluginIndex = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'index.js'), 'utf8')
+    for (const forbidden of ['tally.so', 'kb55Wo', 'LDXXYl', 'zEeaJg', 'M159dl', 'feedbackUi']) {
+      expect(clientSource, `client.js must not contain ${forbidden}`).not.toContain(forbidden)
+      expect(pluginIndex, `index.js must not contain ${forbidden}`).not.toContain(forbidden)
+    }
+    expect(clientSource).toContain('feedbackUrl')
+    expect(clientSource).toContain('/^https:\\/\\//i')
+    const mainSource = readFileSync(resolve(process.cwd(), 'src', 'web', 'main.ts'), 'utf8')
+    expect(mainSource).toContain('feedbackUrl:')
+    expect(mainSource).toContain('isSafeFeedbackUrl')
+    expect(mainSource).toContain("source !== 'sidebar_menu'")
   })
 })
 
@@ -336,8 +360,9 @@ describe('shared skill validation invariants', () => {
     expect(validateSkillRelativePath('node_modules/a.js')).toBeNull()
     expect(validateSkillRelativePath('dist/a.js')).toBeNull()
     expect(validateSkillRelativePath('a\u0001b.txt')).toBeNull()
-    expect(SKILL_MAX_FILES).toBe(10)
-    expect(SKILL_MAX_TOTAL_BYTES).toBe(65_536)
+    expect(SKILL_MAX_FILES).toBe(20)
+    expect(SKILL_MD_MAX_BYTES).toBe(65_536)
+    expect(SKILL_MAX_TOTAL_BYTES).toBe(524_288)
     expect(SKILL_MAX_DEPTH).toBe(3)
     expect(SKILL_MAX_SUBREQUESTS).toBe(20)
     expect(SKILL_MAX_TREE_SUBREQUESTS).toBe(10)
@@ -394,12 +419,24 @@ describe('shared skill validation invariants', () => {
       .toMatchObject({ ok: false, code: 'invalid_path' })
     expect(validateSkillInstallPayload('demo', [{ path: 'SKILL.md', content: 'a\0b' }]))
       .toMatchObject({ ok: false, code: 'invalid_content' })
-    expect(validateSkillInstallPayload('demo', Array.from({ length: 11 }, (_, index) => ({
+    expect(validateSkillInstallPayload('demo', Array.from({ length: 20 }, (_, index) => ({
+      path: index === 0 ? 'SKILL.md' : `f${index}.txt`, content: 'x',
+    })))).toMatchObject({ ok: true })
+    expect(validateSkillInstallPayload('demo', Array.from({ length: 21 }, (_, index) => ({
       path: index === 0 ? 'SKILL.md' : `f${index}.txt`, content: 'x',
     })))).toMatchObject({ ok: false, code: 'too_many_files' })
     expect(validateSkillInstallPayload('demo', [
-      { path: 'SKILL.md', content: 'x' }, { path: 'big.txt', content: 'a'.repeat(65_536) },
+      { path: 'SKILL.md', content: 'a'.repeat(SKILL_MD_MAX_BYTES) },
+    ])).toMatchObject({ ok: true })
+    expect(validateSkillInstallPayload('demo', [
+      { path: 'SKILL.md', content: 'a'.repeat(SKILL_MD_MAX_BYTES + 1) },
+    ])).toEqual({ ok: false, code: 'too_large', message: 'SKILL.md exceeds 65536 bytes' })
+    expect(validateSkillInstallPayload('demo', [
+      { path: 'SKILL.md', content: 'x' }, { path: 'big.txt', content: 'a'.repeat(SKILL_MAX_TOTAL_BYTES) },
     ])).toMatchObject({ ok: false, code: 'too_large' })
+    expect(validateSkillInstallPayload('demo', [
+      { path: 'SKILL.md', content: 'x' }, { path: 'medium.txt', content: 'a'.repeat(200_000) },
+    ])).toMatchObject({ ok: true })
   })
 })
 
@@ -605,6 +642,16 @@ describe('fetchGitHubSkillBundle', () => {
     }
     const { fetch } = mockFetch(() => response(403, { error: { code: 'forbidden' } }))
     await expect(fetchGitHubSkillBundle('octo/repo', { fetch })).rejects.toMatchObject({ code: 'http_error' })
+
+    const oversizedFallback = mockFetch((url) => {
+      if (url === treeUrl('owner=octo&repo=repo')) return response(429, { error: { code: 'rate_limit' } })
+      if (url === 'https://raw.githubusercontent.com/octo/repo/HEAD/SKILL.md') {
+        return response(200, new Uint8Array(SKILL_MD_MAX_BYTES + 1).fill(0x61))
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    await expect(fetchGitHubSkillBundle('octo/repo', { fetch: oversizedFallback.fetch }))
+      .rejects.toMatchObject({ code: 'rate_limit' })
   })
 
   it('maps 404, 400, 422, 5xx, invalid JSON and network failures to SkillRunnerError codes', async () => {
@@ -642,7 +689,7 @@ describe('fetchGitHubSkillBundle', () => {
       { name: 'hidden path', payload: { ...base, files: ['SKILL.md', '.secret'] }, code: 'invalid_skill' },
       {
         name: 'too many files',
-        payload: { ...base, files: ['SKILL.md', ...Array.from({ length: 10 }, (_, index) => `f${index}.txt`)] },
+        payload: { ...base, files: ['SKILL.md', ...Array.from({ length: 20 }, (_, index) => `f${index}.txt`)] },
         code: 'limit_exceeded',
       },
       { name: 'non-array skipped', payload: { ...base, skippedFiles: 'preview.png' }, code: 'invalid_skill' },
@@ -682,17 +729,47 @@ describe('fetchGitHubSkillBundle', () => {
       .rejects.toMatchObject({ code: 'invalid_skill' })
 
     const skillMd = `---\nname: demo\ndescription: d\n---\n${'a'.repeat(30_000)}`
-    const big = 'b'.repeat(40_000)
+    const bigPart = 'b'.repeat(300_000)
     const tooLarge = mockFetch((url) => {
       if (url.startsWith('/_skill/tree')) {
-        return response(200, { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md', 'big.txt'], skippedFiles: [] })
+        return response(200, {
+          owner: 'octo', repo: 'repo', ref: 'main', dirPath: '',
+          files: ['SKILL.md', 'big1.txt', 'big2.txt'], skippedFiles: [],
+        })
       }
       if (url.endsWith('/SKILL.md')) return response(200, skillMd)
-      if (url.endsWith('/big.txt')) return response(200, big)
+      if (url.endsWith('/big1.txt') || url.endsWith('/big2.txt')) return response(200, bigPart)
       throw new Error(`unexpected fetch ${url}`)
     })
     await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: tooLarge.fetch }))
       .rejects.toMatchObject({ code: 'limit_exceeded' })
+
+    const skippedHuge = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, {
+          owner: 'octo', repo: 'repo', ref: 'main', dirPath: '',
+          files: ['SKILL.md', 'huge.txt', 'medium.txt'], skippedFiles: ['preview.png'],
+        })
+      }
+      if (url.endsWith('/SKILL.md')) return response(200, ENTRY_SKILL_MD)
+      if (url.endsWith('/huge.txt')) return response(200, new Uint8Array(SKILL_MAX_TOTAL_BYTES + 1).fill(0x61))
+      if (url.endsWith('/medium.txt')) return response(200, 'c'.repeat(196 * 1024))
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    const skippedBundle = await fetchGitHubSkillBundle('octo/repo/main', { fetch: skippedHuge.fetch })
+    expect(skippedBundle.files.map(file => file.path)).toEqual(['SKILL.md', 'medium.txt'])
+    expect(skippedBundle.files.find(file => file.path === 'medium.txt')?.bytes).toBe(196 * 1024)
+    expect(skippedBundle.skippedFiles).toEqual(['preview.png', 'huge.txt'])
+    expect(skippedBundle.totalBytes).toBe(ENTRY_SKILL_MD.length + 196 * 1024)
+
+    const oversizedSkillBoundary = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, { owner: 'octo', repo: 'repo', ref: 'main', dirPath: '', files: ['SKILL.md'], skippedFiles: [] })
+      }
+      return response(200, new Uint8Array(SKILL_MD_MAX_BYTES).fill(0x61))
+    })
+    await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: oversizedSkillBoundary.fetch }))
+      .rejects.toMatchObject({ code: 'invalid_skill' })
 
     const invalidUtf8 = mockFetch((url) => {
       if (url.startsWith('/_skill/tree')) {
@@ -796,7 +873,7 @@ describe('mountSkillLaunchModal', () => {
     expect(sourceLink.textContent).toBe('GitHub · demo/repo@main')
     expect(findOneByLaunch(backdrop, 'third-party-notice').textContent).toContain('Third-party code reminder')
     expect(findOneByLaunch(backdrop, 'local-mount-notice').textContent).toContain('/dsh/local')
-    expect(findOneByLaunch(backdrop, 'skipped-notice').textContent).toContain('Skipped 1 non-text file(s): preview.png')
+    expect(findOneByLaunch(backdrop, 'skipped-notice').textContent).toContain('Skipped 1 unsupported or oversized file(s): preview.png')
     expect(findOneByLaunch(backdrop, 'files-summary').textContent).toContain('2 files')
     const pre = findOneByLaunch(backdrop, 'source-pre')
     expect(pre.tagName).toBe('PRE')
@@ -822,7 +899,7 @@ describe('mountSkillLaunchModal', () => {
     // Live switch to Chinese updates prompt copy and the early-access link.
     harness.setLocale('zh')
     expect(findOneByLaunch(backdrop, 'third-party-notice').textContent).toContain('第三方代码提醒')
-    expect(findOneByLaunch(backdrop, 'skipped-notice').textContent).toContain('已跳过 1 个非文本文件')
+    expect(findOneByLaunch(backdrop, 'skipped-notice').textContent).toContain('已跳过 1 个不支持或超限文件')
     expect(findOneByLaunch(backdrop, 'footer-guide').textContent).toBe('本地运行 · 每日免费额度 · 私密 Key 隔离')
     expect(findOneByLaunch(backdrop, 'cloud-sandbox-link').getAttribute('href'))
       .toBe('https://tally.so/r/M159dl?interest=cloud_sandbox')

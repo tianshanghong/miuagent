@@ -19,6 +19,7 @@ import {
   SKILL_MAX_DEPTH,
   SKILL_MAX_FILES,
   SKILL_MAX_TOTAL_BYTES,
+  SKILL_MD_MAX_BYTES,
   SKILL_MAX_TREE_SUBREQUESTS,
   SKILL_TREE_PATH,
   encodeGitHubRepoPath,
@@ -954,7 +955,7 @@ function skillTreeCacheKey(
   params.set('repo', repo)
   if (ref !== undefined) params.set('ref', ref)
   if (dirPath !== '') params.set('path', dirPath)
-  return `${origin}/__cache/skill-tree/v1?${params.toString()}`
+  return `${origin}/__cache/skill-tree/v2?${params.toString()}`
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -1034,6 +1035,7 @@ function inspectGitHubTreeListing(
   relDir: string,
   files: string[],
   skipped: Set<string>,
+  budget: { knownBytes: number },
 ): string[] {
   const dirs: string[] = []
   for (const raw of entries) {
@@ -1059,10 +1061,19 @@ function inspectGitHubTreeListing(
       if (lower.endsWith(ext)) { binary = true; break }
     }
     const size = typeof entry.size === 'number' && Number.isFinite(entry.size) ? entry.size : undefined
-    if (binary || (size !== undefined && size > SKILL_MAX_TOTAL_BYTES)) {
+    const isSkillMd = name === 'SKILL.md'
+    if (isSkillMd && size !== undefined && size > SKILL_MD_MAX_BYTES) {
+      throw new SkillTreeLimitExceededError(`SKILL.md exceeds ${String(SKILL_MD_MAX_BYTES)} bytes`)
+    }
+    if (binary && !isSkillMd) {
       skipped.add(relPath)
       continue
     }
+    if (size !== undefined && size > SKILL_MAX_TOTAL_BYTES) {
+      skipped.add(relPath)
+      continue
+    }
+    if (size !== undefined) budget.knownBytes += size
     files.push(relPath)
   }
   return dirs
@@ -1473,17 +1484,29 @@ export function createGatewayApp(config: GatewayConfig): Hono {
     if (!hasRootSkill) {
       return errorResponse(422, 'invalid_request_error', 'The skill root is missing SKILL.md', {}, 'invalid_skill')
     }
-    if (typeof rootSkillSize === 'number' && Number.isFinite(rootSkillSize) && rootSkillSize > SKILL_MAX_TOTAL_BYTES) {
-      return errorResponse(422, 'invalid_request_error', 'SKILL.md exceeds the total size limit', {}, 'limit_exceeded')
+    if (typeof rootSkillSize === 'number' && Number.isFinite(rootSkillSize) && rootSkillSize > SKILL_MD_MAX_BYTES) {
+      return errorResponse(422, 'invalid_request_error', `SKILL.md exceeds ${String(SKILL_MD_MAX_BYTES)} bytes`, {}, 'limit_exceeded')
     }
 
     const resolvedRef = ref ?? extractGitHubTreeRef(rootEntries) ?? 'HEAD'
     const rootEtag = rootResponse.headers.get('etag') ?? undefined
     const skippedSet = new Set<string>()
     const files: string[] = []
-    const rootDirs = inspectGitHubTreeListing(rootEntries, '', files, skippedSet)
+    const budget = { knownBytes: 0 }
+    let rootDirs: string[]
+    try {
+      rootDirs = inspectGitHubTreeListing(rootEntries, '', files, skippedSet, budget)
+    } catch (error) {
+      if (error instanceof SkillTreeLimitExceededError) {
+        return errorResponse(422, 'invalid_request_error', error.message, {}, 'limit_exceeded')
+      }
+      return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+    }
     if (files.length > SKILL_MAX_FILES) {
       return errorResponse(422, 'invalid_request_error', 'Skill exceeds the file limit', {}, 'limit_exceeded')
+    }
+    if (budget.knownBytes > SKILL_MAX_TOTAL_BYTES) {
+      return errorResponse(422, 'invalid_request_error', 'Skill exceeds the total byte limit', {}, 'limit_exceeded')
     }
     const queue = [...rootDirs]
     let cursor = 0
@@ -1511,9 +1534,20 @@ export function createGatewayApp(config: GatewayConfig): Hono {
       if (!Array.isArray(listing)) {
         return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not a directory listing', {}, 'invalid_skill')
       }
-      const childDirs = inspectGitHubTreeListing(listing, relDir, files, skippedSet)
+      let childDirs: string[]
+      try {
+        childDirs = inspectGitHubTreeListing(listing, relDir, files, skippedSet, budget)
+      } catch (error) {
+        if (error instanceof SkillTreeLimitExceededError) {
+          return errorResponse(422, 'invalid_request_error', error.message, {}, 'limit_exceeded')
+        }
+        return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+      }
       if (files.length > SKILL_MAX_FILES) {
         return errorResponse(422, 'invalid_request_error', 'Skill exceeds the file limit', {}, 'limit_exceeded')
+      }
+      if (budget.knownBytes > SKILL_MAX_TOTAL_BYTES) {
+        return errorResponse(422, 'invalid_request_error', 'Skill exceeds the total byte limit', {}, 'limit_exceeded')
       }
       queue.push(...childDirs)
     }

@@ -12,7 +12,7 @@ import {
   formatQuotaExhaustedEarlyAccessLabel, normalizeUiLocale,
   type LocalMountDiskAction, type UiLocale,
 } from '../src/web/i18n.ts'
-import { buildEarlyAccessUrl } from '../src/shared/early-access.ts'
+import { buildEarlyAccessUrl, buildFeedbackUrl, FEEDBACK_FORM_BASE_URLS, isSafeFeedbackUrl } from '../src/shared/early-access.ts'
 
 type Child = unknown
 interface VNode {
@@ -156,6 +156,41 @@ describe('host shell bilingual i18n', () => {
   })
 })
 
+describe('feedback and early-access URL helpers', () => {
+  it('builds locale-specific official feedback URLs and rejects unsafe or unsupported values', () => {
+    expect(FEEDBACK_FORM_BASE_URLS).toEqual({
+      en: 'https://tally.so/r/kb55Wo',
+      zh: 'https://tally.so/r/LDXXYl',
+    })
+    expect(buildFeedbackUrl('sidebar_menu', 'en')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(buildFeedbackUrl('sidebar_menu', 'zh')).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu')
+    expect(buildFeedbackUrl('sidebar_menu')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(buildFeedbackUrl('other' as 'sidebar_menu', 'en')).toBe('')
+    for (const url of [
+      'https://tally.so/r/kb55Wo?source=sidebar_menu',
+      'https://tally.so/r/LDXXYl?source=sidebar_menu',
+    ]) {
+      expect(isSafeFeedbackUrl(url), url).toBe(true)
+    }
+    for (const url of [
+      '',
+      'http://tally.so/r/kb55Wo?source=sidebar_menu',
+      'javascript:alert(1)',
+      'data:text/html,hi',
+      'https://evil.example/r/kb55Wo',
+      'https://tally.so.evil.example/r/kb55Wo',
+      'https://user:pass@tally.so/r/kb55Wo',
+      'https://tally.so/r/other',
+      'https://tally.so/r/kb55Wo#frag',
+      'not a url',
+      42,
+      `https://tally.so/r/kb55Wo?source=${'a'.repeat(600)}`,
+    ]) {
+      expect(isSafeFeedbackUrl(url), String(url)).toBe(false)
+    }
+  })
+})
+
 describe('miuagent-branding local client plugin', () => {
   it('registers the Warm Editorial Paper tokens, 5 public slots, brand DOM and style cleanup', () => {
     const manifest = JSON.parse(readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'package.json'), 'utf8')) as { dsh?: { client?: { inject?: string[] } } }
@@ -163,6 +198,11 @@ describe('miuagent-branding local client plugin', () => {
     expect(manifest.dsh?.client?.inject).toContain('@deepseek-ai/dsh-client-ui-workspace')
     const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
     expect(source).not.toMatch(/^\s*(?:import|export)\s/mu)
+    const pluginIndexSource = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'index.js'), 'utf8')
+    for (const forbidden of ['tally.so', 'kb55Wo', 'LDXXYl', 'zEeaJg', 'M159dl', 'feedbackUi']) {
+      expect(source, `client.js must not contain ${forbidden}`).not.toContain(forbidden)
+      expect(pluginIndexSource, `index.js must not contain ${forbidden}`).not.toContain(forbidden)
+    }
 
     let registration: { id?: string; factory?: (req: (id: string) => unknown) => { inject: string[]; apply: (ctx: unknown) => void } } | undefined
     const styles: Array<{
@@ -310,6 +350,14 @@ describe('miuagent-branding local client plugin', () => {
     expect(zhDictionary['footer.tagline']).toBe('浏览器本地运行')
     expect(zhDictionary['footer.about']).toBe('关于')
     expect(zhDictionary['footer.extension']).toBe('伴生扩展')
+    expect(enDictionary['launcher.menu']).toBe('More menu')
+    expect(enDictionary['launcher.more']).toBe('More')
+    expect(enDictionary['launcher.settings']).toBe('Settings')
+    expect(enDictionary['launcher.feedback']).toBe('Feedback')
+    expect(zhDictionary['launcher.menu']).toBe('更多菜单')
+    expect(zhDictionary['launcher.more']).toBe('更多')
+    expect(zhDictionary['launcher.settings']).toBe('设置')
+    expect(zhDictionary['launcher.feedback']).toBe('意见反馈')
     expect(enDictionary['welcome.title']).toBe('Welcome to miuAgent')
     expect(zhDictionary['welcome.title']).toBe('欢迎使用 miuAgent')
     expect(enDictionary['welcome.subtitle']).toBe('Your local-first AI workspace running directly in the browser — no account required.')
@@ -374,8 +422,12 @@ describe('miuagent-branding local client plugin', () => {
 
     expect([...slots.keys()].sort()).toEqual([
       'conversation.hero.brand.mark', 'conversation.hero.frame', 'settings.general.group.data.item',
-      'settings.onboarding', 'sidebar.brand.mark', 'sidebar.brand.name',
+      'settings.launcher', 'settings.onboarding', 'sidebar.brand.mark', 'sidebar.brand.name',
     ])
+    expect(slots.get('settings.launcher')?.options).toMatchObject({
+      id: 'miuagent-launcher',
+      locale: 'miuagent.branding',
+    })
     const mark = slots.get('sidebar.brand.mark')!.component({ size: 20 })
     expect(findAll(mark, node => node.props['data-miuagent-brand'] === 'mark')).toHaveLength(1)
     const path = findAll(mark, node => node.type === 'path')[0]
@@ -570,6 +622,10 @@ describe('miuagent-branding local client plugin', () => {
     expect(styles[0]?.textContent).toContain('.miu-hero-glow')
     expect(styles[0]?.textContent).toContain('prefers-reduced-motion: reduce')
     expect(styles[0]?.textContent).toContain('.miu-backup-row{')
+    expect(styles[0]?.textContent).toContain('.miu-launcher-trigger{')
+    expect(styles[0]?.textContent).toContain('.miu-launcher-trigger[data-collapsed="true"]')
+    expect(styles[0]?.textContent).toContain('.miu-launcher-menu{')
+    expect(styles[0]?.textContent).toContain('.miu-launcher-item:focus-visible')
     expect(styles[0]?.textContent).toContain('.miu-backup-button{')
     expect(styles[0]?.textContent).toContain('.miu-backup-button:focus-visible')
     expect(styles[0]?.textContent).not.toMatch(/\.miu-backup-row\{[^}]*border-bottom/u)
@@ -683,6 +739,358 @@ describe('miuagent-branding local client plugin', () => {
   })
 })
 
+  it('renders the self-contained sidebar launcher with two items, fixed portal geometry, bilingual labels, and fail-closed feedback states', () => {
+    const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
+    let registration: { factory?: (req: (id: string) => unknown) => { inject: string[]; apply: (ctx: unknown) => void } } | undefined
+    const listeners = new Map<string, Array<{ listener: (event: unknown) => void; capture: boolean }>>()
+    const body = { tagName: 'BODY' }
+    const documentMock = {
+      body,
+      head: { appendChild() {} },
+      getElementById() { return null },
+      createElement(tag: string) {
+        return {
+          tagName: tag.toUpperCase(),
+          attributes: {} as Record<string, string>,
+          textContent: '',
+          setAttribute(name: string, value: string) { this.attributes[name] = value },
+          getAttribute(name: string) { return this.attributes[name] },
+          remove() {},
+        }
+      },
+      addEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }) {
+        const capture = typeof options === 'boolean' ? options : options?.capture === true
+        const list = listeners.get(type) ?? []
+        list.push({ listener, capture })
+        listeners.set(type, list)
+      },
+      removeEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }) {
+        const capture = typeof options === 'boolean' ? options : options?.capture === true
+        const list = listeners.get(type) ?? []
+        listeners.set(type, list.filter(entry => !(entry.listener === listener && entry.capture === capture)))
+      },
+      dispatch(type: string, event: unknown) {
+        for (const entry of [...(listeners.get(type) ?? [])]) entry.listener(event)
+      },
+      listenerCount() {
+        let count = 0
+        for (const list of listeners.values()) count += list.length
+        return count
+      },
+    }
+    const windowMock: {
+      __ModuleLoader__: { load(entry: typeof registration): void }
+      innerWidth: number
+      innerHeight: number
+      __DSH_SKILL_RUNNER__?: {
+        feedbackUrl?: (source?: string) => unknown
+        hasPendingLaunch?: () => boolean
+        earlyAccessUrl?: (interest: string, locale?: string) => string
+        registerSessionOpener?: (fn: unknown) => () => void
+      }
+    } = {
+      __ModuleLoader__: { load(entry: typeof registration) { registration = entry } },
+      innerWidth: 1024,
+      innerHeight: 800,
+    }
+    new Function('window', 'document', source)(windowMock, documentMock)
+
+    const createElement = (type: unknown, props: Record<string, unknown> | null, ...children: Child[]): VNode => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity),
+    })
+    interface FakeElement {
+      contains(target: unknown): boolean
+      focus(): void
+      getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number }
+    }
+    const elements = new WeakMap<object, FakeElement>()
+    const focusCalls: FakeElement[] = []
+    const elementOf = (vnode: VNode): FakeElement => {
+      const cached = elements.get(vnode)
+      if (cached !== undefined) return cached
+      const containsVNode = (node: unknown, target: unknown): boolean => {
+        if (Array.isArray(node)) return node.some(child => containsVNode(child, target))
+        if (node === null || typeof node !== 'object') return false
+        const current = node as VNode
+        if (elementOf(current) === target) return true
+        return (current.children ?? []).some(child => containsVNode(child, target))
+      }
+      const element: FakeElement = {
+        contains(target: unknown) { return containsVNode(vnode, target) },
+        focus() { focusCalls.push(element) },
+        getBoundingClientRect() { return { left: 24, top: 700, right: 224, bottom: 732, width: 200, height: 32 } },
+      }
+      elements.set(vnode, element)
+      return element
+    }
+    const resolveRefs = (node: unknown): void => {
+      if (Array.isArray(node)) { node.forEach(resolveRefs); return }
+      if (node === null || typeof node !== 'object') return
+      const vnode = node as VNode
+      const ref = vnode.props.ref
+      if (ref !== null && typeof ref === 'object' && 'current' in ref) {
+        ;(ref as { current: unknown }).current = elementOf(vnode)
+      }
+      for (const child of vnode.children ?? []) resolveRefs(child)
+    }
+
+    let component: ((props: Record<string, unknown>) => unknown) | undefined
+    let currentProps: Record<string, unknown> = {}
+    let currentTree: unknown = null
+    const stateValues: unknown[] = []
+    const refValues: unknown[] = []
+    const effectRecords: Array<{ deps?: readonly unknown[]; cleanup?: () => void }> = []
+    let stateIndex = 0
+    let refIndex = 0
+    let pendingEffects: Array<{ effect: () => void | (() => void); deps?: readonly unknown[] }> = []
+    let rendering = false
+    let dirty = false
+    let unmounted = false
+    const sameDeps = (a?: readonly unknown[], b?: readonly unknown[]): boolean =>
+      a !== undefined && b !== undefined && a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
+    const rerender = (): void => {
+      if (unmounted || component === undefined) return
+      if (rendering) { dirty = true; return }
+      rendering = true
+      try {
+        do {
+          dirty = false
+          stateIndex = 0
+          refIndex = 0
+          pendingEffects = []
+          const tree = component(currentProps)
+          currentTree = tree
+          resolveRefs(tree)
+          let effectIndex = 0
+          for (const pending of pendingEffects) {
+            const record = effectRecords[effectIndex] ?? {}
+            effectIndex += 1
+            if (sameDeps(record.deps, pending.deps)) continue
+            if (typeof record.cleanup === 'function') record.cleanup()
+            record.deps = pending.deps
+            const cleanup = pending.effect()
+            record.cleanup = typeof cleanup === 'function' ? cleanup : undefined
+            effectRecords[effectIndex - 1] = record
+          }
+        } while (dirty)
+      } finally {
+        rendering = false
+      }
+    }
+    const React = {
+      createElement,
+      Fragment: 'Fragment',
+      useState(initial: unknown) {
+        const index = stateIndex
+        stateIndex += 1
+        if (!(index in stateValues)) {
+          stateValues[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial
+        }
+        const setState = (next: unknown): void => {
+          const previous = stateValues[index]
+          const value = typeof next === 'function' ? (next as (current: unknown) => unknown)(previous) : next
+          if (Object.is(value, previous)) return
+          stateValues[index] = value
+          rerender()
+        }
+        return [stateValues[index], setState]
+      },
+      useRef(initial: unknown) {
+        const index = refIndex
+        refIndex += 1
+        if (!(index in refValues)) refValues[index] = { current: initial }
+        return refValues[index]
+      },
+      useEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
+        pendingEffects.push({ effect, deps })
+      },
+    }
+    const portalCalls: Array<{ node: unknown; container: unknown }> = []
+    const ReactDOM = {
+      createPortal(node: unknown, container: unknown) {
+        portalCalls.push({ node, container })
+        return node
+      },
+    }
+    const plugin = registration!.factory!((id: string) => {
+      if (id === 'react') return React
+      if (id === 'react-dom') return ReactDOM
+      throw new Error(`unexpected require: ${id}`)
+    })
+    const localeCalls: Array<{ namespace: string; dictionaries: Record<string, Record<string, string>> }> = []
+    const slots = new Map<string, { options: Record<string, unknown>; component: (props: Record<string, unknown>) => unknown }>()
+    const ctx = {
+      theme: { overrideTokens() { return () => {} } },
+      locale: {
+        register(namespace: string, dictionaries: Record<string, Record<string, string>>) {
+          localeCalls.push({ namespace, dictionaries })
+          return () => {}
+        },
+        getLocale() { return { active: 'en' } },
+        getSnapshot() { return { active: 'en' } },
+        subscribe() { return () => {} },
+      },
+      effect(callback: () => void | (() => void)) { return callback() },
+      slots: {
+        inject(_name: string, callback: () => unknown) { return callback() },
+        register(options: Record<string, unknown>, entry: (props: Record<string, unknown>) => unknown) {
+          slots.set(String(options.name), { options, component: entry })
+          return () => {}
+        },
+      },
+    }
+    plugin.apply(ctx)
+    const launcherSlot = slots.get('settings.launcher')!
+    expect(launcherSlot.options).toMatchObject({ id: 'miuagent-launcher', locale: 'miuagent.branding' })
+    component = launcherSlot.component
+    const en = localeCalls[0]!.dictionaries.en
+    const zh = localeCalls[0]!.dictionaries.zh
+    const tEn = (key: string): string => en[key] ?? key
+    const tZh = (key: string): string => zh[key] ?? key
+    const render = (props: Record<string, unknown>): unknown => {
+      currentProps = props
+      rerender()
+      return currentTree
+    }
+    const triggerOf = (tree: unknown): VNode => findAll(tree, node => node.props['data-miuagent-launcher'] === 'trigger')[0]!
+    const menuOf = (tree: unknown): VNode | undefined => findAll(tree, node => node.props['data-miuagent-launcher'] === 'menu')[0]
+    const feedbackOf = (tree: unknown): VNode => findAll(tree, node => node.props['data-miuagent-launcher'] === 'feedback')[0]!
+    const settingsOf = (tree: unknown): VNode => findAll(tree, node => node.props['data-miuagent-launcher'] === 'settings')[0]!
+
+    const calls: string[] = []
+    windowMock.__DSH_SKILL_RUNNER__ = {
+      feedbackUrl: (source?: string) => {
+        calls.push(`feedback:${String(source)}`)
+        return source === 'sidebar_menu' ? 'https://tally.so/r/kb55Wo?source=sidebar_menu' : ''
+      },
+    }
+    let tree = render({
+      wide: true,
+      settingsOpen: false,
+      openSettings: () => { calls.push('openSettings') },
+      t: tEn,
+    })
+    let trigger = triggerOf(tree)
+    expect(trigger.type).toBe('button')
+    expect(trigger.props['aria-label']).toBe('More menu')
+    expect(trigger.props['aria-expanded']).toBe(false)
+    expect(trigger.props['data-collapsed']).toBe('false')
+    expect(textOf(trigger)).toBe('More')
+    expect(menuOf(tree)).toBeUndefined()
+    expect(documentMock.listenerCount()).toBe(0)
+
+    // Open: portaled menu sits fixed above the trigger and exposes only Settings and Feedback.
+    ;(trigger.props.onClick as () => void)()
+    tree = currentTree
+    trigger = triggerOf(tree)
+    expect(trigger.props['aria-expanded']).toBe(true)
+    expect(portalCalls).toHaveLength(1)
+    expect(portalCalls[0]?.container).toBe(body)
+    const menu = menuOf(tree)!
+    expect(menu.props.role).toBe('menu')
+    expect(menu.props.style).toMatchObject({ position: 'fixed', left: '24px', bottom: '106px' })
+    expect(menu.props['aria-label']).toBe('More menu')
+    const menuItems = findAll(menu, node => node.props.role === 'menuitem')
+    expect(menuItems).toHaveLength(2)
+    expect(menuItems.map(item => textOf(item))).toEqual(['Settings', 'Feedback'])
+    expect(settingsOf(tree).type).toBe('button')
+    const feedbackLink = feedbackOf(tree)
+    expect(feedbackLink.type).toBe('a')
+    expect(feedbackLink.props.href).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(feedbackLink.props.target).toBe('_blank')
+    expect(feedbackLink.props.rel).toBe('noopener noreferrer')
+    expect(calls).toContain('feedback:sidebar_menu')
+    expect(documentMock.listenerCount()).toBe(2)
+
+    // Settings closes, focuses the trigger, and opens Settings.
+    ;(settingsOf(tree).props.onClick as () => void)()
+    tree = currentTree
+    expect(calls[calls.length - 1]).toBe('openSettings')
+    expect(focusCalls).toHaveLength(1)
+    expect(focusCalls[0]).toBe(elementOf(triggerOf(tree)))
+    expect(triggerOf(tree).props['aria-expanded']).toBe(false)
+    expect(menuOf(tree)).toBeUndefined()
+    expect(documentMock.listenerCount()).toBe(0)
+
+    // Outside pointerdown closes the menu.
+    ;(triggerOf(tree).props.onClick as () => void)()
+    expect(documentMock.listenerCount()).toBe(2)
+    documentMock.dispatch('pointerdown', { target: {} })
+    tree = currentTree
+    expect(menuOf(tree)).toBeUndefined()
+    expect(documentMock.listenerCount()).toBe(0)
+
+    // Escape closes the menu and returns focus to the trigger.
+    ;(triggerOf(tree).props.onClick as () => void)()
+    let prevented = false
+    documentMock.dispatch('keydown', { key: 'Escape', preventDefault() { prevented = true } })
+    tree = currentTree
+    expect(prevented).toBe(true)
+    expect(menuOf(tree)).toBeUndefined()
+    expect(focusCalls).toHaveLength(2)
+    expect(documentMock.listenerCount()).toBe(0)
+
+    // Opening Settings externally closes an open launcher menu.
+    ;(triggerOf(tree).props.onClick as () => void)()
+    expect(menuOf(currentTree)).toBeDefined()
+    tree = render({
+      wide: true,
+      settingsOpen: true,
+      openSettings: () => { calls.push('openSettings') },
+      t: tEn,
+    })
+    expect(triggerOf(tree).props['aria-expanded']).toBe(false)
+    expect(menuOf(tree)).toBeUndefined()
+    expect(documentMock.listenerCount()).toBe(0)
+
+    // Missing or invalid feedback bridges render a disabled button rather than a link.
+    for (const bridge of [
+      undefined,
+      { feedbackUrl: () => 'http://tally.so/r/kb55Wo?source=sidebar_menu' },
+      { feedbackUrl: () => 'javascript:alert(1)' },
+      { feedbackUrl: () => '' },
+      { feedbackUrl: () => { throw new Error('bridge unavailable') } },
+    ]) {
+      if (bridge === undefined) delete windowMock.__DSH_SKILL_RUNNER__
+      else windowMock.__DSH_SKILL_RUNNER__ = bridge
+      tree = render({ wide: true, settingsOpen: false, openSettings: () => {}, t: tEn })
+      ;(triggerOf(tree).props.onClick as () => void)()
+      tree = currentTree
+      const disabledFeedback = feedbackOf(tree)
+      expect(disabledFeedback.type).toBe('button')
+      expect(disabledFeedback.props.disabled).toBe(true)
+      expect(disabledFeedback.props['aria-disabled']).toBe('true')
+      expect(disabledFeedback.props.href).toBeUndefined()
+      expect(findAll(menuOf(tree)!, node => node.props.role === 'menuitem')).toHaveLength(2)
+      ;(triggerOf(tree).props.onClick as () => void)()
+    }
+
+    // Narrow/collapsed trigger hides the label; Chinese labels follow the locale.
+    windowMock.__DSH_SKILL_RUNNER__ = {
+      feedbackUrl: (source?: string) => source === 'sidebar_menu' ? 'https://tally.so/r/LDXXYl?source=sidebar_menu' : '',
+    }
+    tree = render({ wide: false, settingsOpen: false, openSettings: () => {}, t: tZh })
+    const collapsedTrigger = triggerOf(tree)
+    expect(collapsedTrigger.props['data-collapsed']).toBe('true')
+    expect(collapsedTrigger.props['aria-label']).toBe('更多菜单')
+    expect(textOf(collapsedTrigger)).toBe('')
+    ;(collapsedTrigger.props.onClick as () => void)()
+    tree = currentTree
+    expect(findAll(menuOf(tree)!, node => node.props.role === 'menuitem').map(item => textOf(item)))
+      .toEqual(['设置', '意见反馈'])
+    expect(feedbackOf(tree).props.href).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu')
+
+    // Unmount cleans any pending listeners.
+    ;(triggerOf(tree).props.onClick as () => void)()
+    for (const record of effectRecords) {
+      if (typeof record.cleanup === 'function') record.cleanup()
+    }
+    unmounted = true
+    expect(documentMock.listenerCount()).toBe(0)
+  })
+
 describe('packed miuAgent brand assets', () => {
   it('packs ui-brand overrides, untransformed client plugin, fonts, favicon, about page and extension icons', () => {
     const image = gunzipSync(readFileSync(resolve(process.cwd(), 'public', 'vfs', VFS_INTEGRITY.imageFile)))
@@ -694,6 +1102,13 @@ describe('packed miuAgent brand assets', () => {
     expect(homePatch).toContain('welcomeNoticeVersion')
     expect(homePatch).toContain('2026-09-28.1')
     expect(homePatch).toMatch(/id:\s*credentials[\s\S]{0,120}?disabled:\s*true/u)
+    for (const disabledRow of [
+      'deepseek-account', 'ui-settings-account', 'ui-account-notifications',
+      'session-log-deepseek', 'ui-settings-session-log', 'ui-message-feedback',
+      'message-feedback', 'command-feedback',
+    ]) {
+      expect(homePatch, disabledRow).toMatch(new RegExp(`id:\\s*${disabledRow}[\\s\\S]{0,160}?disabled:\\s*true`, 'u'))
+    }
     expect(homePatch).toContain('browser-credentials')
     expect(homePatch).toContain('miuagent-branding/credentials')
     expect(entries.has('node_modules/miuagent-branding/lib/credentials.js')).toBe(true)
@@ -1007,9 +1422,11 @@ describe('miuagent-branding V2.9 Skill Runner bridge', () => {
   it('suppresses WelcomeModal during pending launch, renders bilingual Cloud Sandbox Pro footer link, and registers the session opener', async () => {
     const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
     expect(source).not.toMatch(/^\s*(?:import|export)\s/mu)
-    expect(source).not.toContain('tally.so')
     const pluginIndex = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'index.js'), 'utf8')
-    expect(pluginIndex).not.toContain('tally.so')
+    for (const forbidden of ['tally.so', 'kb55Wo', 'LDXXYl', 'zEeaJg', 'M159dl', 'feedbackUi']) {
+      expect(source, `client.js must not contain ${forbidden}`).not.toContain(forbidden)
+      expect(pluginIndex, `index.js must not contain ${forbidden}`).not.toContain(forbidden)
+    }
     expect(pluginIndex).not.toContain('__DSH_SKILL_RUNNER__')
     expect(pluginIndex).not.toContain('buildEarlyAccessUrl')
 

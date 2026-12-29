@@ -5,7 +5,7 @@ import { connectWorkerHost } from '@deepseek-ai/dsh-experimental-webworker-runti
 import DshWorker from '../worker/index.ts?worker'
 import { VFS_INTEGRITY } from '../generated/vfs-integrity.ts'
 import { isDshWebControlFrame, type PageToWorkerFrame, type WorkerToPageFrame } from '../shared/protocol.ts'
-import { buildEarlyAccessUrl, type EarlyAccessInterest, type EarlyAccessLocale } from '../shared/early-access.ts'
+import { buildEarlyAccessUrl, buildFeedbackUrl, isSafeFeedbackUrl, type EarlyAccessInterest, type EarlyAccessLocale, type FeedbackSource } from '../shared/early-access.ts'
 import type { SkillRunnerController } from './skill-runner.ts'
 import { LocalMountManager } from './local-mount.ts'
 import { PyodideSandbox } from './pyodide-sandbox.ts'
@@ -49,6 +49,7 @@ const uiLocale = createUiLocaleController()
 interface SkillRunnerWindowBridge {
   hasPendingLaunch(): boolean
   earlyAccessUrl(interest: EarlyAccessInterest, locale?: EarlyAccessLocale): string
+  feedbackUrl(source?: FeedbackSource, locale?: EarlyAccessLocale): string
   registerSessionOpener(opener: (prompt: string) => void | Promise<void>): () => void
 }
 
@@ -64,6 +65,14 @@ const notifySessionOpenerListeners = (): void => {
 ;(window as Window & { __DSH_SKILL_RUNNER__?: SkillRunnerWindowBridge }).__DSH_SKILL_RUNNER__ = {
   hasPendingLaunch: () => skillLaunchPending,
   earlyAccessUrl: (interest, locale) => buildEarlyAccessUrl(interest, locale ?? uiLocale.getLocale()),
+  feedbackUrl: (source, locale) => {
+    if (source !== undefined && source !== 'sidebar_menu') return ''
+    const resolvedSource: FeedbackSource = source ?? 'sidebar_menu'
+    const resolvedLocale = locale ?? uiLocale.getLocale()
+    if (resolvedLocale !== 'en' && resolvedLocale !== 'zh') return ''
+    const url = buildFeedbackUrl(resolvedSource, resolvedLocale)
+    return isSafeFeedbackUrl(url) ? url : ''
+  },
   registerSessionOpener: (opener) => {
     sessionOpener = opener
     notifySessionOpenerListeners()
