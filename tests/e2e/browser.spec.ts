@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
-import { PDFJS_INTEGRITY, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
+import { PDFJS_INTEGRITY, PYODIDE_FONT_FILES, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
 
 const BASE_URL = process.env.E2E_PORT === undefined
   ? 'http://127.0.0.1:8791'
@@ -654,7 +654,7 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
     ['/llms.txt', 'text/plain'],
     ['/og-card.png', 'image/png'],
     ['/workspace-preview.png', 'image/png'],
-    ['/downloads/miuagent-companion-v0.1.0.zip', 'zip'],
+    ['/downloads/miuagent-companion-v0.1.1.zip', 'zip'],
   ] as const) {
     const res = await fetch(`${BASE_URL}${assetPath}`)
     expect(res.status, assetPath).toBe(200)
@@ -1913,22 +1913,27 @@ test('16. Settings Data management exports and restores a local full backup whil
   }
 })
 
-test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/dynamic replay, zero false downloads, and fetch lock', async ({ browser }) => {
+test('17. Pyodide offline on-demand wheel loading verifies 59 packages, lazy CJK font loading, static/dynamic replay, zero false downloads, and fetch lock', async ({ browser }) => {
   test.setTimeout(420_000)
   const wheelContext = await browser.newContext()
   const wheelPage = await wheelContext.newPage()
   const errors: string[] = []
   const external: string[] = []
   const wheelRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
+  const fontRequests: Array<{ url: string; status?: number; cacheControl?: string | null }> = []
   wheelPage.on('pageerror', error => { errors.push(error.message) })
   wheelPage.on('request', request => {
     const url = request.url()
     if (url.includes('/pyodide/wheels/')) wheelRequests.push({ url })
+    if (url.includes('/pyodide/fonts/')) fontRequests.push({ url })
     if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) external.push(url)
   })
   wheelPage.on('response', response => {
-    if (!response.url().includes('/pyodide/wheels/')) return
-    const entry = wheelRequests.find(item => item.url === response.url() && item.status === undefined)
+    const url = response.url()
+    const bucket = url.includes('/pyodide/wheels/') ? wheelRequests
+      : url.includes('/pyodide/fonts/') ? fontRequests : undefined
+    if (bucket === undefined) return
+    const entry = bucket.find(item => item.url === url && item.status === undefined)
     if (entry !== undefined) {
       entry.status = response.status()
       entry.cacheControl = response.headers()['cache-control']
@@ -1938,6 +1943,7 @@ test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/d
   try {
     await bootAutoWorkspace(wheelPage)
     expect(wheelRequests).toHaveLength(0)
+    expect(fontRequests).toHaveLength(0)
 
     const stdlibText = await runPythonSource(wheelPage, 'print(1+1)', /Bash result:\s*2\b/u)
     expect(stdlibText).not.toContain('Loading')
@@ -2093,6 +2099,7 @@ test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/d
     expect(plotText).toContain('CHART_OK')
     expect(plotText).toContain('TMP_DIRTY []')
     expect(plotText).not.toContain('permission denied')
+    expect(fontRequests).toHaveLength(0)
 
     const docsText = await runPythonSource(wheelPage, [
       'from docx import Document',
@@ -2189,6 +2196,34 @@ test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/d
     expect(pdfToolText).toContain('FPDF_OK True')
     expect(pdfToolText).not.toContain('Traceback')
 
+    // Explicit CJK TTF font path: reportlab generates a real Chinese PDF with
+    // curly quotes and bullets, requesting only NotoSerifSC-Regular.ttf.
+    const cjkPdfText = await runPythonSource(wheelPage, [
+      'from reportlab.pdfgen import canvas',
+      'from reportlab.pdfbase import pdfmetrics',
+      'from reportlab.pdfbase.ttfonts import TTFont',
+      "font_path = '/usr/share/fonts/cjk/NotoSerifSC-Regular.ttf'",
+      "pdfmetrics.registerFont(TTFont('NotoSerifSC', font_path))",
+      "c = canvas.Canvas('/tmp/e2e-cjk-font.pdf')",
+      "c.setFont('NotoSerifSC', 18)",
+      "c.drawString(72, 720, '中文报告 ’ •')",
+      'c.save()',
+      'import fitz',
+      "doc = fitz.open('/tmp/e2e-cjk-font.pdf')",
+      "text = doc[0].get_text()",
+      "print('CJK_PDF_OK', '中文' in text, '’' in text, '•' in text)",
+      'doc.close()',
+    ].join('\n'), 'CJK_PDF_OK True True True')
+    expect(cjkPdfText).toContain('CJK_PDF_OK True True True')
+    expect(cjkPdfText).not.toContain('Traceback')
+    const cjkFontFile = PYODIDE_FONT_FILES['NotoSerifSC-Regular.ttf'] as string
+    expect(cjkFontFile).toBeDefined()
+    expect(fontRequests).toHaveLength(1)
+    expect(fontRequests[0]?.url).toBe(`${BASE_URL}/pyodide/${cjkFontFile}`)
+    for (const name of Object.keys(PYODIDE_FONT_FILES)) {
+      if (name === 'NotoSerifSC-Regular.ttf') continue
+      expect(fontRequests.some(item => item.url.includes(PYODIDE_FONT_FILES[name] as string)), name).toBe(false)
+    }
     // Pydantic, orjson, msgpack, regex, tqdm, and python-calamine.
     const extraText = await runPythonSource(wheelPage, [
       'from pydantic import BaseModel',
@@ -2237,6 +2272,11 @@ test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/d
       expect(request.status, request.url).toBe(200)
       expect(request.cacheControl, request.url).toBe('public, max-age=31536000, immutable')
     }
+    expect(fontRequests).toHaveLength(1)
+    for (const request of fontRequests) {
+      expect(request.status, request.url).toBe(200)
+      expect(request.cacheControl, request.url).toBe('public, max-age=31536000, immutable')
+    }
     await expect.poll(async () => {
       const files = await readOpfs(wheelPage)
       const chart = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/chart.png')
@@ -2246,6 +2286,9 @@ test('17. Pyodide offline on-demand wheel loading verifies 59 packages, static/d
     const chart = files.find(file => file.path === 'workspace/deepseek-harness/default-workspace/chart.png')
     expect(chart?.bytes.slice(0, 8)).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     expect(files.some(file => file.path.includes('matplotlib') || file.path.includes('fontlist'))).toBe(false)
+    // CJK font bytes stay in the sandbox outside /dsh and never enter OPFS.
+    expect(files.some(file =>
+      file.path.includes('/usr/share/fonts') || file.path.includes('NotoSerifSC') || /\.ttf$/iu.test(file.path))).toBe(false)
     expect(external).toEqual([])
     expect(errors).toEqual([])
   } finally {

@@ -1,20 +1,26 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { setActiveVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/active.ts'
-import { PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY } from '../src/generated/vfs-integrity.ts'
+import {
+  PYODIDE_FONT_FILES, PYODIDE_FONTS_INTEGRITY, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY,
+} from '../src/generated/vfs-integrity.ts'
 import { expectedPyodideSha256, verifyPyodideResponse } from '../src/worker/fetch-guard.ts'
 import { applySecurityHeaders, HTML_CSP } from '../src/gateway/app.ts'
 import {
-  PYODIDE_MAX_FILE_BYTES, PYODIDE_MAX_TOTAL_BYTES,
+  PYODIDE_DEFAULT_MAX_WHEEL_CACHE_BYTES, PYODIDE_MAX_FILE_BYTES, PYODIDE_MAX_TOTAL_BYTES,
   applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, installTmpAlias, normalizeTmpVfsPath,
   sanitizePyodideEnv, type PyodidePolicy, type PyodideVfs,
 } from '../src/worker/pyodide-host.ts'
 import { BROWSER_SHELL_COMMANDS, createChildProcessModule, parseLandlockPolicy, type PythonExecRequest, type PythonExecResult } from '../src/worker/shell-supervisor.ts'
 import { isDshWebShellStartFrame, runDshWebShellProcess } from '../src/worker/shell-child.ts'
 import { buildSandboxIframeHtml, buildSandboxSrcdoc, PyodideSandbox } from '../src/web/pyodide-sandbox.ts'
-import { buildPyodideWorkerSource, classifyPyodideReplay, decidePyodideReplay } from '../src/web/pyodide-worker-source.ts'
+import {
+  buildPyodideWorkerSource, classifyPyodideReplay, collectMissingFontsFromError, collectNeededFonts,
+  decidePyodideReplay, PYODIDE_FONT_LOGICAL_NAMES,
+} from '../src/web/pyodide-worker-source.ts'
 import { installFetchInterceptor } from '../src/worker/fetch-interceptor.ts'
 import { dispatchWorkerControlFrame } from '../src/worker/control-router.ts'
 import type { PageToWorkerFrame, PyodideAssetBundle } from '../src/shared/protocol.ts'
@@ -31,6 +37,15 @@ interface WheelManifestEntry {
 }
 
 const WHEEL_MANIFEST = JSON.parse(readFileSync(resolve(process.cwd(), 'scripts', 'pyodide-packages.json'), 'utf8')) as WheelManifestEntry[]
+interface FontManifestEntry {
+  readonly name: string
+  readonly url: string
+  readonly sha256: string
+  readonly license: string
+  readonly role: string
+}
+
+const FONT_MANIFEST = JSON.parse(readFileSync(resolve(process.cwd(), 'scripts', 'pyodide-fonts.json'), 'utf8')) as FontManifestEntry[]
 const UPSTREAM_PYODIDE_LOCK = JSON.parse(readFileSync(resolve(process.cwd(), 'node_modules', 'pyodide', 'pyodide-lock.json'), 'utf8')) as {
   packages: Record<string, { file_name: string; sha256: string; version: string; package_type: string; imports: string[] }>
 }
@@ -112,6 +127,62 @@ describe('Pyodide static asset integrity and gateway headers', () => {
     ]) {
       expect(() => expectedPyodideSha256(bad), bad).toThrow('Pyodide integrity check failed')
     }
+  })
+
+  it('ships 7 static SIL OFL 1.1 CJK TTF fonts with pinned SHA-256, TrueType magic, <25 MiB size and fail-closed fetch guards', async () => {
+    expect(FONT_MANIFEST).toHaveLength(7)
+    expect(FONT_MANIFEST.map(entry => entry.name)).toEqual([...PYODIDE_FONT_LOGICAL_NAMES])
+    expect(Object.keys(PYODIDE_FONT_FILES).sort()).toEqual([...PYODIDE_FONT_LOGICAL_NAMES].sort())
+    expect(Object.keys(PYODIDE_FONTS_INTEGRITY)).toHaveLength(7)
+    const names = new Set<string>()
+    const urls = new Set<string>()
+    for (const entry of FONT_MANIFEST) {
+      expect(entry.name).toMatch(/^[A-Za-z0-9_-]+\.ttf$/u)
+      expect(entry.license).toBe('OFL-1.1')
+      expect(entry.role.length).toBeGreaterThan(0)
+      expect(entry.url).toMatch(/^https:/u)
+      expect(entry.sha256).toMatch(/^[0-9a-f]{64}$/u)
+      expect(names.has(entry.name)).toBe(false)
+      expect(urls.has(entry.url)).toBe(false)
+      names.add(entry.name)
+      urls.add(entry.url)
+      const relative = PYODIDE_FONT_FILES[entry.name]
+      expect(relative).toBeDefined()
+      const stem = entry.name.slice(0, -'.ttf'.length)
+      expect(relative).toBe(`fonts/${stem}.${entry.sha256.slice(0, 12)}.ttf`)
+      expect(PYODIDE_FONTS_INTEGRITY[relative as string]).toBe(entry.sha256)
+      const filePath = resolve(process.cwd(), 'public', 'pyodide', relative as string)
+      expect(existsSync(filePath), entry.name).toBe(true)
+      const bytes = readFileSync(filePath)
+      expect(bytes.byteLength).toBeLessThan(25 * 1024 * 1024)
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(entry.sha256)
+      const magic = bytes.subarray(0, 4).toString('hex')
+      expect(['00010000', '74727565'], entry.name).toContain(magic)
+      const pathname = `/pyodide/${relative as string}`
+      expect(expectedPyodideSha256(pathname)).toBe(entry.sha256)
+      await expect(verifyPyodideResponse(pathname, new Uint8Array(bytes))).resolves.toBeUndefined()
+      const tampered = new Uint8Array(bytes)
+      tampered[0] = (tampered[0] as number) ^ 0xff
+      await expect(verifyPyodideResponse(pathname, tampered)).rejects.toThrow('Pyodide integrity check failed')
+    }
+    for (const bad of [
+      '/pyodide/fonts/not-registered.ttf',
+      '/pyodide/fonts/OFL-1.1.txt',
+      '/pyodide/fonts/../wheels/x.whl',
+      '/pyodide/fonts/%2e%2e/x.ttf',
+      '/pyodide/fonts//NotoSansSC-Regular.ttf',
+      '/pyodide/fonts/x.ttf\\x',
+      '/pyodide/fonts/constructor',
+      '/pyodide/fonts/__proto__',
+    ]) {
+      expect(() => expectedPyodideSha256(bad), bad).toThrow('Pyodide integrity check failed')
+    }
+    const license = readFileSync(resolve(process.cwd(), 'public', 'pyodide', 'fonts', 'OFL-1.1.txt'), 'utf8')
+    expect(license).toContain('Google Noto fonts:')
+    expect(license).toContain('LXGW WenKai Lite:')
+    expect(license).toContain('SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007')
+    expect(license).toContain('PERMISSION & CONDITIONS')
+    expect(license).toContain('DISCLAIMER')
   })
 
   it('verifies /pyodide through the worker fetch interceptor', async () => {
@@ -594,6 +665,104 @@ describe('Pyodide missing-wheel replay decision and source guards', () => {
   })
 })
 
+describe('Pyodide CJK font selection, lazy loading and replay', () => {
+  const fontPath = (name: string): string => `/usr/share/fonts/cjk/${name}`
+
+  it('selects explicitly named fonts from sources and skips already-materialized fonts', () => {
+    expect(collectNeededFonts([
+      `from reportlab.pdfbase.ttfonts import TTFont`,
+      `font = TTFont('SC', '${fontPath('NotoSerifSC-Regular.ttf')}')`,
+    ], ['reportlab'], [])).toEqual(['NotoSerifSC-Regular.ttf'])
+    expect(collectNeededFonts([
+      `a = '${fontPath('LXGWWenKaiLite-Regular.ttf')}'`,
+      `b = '${fontPath('NotoSansJP-Regular.ttf')}'`,
+      `c = '${fontPath('NotoSansSC-Bold.ttf')}'`,
+    ], ['fpdf'], [])).toEqual(['NotoSansSC-Bold.ttf', 'LXGWWenKaiLite-Regular.ttf', 'NotoSansJP-Regular.ttf'])
+    expect(collectNeededFonts([
+      `path = '${fontPath('NotoSansSC-Regular.ttf')}'`,
+    ], ['matplotlib'], ['NotoSansSC-Regular.ttf'])).toEqual([])
+    // Any explicit filename suppresses the matplotlib implicit fallback.
+    expect(collectNeededFonts([
+      `import matplotlib.pyplot as plt`,
+      `plt.title('中文图表')`,
+      `path = '${fontPath('NotoSerifSC-Bold.ttf')}'`,
+    ], ['matplotlib'], [])).toEqual(['NotoSerifSC-Bold.ttf'])
+  })
+
+  it('falls back to one matplotlib CJK font by script and never guesses for reportlab/fpdf/Pillow', () => {
+    expect(collectNeededFonts(['import matplotlib.pyplot as plt\nplt.title("中文图表")'], ['matplotlib'], []))
+      .toEqual(['NotoSansSC-Regular.ttf'])
+    expect(collectNeededFonts(['import matplotlib.pyplot as plt\nplt.title("日本語グラフ")'], ['matplotlib'], []))
+      .toEqual(['NotoSansJP-Regular.ttf'])
+    expect(collectNeededFonts(['import matplotlib.pyplot as plt\nplt.title("한국어 차트")'], ['matplotlib'], []))
+      .toEqual(['NotoSansKR-Regular.ttf'])
+    // Korean fallback requires no Han/kana; Han+kana pick JP, Han-only picks SC.
+    expect(collectNeededFonts(['import matplotlib\nplt.title("한국어 中文")'], ['matplotlib'], []))
+      .toEqual(['NotoSansSC-Regular.ttf'])
+    expect(collectNeededFonts(['import matplotlib\nplt.title("中文 グラフ")'], ['matplotlib'], []))
+      .toEqual(['NotoSansJP-Regular.ttf'])
+    expect(collectNeededFonts(['import matplotlib.pyplot as plt\nplt.title("plain ascii")'], ['matplotlib'], []))
+      .toEqual([])
+    expect(collectNeededFonts(['from reportlab.pdfgen import canvas\nc.drawString(1, 1, "中文")'], ['reportlab'], []))
+      .toEqual([])
+    expect(collectNeededFonts(['from fpdf import FPDF\npdf.cell(1, 1, "中文")'], ['fpdf'], []))
+      .toEqual([])
+    expect(collectNeededFonts(['from PIL import ImageDraw\ndraw.text((0, 0), "中文")'], ['PIL'], []))
+      .toEqual([])
+    expect(collectNeededFonts(['import matplotlib\nplt.title("中文")'], ['matplotlib'], ['NotoSansSC-Regular.ttf']))
+      .toEqual([])
+    expect(collectNeededFonts(['print("中文")'], ['numpy'], [])).toEqual([])
+  })
+
+  it('detects dynamically named font paths from FileNotFoundError and reportlab TTFError for one bounded replay', () => {
+    expect(collectMissingFontsFromError(
+      "FileNotFoundError: [Errno 44] No such file or directory: '/usr/share/fonts/cjk/NotoSerifSC-Regular.ttf'",
+      [],
+    )).toEqual(['NotoSerifSC-Regular.ttf'])
+    expect(collectMissingFontsFromError(
+      'TTFError: Cannot extract font file: /usr/share/fonts/cjk/LXGWWenKaiLite-Regular.ttf',
+      [],
+    )).toEqual(['LXGWWenKaiLite-Regular.ttf'])
+    expect(collectMissingFontsFromError(
+      "ValueError: '/usr/share/fonts/cjk/NotoSansKR-Regular.ttf' is not a font",
+      [],
+    )).toEqual(['NotoSansKR-Regular.ttf'])
+    expect(collectMissingFontsFromError(
+      "FileNotFoundError: '/usr/share/fonts/cjk/NotoSerifSC-Regular.ttf'",
+      ['NotoSerifSC-Regular.ttf'],
+    )).toEqual([])
+    expect(collectMissingFontsFromError('FileNotFoundError: /tmp/missing.ttf', [])).toEqual([])
+    expect(collectMissingFontsFromError('', [])).toEqual([])
+  })
+
+  it('embeds the single-source font classifier, font README, matplotlib registration and dynamic-path replay in the worker', () => {
+    const source = buildPyodideWorkerSource()
+    for (const name of PYODIDE_FONT_LOGICAL_NAMES) expect(source, name).toContain(name)
+    for (const token of [
+      "const FONT_DIR = '/usr/share/fonts/cjk';",
+      'README.txt',
+      "pyodide.FS.mkdirTree(FONT_DIR)",
+      'PYODIDE_FONT_FILES',
+      'function collectNeededFonts',
+      'function collectMissingFontsFromError',
+      'matplotlib.font_manager.fontManager.addfont(',
+      "matplotlib.rcParams['font.sans-serif']",
+      "matplotlib.rcParams['axes.unicode_minus'] = False",
+      'const MAX_REPLAYS = 2;',
+      "collectMissingFontsFromError(report.excMsg, Array.from(loadedFonts))",
+      'await loadFonts(missingFonts, isMatplotlibLoaded())',
+      'loadedFonts.add(name)',
+      "const FONT_DIR = '/usr/share/fonts/cjk';",
+    ]) {
+      expect(source, token).toContain(token)
+    }
+    expect(source).not.toContain("FONT_DIR = '/dsh")
+    expect(source).toContain("walk('/dsh')")
+    expect(source).toContain("shutil.rmtree('/dsh', ignore_errors=True)")
+    expect(source).not.toContain('dsh-web:pyodide-fonts')
+  })
+})
+
 describe('Pyodide asset loader and shell supervisor', () => {
   it('single-flight lazy-loads the five pyodide assets, returns transferable copies, and retries after failure', async () => {
     const entries = pyodideEntries()
@@ -669,6 +838,29 @@ describe('Pyodide asset loader and shell supervisor', () => {
     await expect(loader.loadWheels(['wheels/not-listed.whl'])).rejects.toThrow(/not allowed/)
     await expect(loader.loadWheels(['../x.whl'])).rejects.toThrow(/not allowed/)
     await expect(loader.loadWheels([firstFile as string, 'wheels/constructor'])).rejects.toThrow(/not allowed/)
+    await expect(loader.loadWheels(['fonts/constructor.ttf'])).rejects.toThrow(/not allowed/)
+
+    // Fonts share the same allowlisted, single-flight lazy asset channel.
+    const [fontFile] = Object.keys(PYODIDE_FONTS_INTEGRITY).sort()
+    expect(fontFile).toBeDefined()
+    const fontUrls: string[] = []
+    const fontLoader = createPyodideAssetLoader({
+      origin: ORIGIN,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        fontUrls.push(String(input))
+        return new Response(payload, { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    const fontReply = await fontLoader.loadWheels([fontFile as string])
+    expect(fontUrls).toEqual([`${ORIGIN}/pyodide/${fontFile as string}`])
+    expect(new Uint8Array(fontReply[fontFile as string] as ArrayBuffer)).toEqual(payload)
+    expect(fontUrls).toHaveLength(1)
+    await fontLoader.loadWheels([fontFile as string])
+    expect(fontUrls).toHaveLength(1)
+  })
+
+  it('uses a 48 MiB default resident cache for wheels and CJK fonts', () => {
+    expect(PYODIDE_DEFAULT_MAX_WHEEL_CACHE_BYTES).toBe(48 * 1024 * 1024)
   })
 
   it('bounds the host wheel cache by bytes in LRU order and keeps oversized batches intact', async () => {
@@ -1378,6 +1570,8 @@ describe('PyodideSandbox wheel cache and generation isolation', () => {
     }
     const [a, b, c] = ['wheels/a.whl', 'wheels/b.whl', 'wheels/c.whl'] as const
     const payloads = makePayloads([a, b, c])
+    const defaultHarness = await createSandboxHarness()
+    expect((defaultHarness.sandbox as unknown as { maxWheelCacheBytes: number }).maxWheelCacheBytes).toBe(48 * 1024 * 1024)
     const harness = await createSandboxHarness({ maxWheelCacheBytes: 8 })
     const ask = async (reqId: number, files: readonly string[]): Promise<{
       hostReq: Extract<PageToWorkerFrame, { t: 'dsh-web:pyodide-request-wheels' }> | undefined

@@ -18,4 +18,4 @@ miuAgent runs the full dsh agent runtime inside a browser Web Worker with local 
 
 ## Companion Extension
 - [Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea): Optional MV3 bridge for remote or localhost MCP servers without CORS headers.
-- [Offline ZIP Package](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip): Manual unpacked installation fallback for Chromium browsers.
+- [Offline ZIP Package](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip): Manual unpacked installation fallback for Chromium browsers.

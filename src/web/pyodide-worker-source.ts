@@ -6,6 +6,8 @@
  */
 
 
+import { PYODIDE_FONT_FILES } from '../generated/vfs-integrity.ts'
+
 export const PYODIDE_WASM_UNAVAILABLE_MESSAGE = 'WebAssembly is disabled in this browser (for example Safari Lockdown Mode). Disable Lockdown Mode for this site in Safari or use a browser with WebAssembly enabled. 当前浏览器禁用了 WebAssembly（例如 Apple 锁定模式）；可在 Safari 为本站单独关闭锁定模式，或换用启用 WebAssembly 的浏览器。'
 
 
@@ -115,6 +117,111 @@ export function classifyPyodideReplay(state: PyodideReplayState): PyodideReplayD
 
 export function decidePyodideReplay(state: PyodideReplayState): string[] {
   return classifyPyodideReplay(state).targets
+}
+
+export const PYODIDE_FONT_LOGICAL_NAMES = [
+  'NotoSansSC-Regular.ttf',
+  'NotoSansSC-Bold.ttf',
+  'NotoSerifSC-Regular.ttf',
+  'NotoSerifSC-Bold.ttf',
+  'LXGWWenKaiLite-Regular.ttf',
+  'NotoSansJP-Regular.ttf',
+  'NotoSansKR-Regular.ttf',
+] as const
+
+/**
+ * Pure font-need classifier. Keep this function self-contained: its exact
+ * source is embedded into the classic blob Worker by function.toString(), so
+ * the Page tests and the Worker execute one single copy and cannot drift.
+ */
+export function collectNeededFonts(
+  sources: readonly string[],
+  imports: readonly string[],
+  materialized: readonly string[],
+): string[] {
+  const fontNames = [
+    'NotoSansSC-Regular.ttf',
+    'NotoSansSC-Bold.ttf',
+    'NotoSerifSC-Regular.ttf',
+    'NotoSerifSC-Bold.ttf',
+    'LXGWWenKaiLite-Regular.ttf',
+    'NotoSansJP-Regular.ttf',
+    'NotoSansKR-Regular.ttf',
+  ]
+  const done = new Set(Array.isArray(materialized) ? materialized : [])
+  const sourceList = Array.isArray(sources) ? sources : []
+  const result: string[] = []
+  let explicitMentioned = false
+  for (let i = 0; i < fontNames.length; i++) {
+    const name = fontNames[i]
+    let found = false
+    for (let j = 0; j < sourceList.length; j++) {
+      const text = sourceList[j]
+      if (typeof text === 'string' && text.indexOf(name) !== -1) {
+        found = true
+        break
+      }
+    }
+    if (found) {
+      explicitMentioned = true
+      if (!done.has(name)) result.push(name)
+    }
+  }
+  if (explicitMentioned) return result
+  const importList = Array.isArray(imports) ? imports : []
+  let hasMatplotlib = false
+  for (let i = 0; i < importList.length; i++) {
+    if (importList[i] === 'matplotlib') {
+      hasMatplotlib = true
+      break
+    }
+  }
+  if (!hasMatplotlib) return result
+  let hasHan = false
+  let hasKana = false
+  let hasHangul = false
+  for (let i = 0; i < sourceList.length; i++) {
+    const text = sourceList[i]
+    if (typeof text !== 'string') continue
+    for (let j = 0; j < text.length; j++) {
+      const code = text.charCodeAt(j)
+      if (code >= 0x3400 && code <= 0x9fff) hasHan = true
+      else if (code >= 0x3040 && code <= 0x30ff) hasKana = true
+      else if (code >= 0xac00 && code <= 0xd7af) hasHangul = true
+    }
+  }
+  if (!hasHan && !hasKana && !hasHangul) return result
+  let pick = ''
+  if (hasHangul && !hasHan && !hasKana) pick = 'NotoSansKR-Regular.ttf'
+  else if (hasKana) pick = 'NotoSansJP-Regular.ttf'
+  else if (hasHan) pick = 'NotoSansSC-Regular.ttf'
+  if (pick !== '' && !done.has(pick)) result.push(pick)
+  return result
+}
+
+/** Pure classifier for dynamic font paths named in a failed run's exception message. */
+export function collectMissingFontsFromError(
+  excMsg: string,
+  materialized: readonly string[],
+): string[] {
+  if (typeof excMsg !== 'string' || excMsg === '') return []
+  const fontNames = [
+    'NotoSansSC-Regular.ttf',
+    'NotoSansSC-Bold.ttf',
+    'NotoSerifSC-Regular.ttf',
+    'NotoSerifSC-Bold.ttf',
+    'LXGWWenKaiLite-Regular.ttf',
+    'NotoSansJP-Regular.ttf',
+    'NotoSansKR-Regular.ttf',
+  ]
+  const done = new Set(Array.isArray(materialized) ? materialized : [])
+  const result: string[] = []
+  for (let i = 0; i < fontNames.length; i++) {
+    const name = fontNames[i]
+    if (done.has(name)) continue
+    if (excMsg.indexOf('/usr/share/fonts/cjk/' + name) !== -1) result.push(name)
+  }
+  return result
 }
 
 const PYTHON_RUNNER = String.raw`
@@ -475,10 +582,40 @@ def __dsh_evict_pure_python_callers(loaded_imports_json):
 __dsh_install_missing_probe()
 `
 
+const PYTHON_FONT_CONFIG = String.raw`
+import json as __dsh_fonts_json
+try:
+    import matplotlib
+    try:
+        matplotlib.use('Agg')
+    except BaseException:
+        pass
+    import matplotlib.font_manager
+    __dsh_font_paths = __dsh_fonts_json.loads(__dsh_font_paths_json)
+    for __dsh_font_path in __dsh_font_paths:
+        try:
+            matplotlib.font_manager.fontManager.addfont(__dsh_font_path)
+            __dsh_font_name = matplotlib.font_manager.FontProperties(fname=__dsh_font_path).get_name()
+            __dsh_font_sans = list(matplotlib.rcParams.get('font.sans-serif', []))
+            if __dsh_font_name in __dsh_font_sans:
+                __dsh_font_sans.remove(__dsh_font_name)
+            __dsh_font_sans.insert(0, __dsh_font_name)
+            matplotlib.rcParams['font.sans-serif'] = __dsh_font_sans
+            matplotlib.rcParams['axes.unicode_minus'] = False
+        except BaseException:
+            pass
+except BaseException:
+    pass
+`
+
 const WORKER_SOURCE = String.raw`'use strict';
 const PYTHON_RUNNER = __PYTHON_RUNNER_JSON__;
 const PYTHON_PREFLIGHT = __PYTHON_PREFLIGHT_JSON__;
 const PYTHON_PROBE = __PYTHON_PROBE_JSON__;
+const PYTHON_FONT_CONFIG = __PYTHON_FONT_CONFIG_JSON__;
+const PYODIDE_FONT_FILES = __PYODIDE_FONT_FILES_JSON__;
+const collectNeededFonts = (__COLLECT_NEEDED_FONTS_JS__);
+const collectMissingFontsFromError = (__COLLECT_MISSING_FONTS_JS__);
 let pyodide = null;
 let pythonVersion = '';
 let stdout = '';
@@ -495,6 +632,8 @@ let importToPkg = new Map();
 let importToPkgObject = {};
 let wheelReqSeq = 0;
 const pendingWheelWaiters = new Map();
+const FONT_DIR = '/usr/share/fonts/cjk';
+const loadedFonts = new Set();
 
 
 const MAX_REPLAYS = __PYODIDE_MAX_REPLAYS__;
@@ -660,6 +799,16 @@ async function initialize(assets) {
       stdin: function () { return null; },
     });
     pyodide.FS.mkdirTree('/home/pyodide/.config/matplotlib');
+    pyodide.FS.mkdirTree(FONT_DIR);
+    const fontReadmePaths = Object.keys(PYODIDE_FONT_FILES).sort().map(function (name) { return FONT_DIR + '/' + name; });
+    const fontReadmeText = [
+      'Bundled static CJK TrueType fonts (SIL OFL 1.1).',
+      'Fonts are mounted here on demand; only fonts referenced by your script are fetched.',
+      'Pass these exact paths directly to reportlab, fpdf2, Pillow, or matplotlib; do not scan system fonts.',
+      '',
+    ].concat(fontReadmePaths).join('\n') + '\n';
+    pyodide.FS.writeFile(FONT_DIR + '/README.txt', new TextEncoder().encode(fontReadmeText));
+    try { pyodide.FS.chmod(FONT_DIR + '/README.txt', 0o444); } catch (e) {}
   } finally {
     booting = false;
     if (nativeInstantiateStreaming) {
@@ -967,6 +1116,59 @@ function requestWheelFiles(files) {
   });
 }
 
+function fontPathFor(name) { return FONT_DIR + '/' + name; }
+
+function isMatplotlibLoaded() {
+  return !!(pyodide && pyodide.loadedPackages
+    && Object.prototype.hasOwnProperty.call(pyodide.loadedPackages, 'matplotlib'));
+}
+
+function configureMatplotlibFonts(names) {
+  if (!pyodide || !Array.isArray(names) || names.length === 0) return;
+  const paths = [];
+  for (let i = 0; i < names.length; i++) paths.push(fontPathFor(names[i]));
+  pyodide.globals.set('__dsh_font_paths_json', JSON.stringify(paths));
+  try {
+    pyodide.runPython(PYTHON_FONT_CONFIG);
+  } catch (e) {
+  } finally {
+    try { pyodide.globals.delete('__dsh_font_paths_json'); } catch (e) {}
+  }
+}
+
+async function loadFonts(fontNames, matplotlibExpected) {
+  if (!Array.isArray(fontNames)) return;
+  const unique = [];
+  for (let i = 0; i < fontNames.length; i++) {
+    const name = fontNames[i];
+    if (typeof name !== 'string') continue;
+    if (!Object.prototype.hasOwnProperty.call(PYODIDE_FONT_FILES, name)) continue;
+    if (loadedFonts.has(name)) continue;
+    if (unique.indexOf(name) === -1) unique.push(name);
+  }
+  if (unique.length === 0) return;
+  const assetKeys = [];
+  for (let i = 0; i < unique.length; i++) assetKeys.push(PYODIDE_FONT_FILES[unique[i]]);
+  const reply = await requestWheelFiles(assetKeys);
+  if (!reply || reply.t === 'dsh-web:pyodide-wheels-error') {
+    throw new Error(reply && reply.message ? reply.message : 'Pyodide font request failed');
+  }
+  const wheels = reply.wheels || {};
+  const FS = pyodide.FS;
+  FS.mkdirTree(FONT_DIR);
+  for (let i = 0; i < unique.length; i++) {
+    const name = unique[i];
+    const file = PYODIDE_FONT_FILES[name];
+    const buffer = wheels[file];
+    if (!(buffer instanceof ArrayBuffer)) {
+      throw new Error('Missing Pyodide font bytes for ' + name);
+    }
+    FS.writeFile(fontPathFor(name), new Uint8Array(buffer));
+    loadedFonts.add(name);
+  }
+  if (isMatplotlibLoaded() || matplotlibExpected) configureMatplotlibFonts(unique);
+}
+
 
 function syncLoadedImports() {
   if (!pyodide || !lockPackages) return;
@@ -1079,6 +1281,16 @@ async function preflightPackages(action, task) {
   const imports = scanPreflightImports(collected.sources);
   const needed = resolveNeededPackages(imports);
   if (needed.length > 0) await loadNeededPackages(needed);
+  let matplotlibExpected = false;
+  for (let i = 0; i < imports.length; i++) {
+    if (imports[i] === 'matplotlib') {
+      matplotlibExpected = true;
+      break;
+    }
+  }
+  const fonts = collectNeededFonts(collected.sources, imports, Array.from(loadedFonts));
+  if (fonts.length > 0) await loadFonts(fonts, matplotlibExpected);
+  else if (matplotlibExpected && loadedFonts.size > 0) configureMatplotlibFonts(Array.from(loadedFonts));
 }
 
 async function runTask(task) {
@@ -1156,7 +1368,10 @@ async function runTask(task) {
       packageByImport: importToPkgObject,
     });
     const needed = resolveNeededPackages(decision.targets);
-    if (needed.length === 0 || attempt >= MAX_REPLAYS) {
+    const missingFonts = exitCode !== 0
+      ? collectMissingFontsFromError(report.excMsg, Array.from(loadedFonts))
+      : [];
+    if ((needed.length === 0 && missingFonts.length === 0) || attempt >= MAX_REPLAYS) {
       const diff = diffWorkspace(ctx, task);
       post({
         t: 'dsh-web:pyodide-done',
@@ -1169,10 +1384,15 @@ async function runTask(task) {
       });
       return;
     }
-    const loadedImports = importsForPackages(needed);
-    await loadNeededPackages(needed);
-    if (decision.rule === 'library') {
-      evictPurePythonCallers(loadedImports);
+    if (needed.length > 0) {
+      const loadedImports = importsForPackages(needed);
+      await loadNeededPackages(needed);
+      if (decision.rule === 'library') {
+        evictPurePythonCallers(loadedImports);
+      }
+    }
+    if (missingFonts.length > 0) {
+      await loadFonts(missingFonts, isMatplotlibLoaded());
     }
   }
 }
@@ -1216,6 +1436,10 @@ export function buildPyodideWorkerSource(): string {
     .split('__PYTHON_RUNNER_JSON__').join(JSON.stringify(PYTHON_RUNNER))
     .split('__PYTHON_PREFLIGHT_JSON__').join(JSON.stringify(PYTHON_PREFLIGHT))
     .split('__PYTHON_PROBE_JSON__').join(JSON.stringify(PYTHON_PROBE))
+    .split('__PYTHON_FONT_CONFIG_JSON__').join(JSON.stringify(PYTHON_FONT_CONFIG))
+    .split('__PYODIDE_FONT_FILES_JSON__').join(JSON.stringify(PYODIDE_FONT_FILES))
+    .split('__COLLECT_NEEDED_FONTS_JS__').join(collectNeededFonts.toString())
+    .split('__COLLECT_MISSING_FONTS_JS__').join(collectMissingFontsFromError.toString())
     .split('__REPLAY_CLASSIFIER_JS__').join(classifyPyodideReplay.toString())
     .split('__PYODIDE_MAX_REPLAYS__').join(String(PYODIDE_MAX_REPLAYS))
     .split('__PYODIDE_WASM_UNAVAILABLE_JSON__').join(JSON.stringify(PYODIDE_WASM_UNAVAILABLE_MESSAGE))

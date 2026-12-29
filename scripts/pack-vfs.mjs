@@ -483,6 +483,235 @@ for (let index = 0; index < pyodidePackages.length; index += 1) {
   wheelTotalBytes += bytes.byteLength
 }
 
+// Seven static SIL OFL 1.1 CJK TrueType fonts loaded lazily by the Pyodide
+// worker (never bundled into the VFS image or OPFS). Every byte is verified
+// against PYODIDE_FONTS_INTEGRITY by the Worker fetch interceptor.
+const pyodideFonts = JSON.parse(readFileSync(join(root, 'scripts', 'pyodide-fonts.json'), 'utf8'))
+if (!Array.isArray(pyodideFonts) || pyodideFonts.length === 0) {
+  throw new Error('VFS pack failed: scripts/pyodide-fonts.json must be a non-empty array')
+}
+const fontNames = new Set()
+const fontUrls = new Set()
+const fontShas = new Set()
+for (const [index, entry] of pyodideFonts.entries()) {
+  const where = `scripts/pyodide-fonts.json[${index}]`
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`VFS pack failed: ${where} must be an object`)
+  }
+  for (const field of ['name', 'url', 'license', 'role']) {
+    if (!isNonEmptyString(entry[field])) {
+      throw new Error(`VFS pack failed: ${where}.${field} must be a non-empty string`)
+    }
+  }
+  if (!/^[A-Za-z0-9_-]+\.ttf$/u.test(entry.name)) {
+    throw new Error(`VFS pack failed: ${where}.name must be a plain .ttf filename`)
+  }
+  if (entry.license !== 'OFL-1.1') {
+    throw new Error(`VFS pack failed: ${where}.license must be OFL-1.1`)
+  }
+  if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(entry.sha256)) {
+    throw new Error(`VFS pack failed: ${where}.sha256 must be 64 lowercase hex characters`)
+  }
+  let parsedUrl
+  try { parsedUrl = new URL(entry.url) } catch { parsedUrl = undefined }
+  if (parsedUrl === undefined || parsedUrl.protocol !== 'https:') {
+    throw new Error(`VFS pack failed: ${where}.url must be an https URL`)
+  }
+  if (fontNames.has(entry.name)) {
+    throw new Error(`VFS pack failed: duplicate Pyodide font name ${entry.name}`)
+  }
+  if (fontUrls.has(entry.url)) {
+    throw new Error(`VFS pack failed: duplicate Pyodide font URL ${entry.url}`)
+  }
+  if (fontShas.has(entry.sha256)) {
+    throw new Error(`VFS pack failed: duplicate Pyodide font SHA-256 ${entry.sha256}`)
+  }
+  fontNames.add(entry.name)
+  fontUrls.add(entry.url)
+  fontShas.add(entry.sha256)
+}
+const fontCacheDir = process.env.DSH_PYODIDE_FONT_CACHE ?? join(root, '.cache', 'pyodide-fonts')
+mkdirSync(fontCacheDir, { recursive: true })
+const MAX_FONT_BYTES = 25 * 1024 * 1024
+const hasTrueTypeMagic = (bytes) => {
+  if (bytes.byteLength < 4) return false
+  const magic = `${bytes[0].toString(16).padStart(2, '0')}${bytes[1].toString(16).padStart(2, '0')}${bytes[2].toString(16).padStart(2, '0')}${bytes[3].toString(16).padStart(2, '0')}`
+  return magic === '00010000' || magic === '74727565'
+}
+const validateFontBytes = (entry, bytes) => {
+  if (bytes.byteLength >= MAX_FONT_BYTES) {
+    throw new Error(`VFS pack failed: ${entry.name} exceeds the 25 MiB asset limit (${bytes.byteLength} bytes)`)
+  }
+  if (!hasTrueTypeMagic(bytes)) {
+    throw new Error(`VFS pack failed: ${entry.name} is not a TrueType font (bad magic header)`)
+  }
+  const actual = sha256(bytes)
+  if (actual !== entry.sha256) {
+    const mismatch = new Error(`VFS pack failed: ${entry.name} SHA-256 mismatch (expected ${entry.sha256}, got ${actual})`)
+    mismatch.noRetry = true
+    throw mismatch
+  }
+}
+const resolveFontBytes = async (entry) => {
+  const cachePath = join(fontCacheDir, entry.name)
+  if (existsSync(cachePath)) {
+    const cached = new Uint8Array(readFileSync(cachePath))
+    try {
+      validateFontBytes(entry, cached)
+      return cached
+    } catch {
+      // Corrupt/stale cache entry: fall through and re-download.
+    }
+  }
+  let lastError
+  for (let attempt = 0; attempt <= 2; attempt += 1) {
+    try {
+      const response = await fetch(entry.url)
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      validateFontBytes(entry, bytes)
+      writeFileSync(cachePath, bytes)
+      return bytes
+    } catch (error) {
+      if (error && error.noRetry === true) throw error
+      lastError = error
+      if (attempt < 2) await sleep(200 * (attempt + 1))
+    }
+  }
+  throw new Error(`VFS pack failed: could not download ${entry.name}: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
+}
+const fontBytesByIndex = new Array(pyodideFonts.length)
+let fontCursor = 0
+const fontWorker = async () => {
+  for (;;) {
+    const index = fontCursor
+    fontCursor += 1
+    if (index >= pyodideFonts.length) return
+    fontBytesByIndex[index] = await resolveFontBytes(pyodideFonts[index])
+  }
+}
+await Promise.all(Array.from({ length: Math.min(4, pyodideFonts.length) }, () => fontWorker()))
+mkdirSync(join(pyodideRoot, 'fonts'), { recursive: true })
+const pyodideFontsIntegrity = {}
+const pyodideFontFiles = {}
+let fontTotalBytes = 0
+for (let index = 0; index < pyodideFonts.length; index += 1) {
+  const entry = pyodideFonts[index]
+  const bytes = fontBytesByIndex[index]
+  const stem = entry.name.slice(0, -'.ttf'.length)
+  const relative = `fonts/${stem}.${entry.sha256.slice(0, 12)}.ttf`
+  writeFileSync(join(pyodideRoot, relative), bytes)
+  pyodideFontsIntegrity[relative] = entry.sha256
+  pyodideFontFiles[entry.name] = relative
+  fontTotalBytes += bytes.byteLength
+}
+const SIL_OFL_1_1_TEXT = `This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://openfontlicense.org
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+`
+const fontLicenseText = [
+  'Bundled CJK fonts (SIL Open Font License 1.1)',
+  '',
+  'Google Noto fonts:',
+  "- Noto Sans SC, Noto Sans JP, Noto Sans KR: (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.",
+  '- Noto Serif SC: (c) 2017-2024 Adobe (http://www.adobe.com/).',
+  'LXGW WenKai Lite:',
+  "- Copyright 2021-2026 LXGW (https://github.com/lxgw/LxgwWenKai-Lite), with Reserved Font Name '霞鹜', '霞鶩', '落霞孤鹜', '落霞孤鶩' and 'LXGW'.",
+  '- Copyright 2020 The Klee Project Authors (https://github.com/fontworks-fonts/Klee)',
+  '',
+  SIL_OFL_1_1_TEXT,
+  '',
+].join('\n')
+writeFileSync(join(pyodideRoot, 'fonts', 'OFL-1.1.txt'), fontLicenseText)
+
 // Self-hosted Newsreader Medium (SIL OFL) for the Warm Editorial Paper brand.
 const newsreaderDir = dirname(require.resolve('@fontsource/newsreader/package.json'))
 const newsreaderFontSource = join(newsreaderDir, 'files', 'newsreader-latin-500-normal.woff2')
@@ -513,6 +742,14 @@ const pyodideWheelLines = Object.keys(pyodideWheelsIntegrity)
   .sort()
   .map(key => `  ${JSON.stringify(key)}: ${JSON.stringify(pyodideWheelsIntegrity[key])},`)
   .join('\n')
+const pyodideFontLines = Object.keys(pyodideFontsIntegrity)
+  .sort()
+  .map(key => `  ${JSON.stringify(key)}: ${JSON.stringify(pyodideFontsIntegrity[key])},`)
+  .join('\n')
+const pyodideFontFileLines = Object.keys(pyodideFontFiles)
+  .sort()
+  .map(key => `  ${JSON.stringify(key)}: ${JSON.stringify(pyodideFontFiles[key])},`)
+  .join('\n')
 const generated = `// Generated by scripts/pack-vfs.mjs. Do not edit. 
 export const VFS_INTEGRITY = {
   imageFile: ${JSON.stringify(imageFile)},
@@ -537,6 +774,14 @@ ${pyodideLines}
 export const PYODIDE_WHEELS_INTEGRITY: Readonly<Record<string, string>> = {
 ${pyodideWheelLines}
 } as const
+
+export const PYODIDE_FONTS_INTEGRITY: Readonly<Record<string, string>> = {
+${pyodideFontLines}
+} as const
+
+export const PYODIDE_FONT_FILES: Readonly<Record<string, string>> = {
+${pyodideFontFileLines}
+} as const
 `
 mkdirSync(join(root, 'src', 'generated'), { recursive: true })
 writeFileSync(join(root, 'src', 'generated', 'vfs-integrity.ts'), generated)
@@ -557,6 +802,8 @@ for (const [key, value] of Object.entries(pyodideIntegrity)) {
 }
 console.log(`  pyodide total: ${pyodideBytes} bytes (${mb(pyodideBytes)})`)
 console.log(`  pyodide wheels: ${pyodidePackages.length} files (${wheelTotalBytes} bytes, ${mb(wheelTotalBytes)})`)
+console.log(`  pyodide fonts: ${pyodideFonts.length} files (${fontTotalBytes} bytes, ${mb(fontTotalBytes)})`)
+console.log(`  pyodide font license: public/pyodide/fonts/OFL-1.1.txt (${fontLicenseText.length} chars)`)
 console.log(`  font: public/fonts/newsreader-latin-500-v1.woff2 (${newsreaderFontBytes.byteLength} bytes)`)
 console.log(`  font license: public/fonts/Newsreader-OFL.txt (${readFileSync(newsreaderLicenseSource).byteLength} bytes)`)
 console.log(`  font inter: public/fonts/inter-latin-wght-v1.woff2 (${interFontBytes.byteLength} bytes)`)

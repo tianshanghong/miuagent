@@ -285,7 +285,7 @@ describe('free pool guardrails', () => {
   it('accepts a 300 KB free-pool message under the default 1 MiB limit and returns actionable 413 above it', async () => {
     expect(FREE_MAX_BODY_BYTES).toBe(1024 * 1024)
     expect(FREE_ASR_MAX_BODY_BYTES).toBe(6 * 1024 * 1024)
-    expect(BYOK_MAX_BODY_BYTES).toBe(6 * 1024 * 1024)
+    expect(BYOK_MAX_BODY_BYTES).toBe(24 * 1024 * 1024)
     const { app } = makeApp()
     const token = await getToken(app)
     const body = messagesBody({ padding: 'x'.repeat(300 * 1024) })
@@ -939,10 +939,10 @@ describe('Cloudflare production entry, config and extension packaging', () => {
 
   it('serves downloads as 200 without forcing immutable caching in security headers', async () => {
     const headers = new Headers({ 'content-type': 'application/zip' })
-    applySecurityHeaders(headers, '/downloads/miuagent-companion-v0.1.0.zip')
+    applySecurityHeaders(headers, '/downloads/miuagent-companion-v0.1.1.zip')
     expect(headers.get('cache-control') ?? '').not.toContain('immutable')
     const zipResponse = await handleCloudflareRequest(
-      new Request('https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip'),
+      new Request('https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip'),
       {
         ...cfBase,
         ASSETS: {
@@ -1161,14 +1161,31 @@ describe('BYOK passthrough and header whitelist', () => {
     expect(seenApiKey).toBeNull()
   })
 
-  it('rejects BYOK bodies over 6 MB with 413', async () => {
+  it('allows BYOK bodies above 6 MiB up to the 24 MiB limit and rejects oversized bodies with actionable 413', async () => {
+    expect(BYOK_MAX_BODY_BYTES).toBe(24 * 1024 * 1024)
     const { app } = makeApp({ UPSTREAM_MODE: 'mock' })
-    const response = await app.request('http://localhost/anthropic/messages', {
+    const request = async (size: number): Promise<Response> => app.request('http://localhost/anthropic/messages', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': 'test-key-test' },
-      body: 'x'.repeat(6 * 1024 * 1024 + 1),
+      body: 'x'.repeat(size),
     }, envFor(IP_A))
-    expect(response.status).toBe(413)
+    const large = await request(8 * 1024 * 1024)
+    expect(large.status).toBe(200)
+    await large.text()
+    const atLimit = await request(24 * 1024 * 1024)
+    expect(atLimit.status).toBe(200)
+    await atLimit.text()
+    const tooLarge = await request(24 * 1024 * 1024 + 1)
+    expect(tooLarge.status).toBe(413)
+    const error = await tooLarge.json() as { error: { message: string; code?: string } }
+    expect(error.error.code).toBe('body_too_large')
+    expect(error.error.message).toBe('Request body too large (exceeds BYOK proxy limit); start a new session or remove large image attachments.')
+
+    // The free pool keeps its 1 MiB anti-abuse ceiling regardless of BYOK's limit.
+    const token = await getToken(app)
+    const freeTooLarge = await freeRequest(app, token, IP_A, JSON.stringify({ model: 'deepseek-flash', padding: 'x'.repeat(1024 * 1024) }))
+    expect(freeTooLarge.status).toBe(413)
+    expect((await freeTooLarge.json() as { error: { message: string } }).error.message).toContain('Free tier request body limit exceeded')
   })
 
   it('returns a generic error without stack details for upstream 5xx', async () => {

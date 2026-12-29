@@ -3,7 +3,7 @@
  * same-origin verified asset loader, Landlock-bounded VFS snapshot builder,
  * environment sanitizer, and authoritative writeback validator.
  */
-import { PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY } from '../generated/vfs-integrity.ts'
+import { PYODIDE_FONTS_INTEGRITY, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY } from '../generated/vfs-integrity.ts'
 import type { PyodideAssetBundle, PyodideFsChange, PyodideSnapshotFile } from '../shared/protocol.ts'
 import { isCredentialsPath } from './opfs.ts'
 
@@ -11,6 +11,7 @@ export const PYODIDE_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 export const PYODIDE_MAX_FILE_BYTES = 25 * 1024 * 1024
 export const PYODIDE_MAX_FILES = 2000
 export const PYODIDE_MAX_CHANGES = 500
+export const PYODIDE_DEFAULT_MAX_WHEEL_CACHE_BYTES = 48 * 1024 * 1024
 
 export interface PyodideQuotaLimits {
   readonly maxFiles?: number
@@ -390,7 +391,7 @@ export interface PyodideAssetLoader {
 export function createPyodideAssetLoader(options: PyodideAssetLoaderOptions): PyodideAssetLoader {
   const fetchImpl = options.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
   const base = options.origin.replace(/\/+$/u, '')
-  const maxWheelCacheBytes = options.maxWheelCacheBytes ?? 32 * 1024 * 1024
+  const maxWheelCacheBytes = options.maxWheelCacheBytes ?? PYODIDE_DEFAULT_MAX_WHEEL_CACHE_BYTES
   let cached: Record<string, Uint8Array> | undefined
   let inflight: Promise<Record<string, Uint8Array>> | undefined
   const wheelCache = new Map<string, Uint8Array>()
@@ -497,8 +498,8 @@ export function createPyodideAssetLoader(options: PyodideAssetLoaderOptions): Py
     async loadWheels(files: readonly string[]): Promise<Record<string, ArrayBuffer>> {
       const unique = [...new Set(files)]
       for (const file of unique) {
-        if (!Object.hasOwn(PYODIDE_WHEELS_INTEGRITY, file)) {
-          throw new Error(`pyodide wheel is not allowed: ${file}`)
+        if (!Object.hasOwn(PYODIDE_WHEELS_INTEGRITY, file) && !Object.hasOwn(PYODIDE_FONTS_INTEGRITY, file)) {
+          throw new Error(`pyodide asset is not allowed: ${file}`)
         }
       }
       const bytesByFile = await Promise.all(unique.map(async file => [file, await fetchWheel(file)] as const))

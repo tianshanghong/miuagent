@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { crc32, inflateRawSync } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   VAULT_REF_PREFIX, extractVaultRefSentinels, isDshWebControlFrame, parseVaultRefSentinel,
   substituteVaultRefSentinels, vaultRefSentinel,
@@ -733,9 +733,15 @@ describe('page MCP bridge and MV3 companion extension', () => {
     const background = readFileSync(resolve(root, 'background.js'), 'utf8')
     const core = readFileSync(resolve(root, 'bridge-core.js'), 'utf8')
     const readme = readFileSync(resolve(root, 'README.md'), 'utf8')
+    expect(manifest.version).toBe('0.1.1')
     expect(content).toContain('chrome.runtime.connect')
     expect(content).toContain("name: 'dsh-mcp-bridge'")
     expect(content).toContain('window.postMessage')
+    expect(content).toContain('const KEEPALIVE_INTERVAL_MS = 20_000')
+    expect(content).toContain("type: 'keepalive'")
+    expect(content).toContain('clearInterval(entry.keepaliveTimer)')
+    expect(background).toContain("message.type === 'keepalive'")
+    expect(background).toContain("type: 'keepalive'")
     expect(background).toContain('credentials: \'omit\'')
     expect(background).toContain('redirect: \'error\'')
     expect(background).toContain('AbortController')
@@ -795,6 +801,179 @@ describe('page MCP bridge and MV3 companion extension', () => {
 })
 
 
+describe('MV3 companion extension 20s keepalive heartbeat', () => {
+  it('sends keepalives at 20s/40s/60s, echoes through background, leaks no window frames, and clears timers on every termination path', () => {
+    vi.useFakeTimers()
+    const root = resolve(process.cwd(), 'extension')
+    const coreSource = readFileSync(resolve(root, 'bridge-core.js'), 'utf8')
+    const contentSource = readFileSync(resolve(root, 'content.js'), 'utf8')
+    const backgroundSource = readFileSync(resolve(root, 'background.js'), 'utf8')
+    new Function(coreSource)()
+    const coreApi = (globalThis as unknown as { DshMcpBridgeCore: {
+      CHANNEL: string
+      PAGE_SOURCE: string
+      EXTENSION_SOURCE: string
+    } }).DshMcpBridgeCore
+    try {
+      const origin = 'http://127.0.0.1:8791'
+      const runtimeId = 'test-extension-runtime'
+      const windowListeners = new Set<(event: MessageEvent) => void>()
+      const pageMessages: Array<Record<string, unknown>> = []
+      const fakeWindow: Record<string, unknown> = {
+        location: { origin },
+        addEventListener(type: string, listener: (event: MessageEvent) => void) {
+          if (type === 'message') windowListeners.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: MessageEvent) => void) {
+          if (type === 'message') windowListeners.delete(listener)
+        },
+        postMessage(message: Record<string, unknown>) {
+          pageMessages.push(message)
+        },
+      }
+      const emitFromPage = (data: Record<string, unknown>): void => {
+        for (const listener of [...windowListeners]) {
+          listener({ source: fakeWindow, origin, data } as unknown as MessageEvent)
+        }
+      }
+
+      const contentToBackground = new Set<(message: Record<string, unknown>) => void>()
+      const backgroundToContent = new Set<(message: Record<string, unknown>) => void>()
+      const contentDisconnect = new Set<() => void>()
+      const backgroundDisconnect = new Set<() => void>()
+      const contentSent: Array<Record<string, unknown>> = []
+      const backgroundSent: Array<Record<string, unknown>> = []
+      let throwOnKeepalive = false
+      let connectHandler: ((port: Record<string, unknown>) => void) | undefined
+      const contentPort: Record<string, unknown> = {
+        postMessage(message: Record<string, unknown>) {
+          if (throwOnKeepalive && message.type === 'keepalive') throw new Error('port closed')
+          contentSent.push(message)
+          for (const listener of [...contentToBackground]) listener(message)
+        },
+        disconnect() {
+          for (const listener of [...backgroundDisconnect]) listener()
+        },
+        onMessage: {
+          addListener(listener: (message: Record<string, unknown>) => void) { backgroundToContent.add(listener) },
+        },
+        onDisconnect: {
+          addListener(listener: () => void) { contentDisconnect.add(listener) },
+        },
+      }
+      const backgroundPort: Record<string, unknown> & {
+        postMessage(message: Record<string, unknown>): void
+        disconnect(): void
+      } = {
+        name: 'dsh-mcp-bridge',
+        sender: { id: runtimeId, url: `${origin}/` },
+        postMessage(message: Record<string, unknown>) {
+          backgroundSent.push(message)
+          for (const listener of [...backgroundToContent]) listener(message)
+        },
+        disconnect() {
+          for (const listener of [...contentDisconnect]) listener()
+        },
+        onMessage: {
+          addListener(listener: (message: Record<string, unknown>) => void) { contentToBackground.add(listener) },
+        },
+        onDisconnect: {
+          addListener(listener: () => void) { backgroundDisconnect.add(listener) },
+        },
+      }
+      const chromeStub = {
+        runtime: {
+          id: runtimeId,
+          connect() {
+            connectHandler?.(backgroundPort)
+            return contentPort
+          },
+          onConnect: {
+            addListener(handler: (port: Record<string, unknown>) => void) { connectHandler = handler },
+          },
+        },
+      }
+      const slowFetch = vi.fn(() => new Promise<Response>(() => {}))
+      new Function('importScripts', 'self', 'chrome', 'fetch', backgroundSource)(
+        () => {},
+        { DshMcpBridgeCore: coreApi },
+        chromeStub,
+        slowFetch,
+      )
+      new Function('window', 'chrome', contentSource)(fakeWindow, chromeStub)
+
+      const startRequest = (id: number): void => {
+        emitFromPage({
+          channel: coreApi.CHANNEL,
+          source: coreApi.PAGE_SOURCE,
+          type: 'fetch',
+          id,
+          url: 'https://mcp.example/slow',
+          method: 'GET',
+          headers: [],
+          body: null,
+        })
+      }
+      const keepalives = (messages: Array<Record<string, unknown>>, id: number): Array<Record<string, unknown>> =>
+        messages.filter(message => message.type === 'keepalive' && message.id === id)
+
+      // Slow 65s fetch: per-request keepalive fires at 20s, 40s and 60s.
+      startRequest(1)
+      expect(vi.getTimerCount()).toBe(1)
+      expect(slowFetch).toHaveBeenCalledTimes(1)
+      expect(keepalives(contentSent, 1)).toHaveLength(0)
+      vi.advanceTimersByTime(19_999)
+      expect(keepalives(contentSent, 1)).toHaveLength(0)
+      vi.advanceTimersByTime(1)
+      expect(keepalives(contentSent, 1)).toHaveLength(1)
+      vi.advanceTimersByTime(20_000)
+      expect(keepalives(contentSent, 1)).toHaveLength(2)
+      vi.advanceTimersByTime(25_000)
+      expect(keepalives(contentSent, 1)).toHaveLength(3)
+      expect(keepalives(backgroundSent, 1)).toHaveLength(3)
+      expect(pageMessages.some(message => message.type === 'keepalive')).toBe(false)
+      expect(slowFetch).toHaveBeenCalledTimes(1)
+
+      // Termination 1: end frame releases the timer.
+      backgroundPort.postMessage({ type: 'end', id: 1 })
+      expect(pageMessages.some(message => message.type === 'end' && message.id === 1)).toBe(true)
+      expect(vi.getTimerCount()).toBe(0)
+      vi.advanceTimersByTime(60_000)
+      expect(keepalives(contentSent, 1)).toHaveLength(3)
+
+      // Termination 2: error frame releases the timer.
+      startRequest(2)
+      expect(vi.getTimerCount()).toBe(1)
+      backgroundPort.postMessage({ type: 'error', id: 2, message: 'upstream failed' })
+      expect(pageMessages.some(message => message.type === 'error' && message.id === 2)).toBe(true)
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Termination 3: page abort releases the timer.
+      startRequest(3)
+      expect(vi.getTimerCount()).toBe(1)
+      emitFromPage({ channel: coreApi.CHANNEL, source: coreApi.PAGE_SOURCE, type: 'abort', id: 3 })
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Termination 4: port disconnect releases the timer.
+      startRequest(4)
+      expect(vi.getTimerCount()).toBe(1)
+      backgroundPort.disconnect()
+      expect(pageMessages.some(message => message.type === 'error' && message.id === 4)).toBe(true)
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Send failure catches and clears the keepalive timer as well.
+      startRequest(5)
+      expect(vi.getTimerCount()).toBe(1)
+      throwOnKeepalive = true
+      vi.advanceTimersByTime(20_000)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+      delete (globalThis as Record<string, unknown>).DshMcpBridgeCore
+    }
+  })
+})
+
 describe('production companion extension packaging', () => {
   function readTree(root: string, prefix = ''): Record<string, string> {
     const files: Record<string, string> = {}
@@ -820,12 +999,12 @@ describe('production companion extension packaging', () => {
     }
     const sourceRoot = resolve(process.cwd(), 'extension')
     const outputRoot = resolve(process.cwd(), 'dist', 'extension-prod')
-    const expectedZip = resolve(process.cwd(), 'public', 'downloads', 'miuagent-companion-v0.1.0.zip')
+    const expectedZip = resolve(process.cwd(), 'public', 'downloads', 'miuagent-companion-v0.1.1.zip')
     const sourceBefore = readTree(sourceRoot)
     const result = mod.buildProdExtension({ origin: 'https://miuagent.com' })
     expect(result.origin).toBe('https://miuagent.com')
     expect(result.outputDir).toBe(outputRoot)
-    expect(result.version).toBe('0.1.0')
+    expect(result.version).toBe('0.1.1')
     expect(result.zipPath).toBe(expectedZip)
     expect(result.zipBytes).toBeGreaterThan(0)
     expect(readTree(sourceRoot)).toEqual(sourceBefore)

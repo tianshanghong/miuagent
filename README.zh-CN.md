@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 - **一键运行 GitHub Skill：** [了解 GitHub Skill 工作流](#一键运行-github-skill) · [试跑 invoice-pdf-extractor →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **25 秒中文演示（YouTube 镜像）：** [观看实机演示（youtu.be/LfG_lfEl8xc）→](https://youtu.be/LfG_lfEl8xc)
 - **产品主页：** [DeepSeek Harness 网页版主页](https://miuagent.com/zh) · [English Overview](https://miuagent.com/)
-- **伴生扩展：** [Chrome 应用商店一键安装](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [离线包（.zip）](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip)
+- **伴生扩展：** [Chrome 应用商店一键安装](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [离线包（.zip）](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip)
 - **源码与协议：** [GitHub（tianshanghong/miuagent）](https://github.com/tianshanghong/miuagent) · MIT
 
 <details>
@@ -27,7 +27,7 @@ https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 - **打开网址即可开始：** 不需要安装器、不需要账号，也不需要单独启动 Agent 后端进程；可直接使用每日免费体验额度，也可接入自有 DeepSeek API Key。
 - **工作区留在本机：** OPFS 保存会话、工作区与设置，Local backup 可通过 `.tar.gz` 导出与恢复，更换浏览器或设备时也能迁移数据。
 - **浏览器里的完整 Shell 与终端：** 懒加载 Worker 运行 `just-bash`，支持 heredoc、循环与常用 Unix 工具；右侧栏交互式终端共享同一工作区，支持持久 cwd、环境变量、历史与补全。
-- **离线 Python 数据与文档能力：** 双层沙盒 Pyodide 提供 numpy、pandas、matplotlib、scipy、scikit-learn、PyMuPDF、openpyxl、python-docx、python-pptx、reportlab 等科学计算、数据与文档包，运行过程无需网络。
+- **离线 Python 数据与文档能力：** 双层沙盒 Pyodide 提供 numpy、pandas、matplotlib、scipy、scikit-learn、PyMuPDF、openpyxl、python-docx、python-pptx、reportlab 等科学计算、数据与文档包，并提供七款按需加载的 SIL OFL 中日韩 CJK 静态 TTF 字体，离线生成中文、日文、韩文 PDF 与图表。
 - **浏览器原生 PDF 渲染：** `document_render` 通过同源懒加载 PDF.js 与虚拟 `pdfinfo` / `pdftoppm` 命令渲染多页及 CJK PDF，无外部 CDN，也无需原生 Poppler 二进制。
 - **一键运行 GitHub Skill 与远端 MCP：** 可从 GitHub 加载标准纯文本 `SKILL.md` 技能包并经过安全审查卡预填会话，也可配置支持 CORS 的 Streamable HTTP MCP 或安装可选伴生扩展。
 
@@ -69,7 +69,7 @@ miuAgent 将用户数据保存在浏览器存储中，把凭据放入独立的�
 
 - **私有 IndexedDB 密钥保险库与哨兵：** BYOK DeepSeek API Key 与远端 MCP 密钥保存在独立私有 IndexedDB Vault 中；虚拟文件系统中的凭据文档只包含哨兵值，Agent 文件工具、Shell 命令、搜索和 Python 都无法读到真实密钥字节。
 - **Origin 绑定 MCP 且 SSRF = 0：** 每个 MCP 凭据绑定到配置的服务器 Origin；网关只代理 DeepSeek 原生端点，绝不代用户抓取任意第三方 URL。
-- **双层沙盒离线 Python：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备路径授权与容量配额，并且完全断网。核心包包括 `numpy`、`pandas`、`matplotlib`、`scipy`、`scikit-learn`、`PyMuPDF`、`openpyxl`、`python-docx`、`python-pptx`、`reportlab`；所有包由同源静态托管并强制 SHA-256 校验。
+- **双层沙盒离线 Python：** Pyodide 运行在严格 `sandbox="allow-scripts"` iframe 内的 WASM Worker 中，具备路径授权与容量配额，并且完全断网。核心包包括 `numpy`、`pandas`、`matplotlib`、`scipy`、`scikit-learn`、`PyMuPDF`、`openpyxl`、`python-docx`、`python-pptx`、`reportlab`；所有包由同源静态托管并强制 SHA-256 校验。七款 SIL OFL 1.1 CJK TTF 字体（`NotoSansSC`、`NotoSerifSC`、`LXGWWenKaiLite`、`NotoSansJP`、`NotoSansKR`）按需懒加载到 `/usr/share/fonts/cjk/`，供 `reportlab`、`fpdf2`、`Pillow` 与 `matplotlib` 直接引用。
 
   <details><summary>完整离线 Python 包清单</summary>
 
@@ -96,7 +96,7 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
 - **Chrome 应用商店（推荐）：** https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
-- **手动/离线下载（.zip）：** https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
+- **手动/离线下载（.zip）：** https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip
 - **源码审查：** [`extension/`](./extension)
 - **生产打包：** `npm run pack:extension -- --origin=https://<your-domain>`
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **15 个 Vitest 测试文件 / 285 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **21 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
+`npm test` 运行 **15 个 Vitest 测试文件 / 293 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **21 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线包加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复与伴生扩展桥接，并驱动 Browser Skill Runner 的离线 Mock 流程与浏览器零 `api.github.com` 请求。
 

@@ -823,7 +823,7 @@ describe('packed miuAgent brand assets', () => {
       for (const color of ['#EA4335', '#FBBC05', '#34A853', '#4285F4']) {
         expect(html).toContain(color)
       }
-      expect(html).toContain('/downloads/miuagent-companion-v0.1.0.zip')
+      expect(html).toContain('/downloads/miuagent-companion-v0.1.1.zip')
       expect(html).toContain('https://github.com/tianshanghong/miuagent')
       expect(html).toContain(sealPath)
       expect(html).toContain('/fonts/newsreader-latin-500-v1.woff2')
@@ -850,7 +850,7 @@ describe('packed miuAgent brand assets', () => {
         expect(onlineCount).toBeGreaterThanOrEqual(2)
         expect(onlineCount).toBeLessThanOrEqual(4)
       }
-      const downloadAnchor = /<a\b[^>]*href="\/downloads\/miuagent-companion-v0\.1\.0\.zip"[^>]*>/iu.exec(html)?.[0] ?? ''
+      const downloadAnchor = /<a\b[^>]*href="\/downloads\/miuagent-companion-v0\.1\.1\.zip"[^>]*>/iu.exec(html)?.[0] ?? ''
       expect(downloadAnchor).toMatch(/\bdownload\b/iu)
     }
     const previewPng = readFileSync(resolve(process.cwd(), 'public', 'workspace-preview.png'))
@@ -895,7 +895,7 @@ describe('packed miuAgent brand assets', () => {
     expect(llms).toContain('https://miuagent.com/app')
     expect(llms).toContain('https://github.com/tianshanghong/miuagent')
     expect(llms).toContain('https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea')
-    expect(llms).toContain('https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip')
+    expect(llms).toContain('https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip')
     expect(llms).toMatch(/\[[^\]]+\]\(https:\/\//u)
     expect(llms).toContain('/app?gh=')
     expect(llms.split('\n').filter(line => line.trim() !== '').length).toBeLessThanOrEqual(20)
@@ -973,6 +973,27 @@ describe('packed miuAgent brand assets', () => {
 })
 
 describe('miuagent-branding V2.9 Skill Runner bridge', () => {
+  it('documents lazy CJK font paths, web_fetch 404 guidance, SKILL.md paste install and /dsh/local private repo mounting in the runtime prompt', () => {
+    const pluginIndex = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'index.js'), 'utf8')
+    for (const name of [
+      'NotoSansSC-Regular.ttf', 'NotoSansSC-Bold.ttf', 'NotoSerifSC-Regular.ttf', 'NotoSerifSC-Bold.ttf',
+      'LXGWWenKaiLite-Regular.ttf', 'NotoSansJP-Regular.ttf', 'NotoSansKR-Regular.ttf',
+    ]) {
+      expect(pluginIndex, name).toContain(`/usr/share/fonts/cjk/${name}`)
+    }
+    expect(pluginIndex).toContain('/usr/share/fonts/cjk/')
+    expect(pluginIndex).toContain('reportlab, fpdf2, Pillow, and matplotlib')
+    expect(pluginIndex).toContain('auto-load')
+    expect(pluginIndex).toContain('do not scan system fonts')
+    expect(pluginIndex).toContain('web_fetch')
+    expect(pluginIndex).toContain('HTTP 404: failed to fetch URL')
+    expect(pluginIndex).toContain('request_id')
+    expect(pluginIndex).toContain('SKILL.md')
+    expect(pluginIndex).toContain('/dsh/home/skills/<name>/SKILL.md')
+    expect(pluginIndex).toContain('Add workspace')
+    expect(pluginIndex).toContain('/dsh/local')
+  })
+
   it('suppresses WelcomeModal during pending launch, renders bilingual Cloud Sandbox Pro footer link, and registers the session opener', async () => {
     const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
     expect(source).not.toMatch(/^\s*(?:import|export)\s/mu)

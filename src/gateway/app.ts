@@ -1483,7 +1483,7 @@ export function createGatewayApp(config: GatewayConfig): Hono {
         bodyBytes = await readBodyLimited(c.req.raw, config.byokMaxBodyBytes)
       } catch (error) {
         if (error instanceof BodyTooLargeError) {
-          return errorResponse(413, 'invalid_request_error', 'Request body too large', {}, 'body_too_large')
+          return errorResponse(413, 'invalid_request_error', 'Request body too large (exceeds BYOK proxy limit); start a new session or remove large image attachments.', {}, 'body_too_large')
         }
         throw error
       }

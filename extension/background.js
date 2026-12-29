@@ -23,6 +23,12 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onMessage.addListener((message) => {
     if (message === null || typeof message !== 'object') return
+    if (message.type === 'keepalive') {
+      if (active.has(message.id)) {
+        try { port.postMessage({ type: 'keepalive', id: message.id }) } catch { /* closed */ }
+      }
+      return
+    }
     if (message.type === 'abort') {
       const entry = active.get(message.id)
       if (entry !== undefined) {

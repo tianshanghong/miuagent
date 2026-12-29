@@ -7,6 +7,7 @@
 
   const core = globalThis.DshMcpBridgeCore
   const active = new Map()
+  const KEEPALIVE_INTERVAL_MS = 20_000
 
   function postToPage(message) {
     window.postMessage(Object.assign({
@@ -15,9 +16,17 @@
     }, message), window.location.origin)
   }
 
+  function clearKeepalive(entry) {
+    if (entry.keepaliveTimer !== null && entry.keepaliveTimer !== undefined) {
+      clearInterval(entry.keepaliveTimer)
+      entry.keepaliveTimer = null
+    }
+  }
+
   function release(id) {
     const entry = active.get(id)
     if (entry === undefined) return
+    clearKeepalive(entry)
     active.delete(id)
     try { entry.removed = true; entry.port.disconnect() } catch { /* port already closed */ }
   }
@@ -40,11 +49,23 @@
       postToPage({ type: 'error', id: data.id, message: error instanceof Error ? error.message : String(error) })
       return
     }
-    const entry = { port, id: data.id }
+    const entry = { port, id: data.id, keepaliveTimer: null }
     active.set(data.id, entry)
+    entry.keepaliveTimer = setInterval(() => {
+      if (entry.removed) return
+      try {
+        entry.port.postMessage({ type: 'keepalive', id: data.id })
+      } catch {
+        clearKeepalive(entry)
+        if (active.get(data.id) === entry) active.delete(data.id)
+        entry.removed = true
+        try { entry.port.disconnect() } catch { /* port already closed */ }
+      }
+    }, KEEPALIVE_INTERVAL_MS)
     port.onMessage.addListener((message) => {
       if (entry.removed) return
       if (message === null || typeof message !== 'object') return
+      if (message.type === 'keepalive') return
       if (message.type === 'head') {
         postToPage({ type: 'head', id: data.id, status: message.status, statusText: message.statusText, headers: message.headers })
       } else if (message.type === 'chunk') {
@@ -58,6 +79,7 @@
       }
     })
     port.onDisconnect.addListener(() => {
+      clearKeepalive(entry)
       if (entry.removed) return
       const wasActive = active.get(data.id) === entry
       active.delete(data.id)
@@ -90,6 +112,7 @@
       const entry = active.get(data.id)
       if (entry === undefined) return
       entry.removed = true
+      clearKeepalive(entry)
       active.delete(data.id)
       try { entry.port.postMessage({ type: 'abort', id: data.id }) } catch { /* port closed */ }
       try { entry.port.disconnect() } catch { /* port closed */ }

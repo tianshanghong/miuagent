@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 - **Run a GitHub Skill:** [How GitHub Skills work](#run-any-github-skill-in-one-click) · [Try invoice-pdf-extractor →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **26s Live Demo (YouTube mirror):** [Watch on YouTube (`youtu.be/i_ubWpl35JY`) →](https://youtu.be/i_ubWpl35JY)
 - **Overview:** [miuAgent — Run DeepSeek Harness Online](https://miuagent.com/) · [DeepSeek Harness 网页版（中文）](https://miuagent.com/zh)
-- **Companion Extension:** [Install from Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [Manual .zip](https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip)
+- **Companion Extension:** [Install from Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [Manual .zip](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip)
 - **Source & License:** [GitHub (`tianshanghong/miuagent`)](https://github.com/tianshanghong/miuagent) · MIT
 
 <details>
@@ -27,7 +27,7 @@ https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 - **Open a URL and start working:** there is no installer, no account, and no separate backend process for the agent runtime. Use the built-in daily free allowance or connect your own DeepSeek API key.
 - **Your workspace stays on your device:** OPFS stores sessions, workspaces, and settings locally, while Local backup exports and restores portable `.tar.gz` archives when you move between browsers or devices.
 - **Full shell and terminal in the browser:** a lazy Worker runs `just-bash` with heredocs, loops, and Unix tools, while the right-sidebar interactive terminal shares the same workspace with persistent cwd, environment, history, and completion.
-- **Offline Python for data and documents:** double-sandboxed Pyodide provides scientific, data, and document packages such as numpy, pandas, matplotlib, scipy, scikit-learn, PyMuPDF, openpyxl, python-docx, python-pptx, and reportlab without network access.
+- **Offline Python for data and documents:** double-sandboxed Pyodide provides scientific, data, and document packages such as numpy, pandas, matplotlib, scipy, scikit-learn, PyMuPDF, openpyxl, python-docx, python-pptx, and reportlab, plus seven lazily loaded SIL OFL CJK TTF fonts for Chinese, Japanese, and Korean PDF and chart output without network access.
 - **Browser-native PDF rendering:** `document_render` renders multi-page and CJK PDFs through same-origin PDF.js behind virtual `pdfinfo` and `pdftoppm` commands, with no CDN and no native Poppler binary.
 - **One-click GitHub Skills and remote MCP:** load a standard plain-text `SKILL.md` bundle from GitHub with a review card and prefilled session, and connect Streamable HTTP MCP servers directly or through the optional companion extension.
 
@@ -69,7 +69,7 @@ miuAgent keeps user data in browser storage and credentials in a separate privat
 
 - **Private IndexedDB Key Vault & Sentinels:** BYOK DeepSeek API keys and remote MCP secrets live in a dedicated private IndexedDB vault. The virtual filesystem credentials file contains only sentinel values, so agent file tools, shell commands, search, and Python cannot read real key bytes.
 - **Origin-Bound MCP & SSRF = 0:** each MCP credential is pinned to its configured server origin. The gateway only proxies DeepSeek-native endpoints and never fetches arbitrary third-party URLs on the user's behalf.
-- **Double-Sandboxed Offline Python:** Pyodide runs in a WASM worker inside a strict `sandbox="allow-scripts"` iframe with path grants, quotas, and no network access. Core packages include `numpy`, `pandas`, `matplotlib`, `scipy`, `scikit-learn`, `PyMuPDF`, `openpyxl`, `python-docx`, `python-pptx`, and `reportlab`; all packages are served same-origin with SHA-256 verification.
+- **Double-Sandboxed Offline Python:** Pyodide runs in a WASM worker inside a strict `sandbox="allow-scripts"` iframe with path grants, quotas, and no network access. Core packages include `numpy`, `pandas`, `matplotlib`, `scipy`, `scikit-learn`, `PyMuPDF`, `openpyxl`, `python-docx`, `python-pptx`, and `reportlab`; all packages are served same-origin with SHA-256 verification. Seven SIL OFL 1.1 CJK TTF fonts (`NotoSansSC`, `NotoSerifSC`, `LXGWWenKaiLite`, `NotoSansJP`, `NotoSansKR`) are lazily loaded on demand under `/usr/share/fonts/cjk/` for `reportlab`, `fpdf2`, `Pillow`, and `matplotlib`.
 
   <details><summary>Included offline Python packages</summary>
 
@@ -96,7 +96,7 @@ Most remote MCP servers with proper CORS headers connect directly without an ext
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
 - **Chrome Web Store (recommended):** https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
-- **Manual / offline download (.zip):** https://miuagent.com/downloads/miuagent-companion-v0.1.0.zip
+- **Manual / offline download (.zip):** https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip
 - **Source review:** [`extension/`](./extension)
 - **Production packaging:** `npm run pack:extension -- --origin=https://<your-domain>`
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **15 Vitest files / 285 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **21 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, native VFS skill injection, overwrite, errors, ephemeral mode), right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
+`npm test` runs **15 Vitest files / 293 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **21 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, native VFS skill injection, overwrite, errors, ephemeral mode), right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline package loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner with zero browser `api.github.com` requests.
 

@@ -117,7 +117,7 @@ export interface PyodideSandboxOptions {
   readonly window?: Window
   /** Timeout for iframe handshake + worker bootstrap (default 180s). */
   readonly bootTimeoutMs?: number
-  /** Bounded byte LRU cap for resident wheel bytes (default 32 MiB). */
+  /** Bounded byte LRU cap for resident wheel/font bytes (default 48 MiB). */
   readonly maxWheelCacheBytes?: number
 }
 
@@ -166,7 +166,7 @@ export class PyodideSandbox {
     this.document = options.document ?? document
     this.window = options.window ?? window
     this.bootTimeoutMs = options.bootTimeoutMs ?? 180_000
-    this.maxWheelCacheBytes = options.maxWheelCacheBytes ?? 32 * 1024 * 1024
+    this.maxWheelCacheBytes = options.maxWheelCacheBytes ?? 48 * 1024 * 1024
   }
 
   handleWorkerFrame(frame: WorkerToPageFrame): void {
