@@ -1,20 +1,26 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { crc32, inflateRawSync } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  VAULT_REF_PREFIX, extractVaultRefSentinels, isDshWebControlFrame, parseVaultRefSentinel,
-  substituteVaultRefSentinels, vaultRefSentinel,
+  ANON_SENTINEL, VAULT_REF_PREFIX, VAULT_SENTINEL, extractVaultRefSentinels, isDshWebControlFrame,
+  parseVaultRefSentinel, substituteVaultRefSentinels, vaultRefSentinel,
 } from '../src/shared/protocol.ts'
 import { parseMcpConfigFromPatch, McpConfigRegistry } from '../src/worker/mcp-config.ts'
 import {
-  applyNamedRefsNow, classifyCredentialWritePath, getNamedRefEntry, getNamedRefs, getVaultSnapshot,
-  primeVault, processCredentialWrite, removeNamedRefsNow, sanitizeCredentialsText, scrubCredentialsText,
-  setByokApiKey, setNamedRef, type CredentialScrubState,
+  applyNamedRefsNow, classifyCredentialWritePath, deleteCredentialRecord, extractOAuthOriginsFromRecords,
+  getCredentialRecord, getNamedRefEntry, getNamedRefs, getPersistedOAuthOrigins, getVaultSnapshot,
+  listCredentialRecords, primeVault, processCredentialWrite, removeNamedRefsNow, sanitizeCredentialsText,
+  scrubCredentialsText, setByokApiKey, setCredentialRecord, setNamedRef, type CredentialScrubState,
+  type VaultCredentialRecord,
 } from '../src/worker/vault.ts'
 import { handleMcpBridgeFrame, installFetchInterceptor, isMcpBridgeFrame } from '../src/worker/fetch-interceptor.ts'
+import { BROWSER_EXECA_UNAVAILABLE_ERROR, createBrowserStaticModules } from '../src/worker/node-builtins.ts'
+import {
+  OAUTH_CALLBACK_CHANNEL, installOAuthCallbackBridge, isValidOAuthCallbackPath,
+} from '../src/web/oauth-callback-bridge.ts'
 import { dispatchWorkerControlFrame } from '../src/worker/control-router.ts'
 import { McpPageBridge, MCP_BRIDGE_CHANNEL, MCP_BRIDGE_READY_TIMEOUT_MS, MCP_BRIDGE_SOURCE_EXTENSION } from '../src/web/mcp-bridge.ts'
 import { base64ToBytes, bytesToBase64 } from '../src/shared/base64.ts'
@@ -74,6 +80,341 @@ describe('per-ref vault sentinels and credentials scrubbing', () => {
     expect((await getNamedRefEntry('MCP_TEST_ORIGIN_TOKEN'))?.origins).toEqual(['https://new.example'])
     removeNamedRefsNow(['MCP_TEST_ORIGIN_TOKEN'])
     expect(await getNamedRefEntry('MCP_TEST_ORIGIN_TOKEN')).toBeUndefined()
+  })
+})
+
+describe('vault-backed OAuth credential records', () => {
+  it('round-trips records with deep-clone isolation and never touches the credentials file', async () => {
+    const key = 'mcp-client/vault-record-test'
+    await deleteCredentialRecord(key)
+    const grant: VaultCredentialRecord = {
+      kind: 'grant',
+      payload: {
+        version: 1, type: 'mcp-oauth-grant', id: 'grant-1',
+        tokens: { access_token: 'access-secret', refresh_token: 'refresh-secret' },
+      },
+    }
+    await setCredentialRecord(key, grant)
+    const got = await getCredentialRecord(key)
+    expect(got).toEqual(grant)
+    const mutableGot = got as { payload: { tokens: { access_token: string } } }
+    mutableGot.payload.tokens.access_token = 'mutated'
+    expect((await getCredentialRecord(key))).toEqual(grant)
+
+    const listedEntry = (await listCredentialRecords()).find(entry => entry.key === key)
+    expect(listedEntry?.record).toEqual(grant)
+    ;(listedEntry?.record as { payload: { tokens: { refresh_token: string } } }).payload.tokens.refresh_token = 'mutated'
+    expect((await getCredentialRecord(key))).toEqual(grant)
+
+    const snapshot = await getVaultSnapshot()
+    ;(snapshot.credentialRecords[key] as { payload: { tokens: { access_token: string } } }).payload.tokens.access_token = 'mutated'
+    expect((await getCredentialRecord(key))).toEqual(grant)
+
+    const apiKeyRecord: VaultCredentialRecord = { kind: 'api-key', key: 'api-secret', env: { SOME_ENV: 'env-value' } }
+    await setCredentialRecord(key, apiKeyRecord)
+    expect(await getCredentialRecord(key)).toEqual(apiKeyRecord)
+    await expect(setCredentialRecord('Bad/Key', grant)).rejects.toThrow()
+    await expect(setCredentialRecord(key, { kind: 'unknown' } as unknown as VaultCredentialRecord)).rejects.toThrow()
+    expect(await deleteCredentialRecord(key)).toBe(true)
+    expect(await deleteCredentialRecord(key)).toBe(false)
+    expect(await getCredentialRecord(key)).toBeUndefined()
+    // Invalid keys never resolve records.
+    expect(await getCredentialRecord('bad key')).toBeUndefined()
+  })
+
+  it('extracts OAuth origins from persisted grants with origin filtering, server scoping, and a per-server cap of 8', async () => {
+    await primeVault()
+    const serverOrigin = 'https://mcp.oauth-records.example'
+    const now = Date.now()
+    const records: Record<string, VaultCredentialRecord> = {
+      'mcp-client/a': {
+        kind: 'grant',
+        payload: {
+          type: 'mcp-oauth-grant', serverUrl: `${serverOrigin}/mcp`, issuer: 'https://as.example/issuer',
+          metadata: {
+            token_endpoint: 'https://as.example/token',
+            registration_endpoint: 'http://127.0.0.1:4000/register',
+            revocation_endpoint: 'http://[::1]:4001/revoke',
+          },
+        },
+      },
+      'mcp-client/b': {
+        kind: 'grant',
+        payload: {
+          type: 'mcp-oauth-grant', serverUrl: `${serverOrigin}/mcp`, issuer: 'http://remote.example/issuer',
+          metadata: { token_endpoint: 'https://as.example/duplicate-token', registration_endpoint: 'http://localhost:4002/register' },
+        },
+      },
+      'mcp-client/other-server': {
+        kind: 'grant',
+        payload: {
+          type: 'mcp-oauth-grant', serverUrl: 'https://other.example/mcp', issuer: 'https://as.example/shared',
+        },
+      },
+      'mcp-client/non-grant': { kind: 'api-key', key: 'not-a-grant' },
+      'mcp-client/wrong-payload': { kind: 'grant', payload: { type: 'other' } },
+    }
+    const extracted = extractOAuthOriginsFromRecords(records, new Set([serverOrigin]))
+    expect(extracted.get(serverOrigin)).toEqual([
+      'https://as.example', 'http://127.0.0.1:4000', 'http://[::1]:4001', 'http://localhost:4002',
+    ])
+    expect(extracted.has('https://other.example')).toBe(false)
+
+    const cappedRecords: Record<string, VaultCredentialRecord> = {}
+    for (let recordIndex = 0; recordIndex < 3; recordIndex += 1) {
+      cappedRecords[`mcp-client/cap-${String(recordIndex)}`] = {
+        kind: 'grant',
+        payload: {
+          type: 'mcp-oauth-grant',
+          serverUrl: `${serverOrigin}/mcp`,
+          issuer: `https://as-${String(recordIndex * 4)}.example`,
+          metadata: {
+            token_endpoint: `https://as-${String(recordIndex * 4 + 1)}.example/token`,
+            registration_endpoint: `https://as-${String(recordIndex * 4 + 2)}.example/register`,
+            revocation_endpoint: `https://as-${String(recordIndex * 4 + 3)}.example/revoke`,
+          },
+        },
+      }
+    }
+    const capped = extractOAuthOriginsFromRecords(cappedRecords, new Set([serverOrigin]))
+    expect(capped.get(serverOrigin)).toHaveLength(8)
+    expect(capped.get(serverOrigin)).toEqual([
+      'https://as-0.example', 'https://as-1.example', 'https://as-2.example', 'https://as-3.example',
+      'https://as-4.example', 'https://as-5.example', 'https://as-6.example', 'https://as-7.example',
+    ])
+
+    const key = 'mcp-client/persisted-origins-test'
+    await setCredentialRecord(key, {
+      kind: 'grant',
+      payload: {
+        type: 'mcp-oauth-grant', serverUrl: `${serverOrigin}/mcp`, issuer: 'https://persisted-as.example',
+        metadata: { token_endpoint: 'https://persisted-as.example/token' },
+      },
+    })
+    expect(getPersistedOAuthOrigins(new Set([serverOrigin])).get(serverOrigin)).toContain('https://persisted-as.example')
+    await deleteCredentialRecord(key)
+    expect(getPersistedOAuthOrigins(new Set([serverOrigin])).get(serverOrigin) ?? []).not.toContain('https://persisted-as.example')
+    expect(now).toBeGreaterThan(0)
+  })
+})
+
+class FakeBridgeChannel {
+  readonly listeners = new Set<(event: { readonly data?: unknown }) => void>()
+  readonly messages: unknown[] = []
+  closed = false
+  addEventListener(type: 'message', listener: (event: { readonly data?: unknown }) => void): void {
+    if (type === 'message') this.listeners.add(listener)
+  }
+  removeEventListener(type: 'message', listener: (event: { readonly data?: unknown }) => void): void {
+    if (type === 'message') this.listeners.delete(listener)
+  }
+  postMessage(message: unknown): void {
+    this.messages.push(message)
+  }
+  close(): void {
+    this.closed = true
+  }
+  emit(data: unknown): void {
+    for (const listener of [...this.listeners]) listener({ data })
+  }
+}
+
+describe('OAuth callback BroadcastChannel bridge', () => {
+  it('validates callback paths, relays a scrubbed callback via tunnel.fetch, and replies status-only', async () => {
+    expect(isValidOAuthCallbackPath('/mcp/oauth/callback/AbC_123-z')).toBe(true)
+    expect(isValidOAuthCallbackPath(`/mcp/oauth/callback/${'a'.repeat(128)}`)).toBe(true)
+    expect(isValidOAuthCallbackPath(`/mcp/oauth/callback/${'a'.repeat(129)}`)).toBe(false)
+    for (const invalid of [
+      '/mcp/oauth/callback/', '/mcp/oauth/callback/bad.id', '/mcp/oauth/callback/../etc',
+      '/mcp/oauth/callback/a/b', '/other/path',
+    ]) {
+      expect(isValidOAuthCallbackPath(invalid), invalid).toBe(false)
+    }
+
+    const channel = new FakeBridgeChannel()
+    const calls: Array<{ input: URL | string; init?: RequestInit }> = []
+    const dispose = installOAuthCallbackBridge({
+      fetch: async (input, init) => {
+        calls.push({ input, init })
+        return new Response('<html>secret callback body</html>', { status: 200, headers: { 'content-type': 'text/html' } })
+      },
+    }, { origin: 'https://miuagent.com/', createChannel: name => {
+      expect(name).toBe(OAUTH_CALLBACK_CHANNEL)
+      return channel
+    } })
+    channel.emit({ type: 'callback-request', id: 'req-1', path: '/mcp/oauth/callback/abc_123', search: '?code=c&state=s' })
+    await expect.poll(() => channel.messages.length).toBe(1)
+    expect(calls).toEqual([{
+      input: 'https://miuagent.com/mcp/oauth/callback/abc_123?code=c&state=s',
+      init: { method: 'GET', cache: 'no-store' },
+    }])
+    expect(channel.messages[0]).toEqual({ type: 'callback-response', id: 'req-1', ok: true, status: 200 })
+    expect(JSON.stringify(channel.messages)).not.toContain('secret callback body')
+
+    // Invalid frames are ignored without fetching or replying.
+    channel.messages.length = 0
+    for (const frame of [
+      { type: 'callback-request', id: '', path: '/mcp/oauth/callback/abc', search: '' },
+      { type: 'callback-request', id: 'x', path: '/mcp/oauth/callback/../etc', search: '' },
+      { type: 'callback-request', id: 'x', path: '/mcp/oauth/callback/abc', search: 'code=1' },
+      { type: 'callback-request', id: 'x', path: '/mcp/oauth/callback/abc', search: `?x=${'a'.repeat(8192)}` },
+      { type: 'callback-request', id: 'x'.repeat(129), path: '/mcp/oauth/callback/abc', search: '' },
+      { type: 'other', id: 'x', path: '/mcp/oauth/callback/abc', search: '' },
+    ]) channel.emit(frame)
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 10))
+    expect(calls).toHaveLength(1)
+    expect(channel.messages).toHaveLength(0)
+
+    dispose()
+    expect(channel.closed).toBe(true)
+    channel.emit({ type: 'callback-request', id: 'late', path: '/mcp/oauth/callback/abc', search: '' })
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 10))
+    expect(calls).toHaveLength(1)
+
+    // Graceful no-op when BroadcastChannel is unavailable.
+    const noopDispose = installOAuthCallbackBridge({
+      fetch: async () => new Response('unreachable'),
+    }, { origin: 'https://miuagent.com', createChannel: () => undefined })
+    expect(() => noopDispose()).not.toThrow()
+
+    // Tunnel failures reply with ok:false status:500 and never throw.
+    const errorChannel = new FakeBridgeChannel()
+    const errorDispose = installOAuthCallbackBridge({
+      fetch: async () => { throw new Error('offline') },
+    }, { origin: 'https://miuagent.com', createChannel: () => errorChannel })
+    errorChannel.emit({ type: 'callback-request', id: 'err-1', path: '/mcp/oauth/callback/abc', search: '' })
+    await expect.poll(() => errorChannel.messages.length).toBe(1)
+    expect(errorChannel.messages[0]).toEqual({ type: 'callback-response', id: 'err-1', ok: false, status: 500 })
+    errorDispose()
+  })
+})
+
+describe('BrowserCredentialProvider vault record isolation', () => {
+  interface ProviderLike {
+    readRecord(key: string): Promise<VaultCredentialRecord | undefined>
+    describeRecord(key: string): Promise<Record<string, unknown>>
+    listRecords(): Promise<readonly { key: string; kind: string }[]>
+    modifyRecord(key: string, mutate: (current: VaultCredentialRecord | undefined) => Promise<VaultCredentialRecord | undefined>): Promise<VaultCredentialRecord | undefined>
+    deleteRecord(key: string): Promise<void>
+    resolve(ref: string): Promise<unknown>
+    describe(ref: string): Promise<Record<string, unknown>>
+    recordsClosed: boolean
+  }
+
+  async function loadProviderClass(): Promise<new (ctx: unknown, config: unknown) => ProviderLike> {
+    const moduleUrl = pathToFileURL(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'credentials.js')).href
+    const loaded = await import(/* @vite-ignore */ moduleUrl) as { default: new (ctx: unknown, config: unknown) => ProviderLike }
+    return loaded.default
+  }
+
+  function makeProviderCtx(): { ctx: Record<string, unknown>; recordEvents: string[] } {
+    const recordEvents: string[] = []
+    const ctx = {
+      reflect: { provide() {} },
+      get() { return undefined },
+      events: {
+        dispatch(_mode: string, args: unknown[]) {
+          if (args[0] === 'credentials/record-updated') return [(subject: string) => { recordEvents.push(subject) }]
+          return []
+        },
+      },
+      logger: { warn() {} },
+    }
+    return { ctx, recordEvents }
+  }
+
+  it('serializes record writes, emits events, isolates clones, validates without leaking secrets, and never writes .credentials.yaml', async () => {
+    const BrowserCredentialProvider = await loadProviderClass()
+    const tempDir = mkdtempSync(join(tmpdir(), 'dsh-browser-credential-'))
+    const credentialsPath = join(tempDir, '.credentials.yaml')
+    const backing = new Map<string, VaultCredentialRecord>()
+    const bridgeSymbol = Symbol.for('dsh-web.oauth-host-bridge')
+    const previousBridge = (globalThis as Record<symbol, unknown>)[bridgeSymbol]
+    const clone = (value: VaultCredentialRecord | undefined): VaultCredentialRecord | undefined =>
+      value === undefined ? undefined : JSON.parse(JSON.stringify(value)) as VaultCredentialRecord
+    ;(globalThis as Record<symbol, unknown>)[bridgeSymbol] = {
+      origin: 'https://miuagent.com',
+      readRecord: async (key: string) => clone(backing.get(key)),
+      listRecords: async () => [...backing.entries()].map(([key, record]) => ({ key, record: clone(record) })),
+      setRecord: async (key: string, record: VaultCredentialRecord) => { backing.set(key, clone(record) as VaultCredentialRecord) },
+      deleteRecord: async (key: string) => backing.delete(key),
+    }
+    try {
+      const { ctx, recordEvents } = makeProviderCtx()
+      const provider = new BrowserCredentialProvider(ctx, { path: credentialsPath, watch: false })
+      const key = 'mcp-client/oauth-provider'
+      expect(await provider.readRecord(key)).toBeUndefined()
+      expect(await provider.describeRecord(key)).toEqual({ configured: false, writable: true })
+      expect(await provider.listRecords()).toEqual([])
+
+      const order: string[] = []
+      const first = provider.modifyRecord(key, async (current) => {
+        order.push(`first:${String(current)}`)
+        await new Promise(resolvePromise => setTimeout(resolvePromise, 10))
+        return { kind: 'grant', payload: { type: 'mcp-oauth-grant', version: 1, tokens: { access_token: 'access-1' } } }
+      })
+      const second = provider.modifyRecord(key, async (current) => {
+        const version = (current as { payload?: { version?: number } } | undefined)?.payload?.version ?? 0
+        order.push(`second:${String(version)}`)
+        return { kind: 'grant', payload: { type: 'mcp-oauth-grant', version: version + 1, tokens: { access_token: 'access-2' } } }
+      })
+      const [firstResult, secondResult] = await Promise.all([first, second])
+      expect(order).toEqual(['first:undefined', 'second:1'])
+      expect((secondResult as { payload: { version: number } } | undefined)?.payload.version).toBe(2)
+      expect(recordEvents).toEqual([key, key])
+      expect((await provider.describeRecord(key))).toEqual({ configured: true, kind: 'grant', writable: true })
+      expect(await provider.listRecords()).toEqual([{ key, kind: 'grant' }])
+      ;(firstResult as { payload: { tokens: { access_token: string } } } | undefined)!.payload.tokens.access_token = 'mutated'
+      expect(((await provider.readRecord(key)) as { payload: { tokens: { access_token: string } } } | undefined)?.payload.tokens.access_token).toBe('access-2')
+
+      // Returning undefined from mutate leaves the record untouched and emits nothing.
+      const eventsBeforeNoop = recordEvents.length
+      expect(await provider.modifyRecord(key, async () => undefined)).toEqual(backing.get(key))
+      expect(recordEvents).toHaveLength(eventsBeforeNoop)
+
+      // Invalid records are rejected without quoting secret values.
+      const secret = 'super-secret-value-xyz'
+      let invalidMessage = ''
+      try {
+        await provider.modifyRecord(key, async () => ({ kind: 'api-key', key: '', env: { SECRET_NAME: secret } }))
+      } catch (error) {
+        invalidMessage = error instanceof Error ? error.message : String(error)
+      }
+      expect(invalidMessage).toContain('Invalid credential record')
+      expect(invalidMessage).not.toContain(secret)
+      await expect(provider.modifyRecord(key, async () => ({ kind: 'grant', payload: { n: Number.NaN } })))
+        .rejects.toThrow(/Invalid credential record/)
+      await expect(provider.modifyRecord(key, async () => ({ kind: 'grant', payload: undefined })))
+        .rejects.toThrow(/Invalid credential record/)
+      await expect(provider.modifyRecord('bad key', async () => undefined)).rejects.toThrow()
+
+      // deleteRecord is a no-op when absent and notifies when present.
+      const eventsBeforeAbsentDelete = recordEvents.length
+      await provider.deleteRecord('mcp-client/absent')
+      expect(recordEvents).toHaveLength(eventsBeforeAbsentDelete)
+      await provider.deleteRecord(key)
+      expect(recordEvents).toHaveLength(eventsBeforeAbsentDelete + 1)
+      expect(backing.has(key)).toBe(false)
+
+      // Refs: methods remain delegated to LocalCredentialProvider and do not touch the file.
+      expect(await provider.resolve('MCP_UNSET_REF')).toBeUndefined()
+      expect(await provider.describe('MCP_UNSET_REF')).toEqual({ configured: false, writable: true })
+      expect(existsSync(credentialsPath)).toBe(false)
+
+      // Absent bridge uses the tiny in-memory fallback and still never writes the credentials file.
+      delete (globalThis as Record<symbol, unknown>)[bridgeSymbol]
+      const fallback = new BrowserCredentialProvider(ctx, { path: credentialsPath, watch: false })
+      const fallbackKey = 'mcp-client/fallback'
+      await fallback.modifyRecord(fallbackKey, async () => ({ kind: 'grant', payload: { type: 'mcp-oauth-grant', marker: 'local' } }))
+      expect((await fallback.readRecord(fallbackKey) as { payload?: unknown } | undefined)?.payload).toEqual({ type: 'mcp-oauth-grant', marker: 'local' })
+      await fallback.deleteRecord(fallbackKey)
+      expect(await fallback.readRecord(fallbackKey)).toBeUndefined()
+      expect(existsSync(credentialsPath)).toBe(false)
+    } finally {
+      if (previousBridge === undefined) delete (globalThis as Record<symbol, unknown>)[bridgeSymbol]
+      else (globalThis as Record<symbol, unknown>)[bridgeSymbol] = previousBridge
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -242,6 +583,52 @@ describe('secure MCP profile patch parsing', () => {
     expect(registry.isConfiguredOrigin('https://evil.example')).toBe(false)
     expect(registry.isRefAllowed('http://127.0.0.1:9999', 'MCP_DEMO_TOKEN')).toBe(true)
     expect(registry.isRefAllowed('https://evil.example', 'MCP_DEMO_TOKEN')).toBe(false)
+  })
+
+  it('extracts hasOAuth and oauthOrigins only for enabled OAuth streamable-http servers', () => {
+    const patch = [
+      '- insert:',
+      '    - id: mcp-oauth-on',
+      "      name: '@deepseek-ai/dsh-mcp-manager/server'",
+      '      config:',
+      '        serverName: oauth-on',
+      '        transport: streamable-http',
+      '        url: https://oauth.example/mcp',
+      '        oauth:',
+      '          credentialKey: mcp-client/oauth-on',
+      '    - id: mcp-oauth-off',
+      "      name: '@deepseek-ai/dsh-mcp-manager/server'",
+      '      disabled: true',
+      '      config:',
+      '        serverName: oauth-off',
+      '        transport: streamable-http',
+      '        url: https://disabled.example/mcp',
+      '        oauth:',
+      '          credentialKey: mcp-client/oauth-off',
+      '    - id: mcp-token',
+      "      name: '@deepseek-ai/dsh-mcp-manager/server'",
+      '      config:',
+      '        serverName: token-only',
+      '        transport: streamable-http',
+      '        url: https://oauth.example/token-route',
+      '        headers:',
+      '          Authorization: Bearer token',
+      '    - id: mcp-stdio',
+      "      name: '@deepseek-ai/dsh-mcp-manager/server'",
+      '      config:',
+      '        serverName: stdio-oauth-shaped',
+      '        transport: stdio',
+      '        command: echo',
+      '        oauth:',
+      '          credentialKey: mcp-client/stdio',
+      '',
+    ].join('\n')
+    const parsed = parseMcpConfigFromPatch(patch)
+    expect(parsed.servers.find(server => server.id === 'mcp-oauth-on')?.hasOAuth).toBe(true)
+    expect(parsed.servers.find(server => server.id === 'mcp-token')?.hasOAuth).toBe(false)
+    expect(parsed.servers.some(server => server.id === 'mcp-oauth-off')).toBe(false)
+    expect(parsed.oauthOrigins).toEqual(['https://oauth.example'])
+    expect([...parsed.origins].sort()).toEqual(['https://oauth.example'])
   })
 })
 
@@ -597,6 +984,362 @@ describe('fetch interceptor Branch C remote MCP transport', () => {
     expect(new TextDecoder().decode((await reader.read()).value)).toBe('part')
     await reader.cancel()
     expect(outgoing).toContainEqual({ t: 'dsh-web:mcp-fetch-abort', id: start.id })
+  })
+
+  it('discovers two-origin OAuth metadata through 401 PRM and AS well-known JSON for configured OAuth servers', async () => {
+    const seen: Array<{ url: string; init?: RequestInit }> = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input)
+      seen.push({ url, init })
+      if (url === 'https://mcp.oauth.example/mcp') {
+        return new Response('unauthorized', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer resource_metadata="https://as.oauth.example/.well-known/oauth-protected-resource"' },
+        })
+      }
+      if (url === 'https://as.oauth.example/.well-known/oauth-protected-resource') {
+        return new Response(JSON.stringify({ authorization_servers: ['https://issuer.oauth.example'] }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === 'https://issuer.oauth.example/.well-known/oauth-authorization-server') {
+        return new Response(JSON.stringify({
+          issuer: 'https://issuer.oauth.example',
+          token_endpoint: 'https://token.oauth.example/token',
+          registration_endpoint: 'https://register.oauth.example/register',
+          revocation_endpoint: 'https://revoke.oauth.example/revoke',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } })
+    }
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: fetchImpl,
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: () => {},
+      getMcpConfig: () => ({
+        origins: ['https://mcp.oauth.example'],
+        refsByOrigin: { 'https://mcp.oauth.example': ['MCP_TOKEN'] },
+        oauthOrigins: ['https://mcp.oauth.example'],
+      }),
+      getNamedRefEntry,
+    })
+    const challenge = await globalThis.fetch('https://mcp.oauth.example/mcp')
+    expect(challenge.status).toBe(401)
+    await expect(globalThis.fetch('https://unlisted.oauth.example/data')).rejects.toThrow('Cross-origin fetch blocked')
+    const prm = await globalThis.fetch('https://as.oauth.example/.well-known/oauth-protected-resource')
+    expect(prm.status).toBe(200)
+    const metadata = await globalThis.fetch('https://issuer.oauth.example/.well-known/oauth-authorization-server')
+    expect(metadata.status).toBe(200)
+    for (const endpoint of [
+      'https://token.oauth.example/token',
+      'https://register.oauth.example/register',
+      'https://revoke.oauth.example/revoke',
+    ]) {
+      const response = await globalThis.fetch(endpoint, { method: 'POST' })
+      expect(response.status, endpoint).toBe(200)
+    }
+    expect(seen.every(entry => entry.init?.credentials === 'omit' && entry.init?.redirect === 'error')).toBe(true)
+  })
+
+  it('does not let a non-OAuth MCP server expand allowed origins through 401 or well-known JSON', async () => {
+    const calls: string[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === 'https://plain.example/mcp') {
+        return new Response('unauthorized', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer resource_metadata="https://evil-as.example/prm"' },
+        })
+      }
+      if (url === 'https://plain.example/.well-known/oauth-authorization-server') {
+        return new Response(JSON.stringify({ token_endpoint: 'https://evil-token.example/token' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('unexpected', { status: 200 })
+    }
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: fetchImpl,
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: () => {},
+      getMcpConfig: () => ({
+        origins: ['https://plain.example'],
+        refsByOrigin: {},
+        oauthOrigins: [],
+      }),
+      getNamedRefEntry,
+    })
+    expect((await globalThis.fetch('https://plain.example/mcp')).status).toBe(401)
+    await expect(globalThis.fetch('https://evil-as.example/prm')).rejects.toThrow('Cross-origin fetch blocked')
+    expect((await globalThis.fetch('https://plain.example/.well-known/oauth-authorization-server')).status).toBe(200)
+    await expect(globalThis.fetch('https://evil-token.example/token')).rejects.toThrow('Cross-origin fetch blocked')
+    expect(calls).toEqual([
+      'https://plain.example/mcp',
+      'https://plain.example/.well-known/oauth-authorization-server',
+    ])
+  })
+
+  it('rejects every managed sentinel on derived-only OAuth origins while keeping direct-origin refs', async () => {
+    const calls: string[] = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === 'https://mcp.sentinel.example/mcp'
+        && new Headers(init?.headers).get('authorization') !== 'Bearer secret-sentinel') {
+        return new Response('unauthorized', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer resource_metadata="https://as.sentinel.example/prm"' },
+        })
+      }
+      return new Response('ok', { status: 200 })
+    }
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: fetchImpl,
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: () => {},
+      getMcpConfig: () => ({
+        origins: ['https://mcp.sentinel.example'],
+        refsByOrigin: { 'https://mcp.sentinel.example': ['MCP_TOKEN'] },
+        oauthOrigins: ['https://mcp.sentinel.example'],
+      }),
+      getNamedRefEntry: async name => name === 'MCP_TOKEN'
+        ? { value: 'secret-sentinel', origins: ['https://mcp.sentinel.example'] }
+        : undefined,
+    })
+    expect((await globalThis.fetch('https://mcp.sentinel.example/mcp')).status).toBe(401)
+    const sentinelValues = [ANON_SENTINEL, VAULT_SENTINEL, vaultRefSentinel('MCP_TOKEN')]
+    for (const sentinel of sentinelValues) {
+      await expect(globalThis.fetch('https://as.sentinel.example/token', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${sentinel}` },
+      })).rejects.toThrow(/Refusing/)
+    }
+    await expect(globalThis.fetch('https://as.sentinel.example/token?token=' + ANON_SENTINEL)).rejects.toThrow(/managed credential sentinel/)
+    expect(calls).toEqual(['https://mcp.sentinel.example/mcp'])
+    // The direct configured MCP origin still resolves its pinned vault ref normally.
+    const direct = await globalThis.fetch('https://mcp.sentinel.example/mcp', {
+      headers: { authorization: 'Bearer __DSH_VAULT_REF__MCP_TOKEN__' },
+    })
+    expect(direct.status).toBe(200)
+  })
+
+  it('rejects non-HTTPS non-loopback derived OAuth origins but admits loopback HTTP', async () => {
+    const calls: string[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === 'https://mcp.httpcheck.example/mcp') {
+        return new Response('unauthorized', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer resource_metadata="http://remote.example/prm"' },
+        })
+      }
+      if (url === 'https://mcp.loopback.example/mcp') {
+        return new Response('unauthorized', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer resource_metadata="http://127.0.0.1:4567/prm"' },
+        })
+      }
+      return new Response('ok', { status: 200 })
+    }
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: fetchImpl,
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: () => {},
+      getMcpConfig: () => ({
+        origins: ['https://mcp.httpcheck.example', 'https://mcp.loopback.example'],
+        refsByOrigin: {},
+        oauthOrigins: ['https://mcp.httpcheck.example', 'https://mcp.loopback.example'],
+      }),
+      getNamedRefEntry,
+    })
+    expect((await globalThis.fetch('https://mcp.httpcheck.example/mcp')).status).toBe(401)
+    await expect(globalThis.fetch('http://remote.example/prm')).rejects.toThrow('Cross-origin fetch blocked')
+    expect((await globalThis.fetch('https://mcp.loopback.example/mcp')).status).toBe(401)
+    expect((await globalThis.fetch('http://127.0.0.1:4567/prm')).status).toBe(200)
+    expect(calls).toContain('http://127.0.0.1:4567/prm')
+    expect(calls).not.toContain('http://remote.example/prm')
+  })
+
+  it('caps derived OAuth origins at 8 per owner', async () => {
+    const calls: string[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === 'https://cap.example/.well-known/oauth-authorization-server') {
+        return new Response(JSON.stringify({
+          authorization_servers: Array.from({ length: 10 }, (_, index) => `https://as-${String(index + 1)}.cap.example`),
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('ok', { status: 200 })
+    }
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: fetchImpl,
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: () => {},
+      getMcpConfig: () => ({
+        origins: ['https://cap.example'],
+        refsByOrigin: {},
+        oauthOrigins: ['https://cap.example'],
+      }),
+      getNamedRefEntry,
+    })
+    expect((await globalThis.fetch('https://cap.example/.well-known/oauth-authorization-server')).status).toBe(200)
+    expect((await globalThis.fetch('https://as-8.cap.example/ok')).status).toBe(200)
+    await expect(globalThis.fetch('https://as-9.cap.example/ok')).rejects.toThrow('Cross-origin fetch blocked')
+    await expect(globalThis.fetch('https://as-10.cap.example/ok')).rejects.toThrow('Cross-origin fetch blocked')
+    expect(calls).not.toContain('https://as-9.cap.example/ok')
+  })
+
+  it('prunes derived OAuth origins and CORS-blocked state when an OAuth server is removed', async () => {
+    const notifications: Array<Record<string, unknown>> = []
+    let currentConfig = {
+      origins: ['https://owner.prune.example'],
+      refsByOrigin: {},
+      oauthOrigins: ['https://owner.prune.example'],
+    }
+    const handle = installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async (input) => {
+        const url = String(input)
+        if (url === 'https://owner.prune.example/.well-known/oauth-authorization-server') {
+          return new Response(JSON.stringify({ authorization_servers: ['https://as.prune.example'] }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          })
+        }
+        throw new TypeError('Failed to fetch')
+      },
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+      getMcpConfig: () => currentConfig,
+      getNamedRefEntry,
+    })
+    await globalThis.fetch('https://owner.prune.example/.well-known/oauth-authorization-server')
+    await expect(globalThis.fetch('https://as.prune.example/token')).rejects.toThrow(/CORS/)
+    expect(notifications).toContainEqual({ t: 'dsh-web:mcp-cors-blocked', origin: 'https://as.prune.example' })
+    notifications.length = 0
+    currentConfig = { origins: [], refsByOrigin: {}, oauthOrigins: [] }
+    handle.pruneCorsBlockedOrigins([])
+    expect(notifications).toContainEqual({ t: 'dsh-web:mcp-cors-cleared', origin: 'https://as.prune.example' })
+    await expect(globalThis.fetch('https://as.prune.example/token')).rejects.toThrow('Cross-origin fetch blocked')
+  })
+
+  it('seeds cross-origin token endpoints from persisted Vault grants for refresh after reload', async () => {
+    const key = 'mcp-client/persisted-refresh-test'
+    await primeVault()
+    await deleteCredentialRecord(key)
+    await setCredentialRecord(key, {
+      kind: 'grant',
+      payload: {
+        version: 1, type: 'mcp-oauth-grant', id: 'persisted-grant',
+        serverUrl: 'https://persist-mcp.example/mcp',
+        issuer: 'https://persist-as.example',
+        metadata: { token_endpoint: 'https://persist-token.example/token' },
+        tokens: { access_token: 'persisted-access', refresh_token: 'persisted-refresh' },
+      },
+    })
+    const seen: Array<{ url: string; init?: RequestInit }> = []
+    try {
+      installFetchInterceptor({
+        origin: 'https://app.example',
+        realFetch: async (input, init) => {
+          seen.push({ url: String(input), init })
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+        },
+        quotaClient: noQuota,
+        getByok: async () => undefined,
+        notify: () => {},
+        getMcpConfig: () => ({
+          origins: ['https://persist-mcp.example'],
+          refsByOrigin: {},
+          oauthOrigins: ['https://persist-mcp.example'],
+        }),
+        getPersistedOAuthOrigins,
+        getNamedRefEntry,
+      })
+      const response = await globalThis.fetch('https://persist-token.example/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'grant_type=refresh_token&refresh_token=persisted-refresh',
+      })
+      expect(response.status).toBe(200)
+      expect(seen).toHaveLength(1)
+      expect(seen[0]?.url).toBe('https://persist-token.example/token')
+      expect(seen[0]?.init?.credentials).toBe('omit')
+      expect(seen[0]?.init?.redirect).toBe('error')
+    } finally {
+      await deleteCredentialRecord(key)
+    }
+  })
+
+  it('sets form-urlencoded content-type for URLSearchParams bodies before using the Companion bridge', async () => {
+    const outgoing: Array<Record<string, unknown>> = []
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async () => { throw new Error('direct fetch should not be called') },
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: () => {},
+      postToPage: frame => { outgoing.push(frame as unknown as Record<string, unknown>) },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.bridge-params.example'],
+        refsByOrigin: {},
+        oauthOrigins: [],
+      }),
+      getNamedRefEntry,
+      isMcpBridgeAvailable: () => true,
+    })
+    const params = new URLSearchParams({ grant_type: 'authorization_code', code: 'code-123' })
+    const pending = globalThis.fetch('https://mcp.bridge-params.example/token', { method: 'POST', body: params })
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 0))
+    const start = outgoing.find(frame => frame.t === 'dsh-web:mcp-fetch-start') as {
+      id: number
+      headers: unknown
+      body: string
+      method: string
+    }
+    expect(start).toBeDefined()
+    const headers = new Headers(start.headers as ConstructorParameters<typeof Headers>[0])
+    expect(headers.get('content-type')).toBe('application/x-www-form-urlencoded;charset=UTF-8')
+    expect(new TextDecoder().decode(base64ToBytes(start.body))).toBe(params.toString())
+    handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-head', id: start.id, status: 200, statusText: 'OK', headers: [] })
+    handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-end', id: start.id })
+    expect((await pending).status).toBe(200)
+  })
+
+  it('replaces the sandbox execa placeholder with a clear desktop-only boundary error and provides crypto.timingSafeEqual', () => {
+    const modules = createBrowserStaticModules()
+    const cryptoModule = modules.crypto() as {
+      timingSafeEqual: (left: Uint8Array, right: Uint8Array) => boolean
+      default: { timingSafeEqual: (left: Uint8Array, right: Uint8Array) => boolean }
+    }
+    expect(cryptoModule.timingSafeEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3]))).toBe(true)
+    expect(cryptoModule.timingSafeEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 4]))).toBe(false)
+    expect(cryptoModule.default.timingSafeEqual(new Uint8Array([9]), new Uint8Array([9]))).toBe(true)
+    expect(() => cryptoModule.timingSafeEqual(new Uint8Array([1]), new Uint8Array([1, 2]))).toThrow(RangeError)
+    const execaModule = modules.execa() as {
+      execa: () => never
+      default: { execa: () => never }
+      __esModule: boolean
+    }
+    expect(execaModule.__esModule).toBe(true)
+    expect(() => execaModule.execa()).toThrow(BROWSER_EXECA_UNAVAILABLE_ERROR)
+    expect(() => execaModule.default.execa()).toThrow(BROWSER_EXECA_UNAVAILABLE_ERROR)
+    expect(BROWSER_EXECA_UNAVAILABLE_ERROR).toContain('Desktop-only plugin:')
+    expect(BROWSER_EXECA_UNAVAILABLE_ERROR).toContain('Plugins → Connectors')
+    expect(BROWSER_EXECA_UNAVAILABLE_ERROR).not.toContain('web-preview: execa.execa')
   })
 })
 

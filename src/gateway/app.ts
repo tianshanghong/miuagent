@@ -807,6 +807,74 @@ function createMockUpstreamResponse(upstreamUrl: URL, bodyBytes: Uint8Array): Re
   })
 }
 
+export const OAUTH_CALLBACK_PREFIX = '/mcp/oauth/callback/'
+export const OAUTH_CALLBACK_CHANNEL = 'miuagent:mcp-oauth-callback'
+export const OAUTH_CALLBACK_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+const OAUTH_CALLBACK_HTML = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>miuAgent MCP authorization</title>
+<style>
+body{font:15px/1.6 system-ui,sans-serif;max-width:34em;margin:20vh auto;padding:0 1em;color:#1c1917;background:#faf8f4}
+p{margin:0}
+</style>
+</head>
+<body>
+<p id="message">Processing authorization callback…</p>
+<script>
+(function () {
+  'use strict';
+  const path = location.pathname;
+  const search = location.search;
+  const hasError = new URLSearchParams(search).has('error');
+  try { history.replaceState(null, '', path); } catch {}
+  function show(text) {
+    const node = document.getElementById('message');
+    if (node) node.textContent = text;
+  }
+  if (typeof BroadcastChannel !== 'function') {
+    show('BroadcastChannel is unavailable in this browser. Return to miuAgent and try again.');
+    return;
+  }
+  const channel = new BroadcastChannel('miuagent:mcp-oauth-callback');
+  const id = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : 'cb-' + String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+  let settled = false;
+  const timer = setTimeout(function () {
+    if (settled) return;
+    settled = true;
+    try { channel.close(); } catch {}
+    show('No active miuAgent tab found. Open miuAgent and retry authorization.');
+  }, 10000);
+  channel.onmessage = function (event) {
+    const data = event && event.data;
+    if (!data || data.type !== 'callback-response' || data.id !== id) return;
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    try { channel.close(); } catch {}
+    if (data.status === 200 && !hasError) {
+      show('Authorization received — you can close this window and return to miuAgent.');
+      setTimeout(function () { try { window.close(); } catch {} }, 150);
+    } else if (data.status === 200 && hasError) {
+      show('Authorization was not completed — return to miuAgent for details.');
+    } else if (data.status === 410) {
+      show('This authorization callback has expired or was already used.');
+    } else {
+      show('Authorization failed. Return to miuAgent for details and try again.');
+    }
+  };
+  channel.postMessage({ type: 'callback-request', id, path, search });
+})();
+</script>
+</body>
+</html>
+`
+
 export const WORKER_CSP = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
@@ -844,7 +912,7 @@ export function applySecurityHeaders(headers: Headers, pathname: string, status 
   const contentType = (headers.get('content-type') ?? '').toLowerCase()
   if (contentType.includes('text/html')) {
     if (!contentType.includes('charset=')) headers.set('Content-Type', 'text/html; charset=utf-8')
-    headers.set('Content-Security-Policy', HTML_CSP)
+    if (!headers.has('content-security-policy')) headers.set('Content-Security-Policy', HTML_CSP)
     if (!headers.has('cache-control')) headers.set('cache-control', 'no-cache')
   } else if (cacheableStatus && pathname.startsWith('/assets/') && contentType.includes('javascript')) {
     headers.set('Content-Security-Policy', WORKER_CSP)
@@ -1117,6 +1185,27 @@ export function createGatewayApp(config: GatewayConfig): Hono {
 
   app.onError((_error, _c) => errorResponse(500, 'api_error', 'Internal gateway error'))
   app.notFound(() => errorResponse(404, 'not_found_error', 'Not found'))
+
+  // ── Stateless OAuth browser callback page ─────────────────────────────────
+  app.all(`${OAUTH_CALLBACK_PREFIX}*`, (c) => {
+    const pathname = new URL(c.req.url).pathname
+    if (c.req.method.toUpperCase() !== 'GET') {
+      return errorResponse(405, 'invalid_request_error', 'Method not allowed', { allow: 'GET' }, 'method_not_allowed')
+    }
+    const id = pathname.startsWith(OAUTH_CALLBACK_PREFIX) ? pathname.slice(OAUTH_CALLBACK_PREFIX.length) : ''
+    if (!/^[A-Za-z0-9_-]{1,128}$/u.test(id)) {
+      return errorResponse(404, 'not_found_error', 'Unknown OAuth callback', {}, 'invalid_path')
+    }
+    return new Response(OAUTH_CALLBACK_HTML, {
+      status: 200,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        pragma: 'no-cache',
+        'content-security-policy': OAUTH_CALLBACK_CSP,
+      },
+    })
+  })
 
   // ── Quota endpoints ───────────────────────────────────────────────────────
   app.post(QUOTA_CHALLENGE_PATH, async (c) => {

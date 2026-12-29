@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { getMimeType } from 'hono/utils/mime'
-import { HTML_CSP, WORKER_CSP, applySecurityHeaders, classifyProxyPath, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions, type SkillTreeCache } from '../src/gateway/app.ts'
+import { HTML_CSP, OAUTH_CALLBACK_CSP, WORKER_CSP, applySecurityHeaders, classifyProxyPath, createGatewayApp, resolveGatewayConfig, type GatewayConfigOptions, type SkillTreeCache } from '../src/gateway/app.ts'
 import { QuotaDurableObject, handleCloudflareRequest, type CfEnv } from '../src/gateway/entry-cf.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { extractClientIp, maskIpPrefix, normalizeIp } from '../src/gateway/client-ip.ts'
@@ -887,6 +887,41 @@ describe('gateway configuration fail-closed checks', () => {
     }
   })
 
+  it('serves a static stateless OAuth callback page with its own strict CSP and rejects invalid ids/methods', async () => {
+    const { app } = makeApp()
+    const callback = await app.request('http://localhost/mcp/oauth/callback/callback-id_123?code=secret_code&state=secret_state')
+    expect(callback.status).toBe(200)
+    expect(callback.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(callback.headers.get('cache-control')).toBe('no-store')
+    expect(callback.headers.get('pragma')).toBe('no-cache')
+    expect(callback.headers.get('referrer-policy')).toBe('no-referrer')
+    expect(callback.headers.get('x-frame-options')).toBe('DENY')
+    expect(callback.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(callback.headers.get('content-security-policy')).toBe(OAUTH_CALLBACK_CSP)
+    const html = await callback.text()
+    expect(html).toContain('BroadcastChannel')
+    expect(html).toContain('history.replaceState')
+    expect(html).toContain('miuagent:mcp-oauth-callback')
+    expect(html).not.toContain('secret_code')
+    expect(html).not.toContain('secret_state')
+    expect(html).not.toContain('callback-id_123')
+
+    for (const invalid of [
+      '/mcp/oauth/callback/',
+      '/mcp/oauth/callback/bad.id',
+      '/mcp/oauth/callback/extra/segments',
+      `/mcp/oauth/callback/${'a'.repeat(129)}`,
+    ]) {
+      const response = await app.request(`http://localhost${invalid}`)
+      expect(response.status, invalid).toBe(404)
+      expect(response.headers.get('cache-control'), invalid).toBe('no-store')
+    }
+    const methodNotAllowed = await app.request('http://localhost/mcp/oauth/callback/valid-id', { method: 'POST' })
+    expect(methodNotAllowed.status).toBe(405)
+    expect(methodNotAllowed.headers.get('allow')).toBe('GET')
+    expect(methodNotAllowed.headers.get('cache-control')).toBe('no-store')
+  })
+
   it('rejects missing or short QUOTA_HMAC_SECRET when UPSTREAM_MODE=deepseek', () => {
     expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'deepseek' })).toThrow(/QUOTA_HMAC_SECRET/)
     expect(() => resolveGatewayConfig({ UPSTREAM_MODE: 'deepseek', QUOTA_HMAC_SECRET: '' })).toThrow(/QUOTA_HMAC_SECRET/)
@@ -1082,6 +1117,23 @@ describe('Cloudflare production entry, config and extension packaging', () => {
       { url: 'https://miuagent.com/zh/', method: 'GET' },
       { url: 'https://miuagent.com/zh/', method: 'HEAD' },
     ])
+  })
+
+  it('routes OAuth callback pages through the gateway instead of the ASSETS binding', async () => {
+    let assetCalls = 0
+    const env = {
+      ...cfBase,
+      ASSETS: { fetch: async () => { assetCalls += 1; return new Response('asset') } },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    const response = await handleCloudflareRequest(
+      new Request('https://miuagent.com/mcp/oauth/callback/valid-id?code=secret_code&state=secret_state'), env,
+    )
+    expect(response.status).toBe(200)
+    expect(assetCalls).toBe(0)
+    expect(response.headers.get('content-security-policy')).toBe(OAUTH_CALLBACK_CSP)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(await response.text()).toContain('BroadcastChannel')
   })
 
   it('serves immutable caching for 200 static assets and no-store for missing static assets through ASSETS', async () => {

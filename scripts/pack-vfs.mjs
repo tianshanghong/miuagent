@@ -186,6 +186,7 @@ const overrides = [
   })],
   ['harness-dev-context', () => ({ id: 'harness-dev-context', disabled: true })],
   ['ui-brand-official', () => ({ id: 'ui-brand-official', disabled: true })],
+  ['credentials', () => ({ id: 'credentials', disabled: true })],
 ]
 
 const homePatch = []
@@ -195,6 +196,7 @@ for (const [id, build] of overrides) {
   homePatch.push(build(configOf(row)))
 }
 homePatch.push({ insert: [{ id: 'ui-brand-miuagent', name: 'miuagent-branding' }] })
+homePatch.push({ insert: [{ id: 'browser-credentials', name: 'miuagent-branding/credentials' }] })
 
 const restoreTarExports = preferRawTarEsm()
 let result

@@ -7,6 +7,7 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./credentials": "./lib/credentials.js",
     "./package.json": "./package.json"
   },
   "dsh": {

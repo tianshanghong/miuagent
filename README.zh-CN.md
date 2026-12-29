@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 - **浏览器里的完整 Shell 与终端：** 懒加载 Worker 运行 `just-bash`，支持 heredoc、循环与常用 Unix 工具；右侧栏交互式终端共享同一工作区，支持持久 cwd、环境变量、历史与补全。
 - **离线 Python 数据与文档能力：** 双层沙盒 Pyodide 提供 numpy、pandas、matplotlib、scipy、scikit-learn、PyMuPDF、openpyxl、python-docx、python-pptx、reportlab 等科学计算、数据与文档包，并提供七款按需加载的 SIL OFL 中日韩 CJK 静态 TTF 字体，离线生成中文、日文、韩文 PDF 与图表。
 - **浏览器原生 PDF 渲染：** `document_render` 通过同源懒加载 PDF.js 与虚拟 `pdfinfo` / `pdftoppm` 命令渲染多页及 CJK PDF，无外部 CDN，也无需原生 Poppler 二进制。
-- **一键运行 GitHub Skill 与远端 MCP：** 可从 GitHub 加载标准纯文本 `SKILL.md` 技能包并经过安全审查卡预填会话，也可配置支持 CORS 的 Streamable HTTP MCP 或安装可选伴生扩展。
+- **一键运行 GitHub Skill 与远端 MCP：** 可从 GitHub 加载标准纯文本 `SKILL.md` 技能包并经过安全审查卡预填会话，也可直连无认证、Bearer 令牌或浏览器原生 OAuth 2.1 + PKCE 的 Streamable HTTP MCP 服务器，或安装可选伴生扩展。
 
 ## 三种运行 DeepSeek Harness 的方式
 
@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 | PDF 渲染 | 浏览器原生 PDF.js（虚拟 `pdfinfo` / `pdftoppm`，多页、CJK） | 原生 Poppler | 远端 Poppler / 工具 |
 | GitHub Skills | 一键 GitHub `SKILL.md` 运行器与安全审查卡 | 手动下载与配置 | 需要自行准备工具 |
 | 本地目录挂载（`/dsh/local`） | 桌面 Chromium 通过 File System Access API 挂载 | 原生文件系统 | 需要额外同步或挂载 |
-| 远端 MCP | Streamable HTTP 直连，无 CORS 时配合 MV3 伴生扩展 | 原生 HTTP / stdio | 远程 HTTP / stdio |
+| 远端 MCP | Streamable HTTP（无认证、Bearer、OAuth 2.1 + PKCE）直连，无 CORS 时配合 MV3 伴生扩展 | 原生 HTTP / stdio | 远程 HTTP / stdio |
 
 ## 一键运行 GitHub Skill
 
@@ -91,7 +91,7 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
 ## 伴生扩展（解决无 CORS 远端 MCP）
 
-大多数正确返回 CORS 头的远端 MCP 服务器可直接使用，无需扩展。只有远端 MCP 阻止浏览器 CORS 请求，或位于无 CORS 头的 localhost / 内网时，才需要安装可选的 **miuAgent Companion MCP Bridge**（MV3、无额外权限、源码可审查）。
+大多数正确返回 CORS 头的远端 MCP 服务器（包括通过浏览器回调标签页完成 OAuth 2.1 + PKCE 授权的服务器）可直接使用，无需扩展。只有远端 MCP 阻止浏览器 CORS 请求（包括阻止 CORS 的 OAuth 服务器），或位于无 CORS 头的 localhost / 内网时，才需要安装可选的 **miuAgent Companion MCP Bridge**（MV3、无额外权限、源码可审查）。
 
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **15 个 Vitest 测试文件 / 298 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **21 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
+`npm test` 运行 **15 个 Vitest 测试文件 / 314 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **22 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、浏览器原生 OAuth 2.1 + PKCE MCP 授权与刷新、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线包加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复与伴生扩展桥接，并驱动 Browser Skill Runner 的离线 Mock 流程与浏览器零 `api.github.com` 请求。
 

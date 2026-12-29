@@ -11,7 +11,9 @@ const STORE_NAME = 'kv'
 const KEY_BYOK = 'byokApiKey'
 const KEY_ANON_TOKEN = 'anonToken'
 const KEY_NAMED_REFS = 'namedRefs'
+const KEY_RECORDS = 'credentialRecords'
 const REF_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
+const CREDENTIAL_KEY_PATTERN = /^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/u
 
 /** One named credential reference, pinned to the origins authorized when it was captured. */
 export interface NamedRefEntry {
@@ -19,10 +21,73 @@ export interface NamedRefEntry {
   readonly origins: readonly string[]
 }
 
+export type VaultCredentialRecord =
+  | { readonly kind: 'grant'; readonly payload: unknown }
+  | { readonly kind: 'api-key'; readonly key?: string; readonly env?: Readonly<Record<string, string>> }
+
 interface VaultSnapshot {
   byokApiKey?: string
   anonToken?: string
   namedRefs: Record<string, NamedRefEntry>
+  credentialRecords: Record<string, VaultCredentialRecord>
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeCredentialRecord(raw: unknown): VaultCredentialRecord | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  if (raw.kind === 'grant') {
+    if (!('payload' in raw) || raw.payload === undefined) return undefined
+    try {
+      const cloned = JSON.parse(JSON.stringify(raw.payload)) as unknown
+      if (cloned === undefined) return undefined
+      return { kind: 'grant', payload: cloned }
+    } catch {
+      return undefined
+    }
+  }
+  if (raw.kind === 'api-key') {
+    const out: { kind: 'api-key'; key?: string; env?: Record<string, string> } = { kind: 'api-key' }
+    if ('key' in raw && raw.key !== undefined) {
+      if (typeof raw.key !== 'string' || raw.key.length === 0) return undefined
+      out.key = raw.key
+    }
+    if ('env' in raw && raw.env !== undefined) {
+      if (!isPlainRecord(raw.env)) return undefined
+      const env: Record<string, string> = {}
+      for (const [name, value] of Object.entries(raw.env)) {
+        if (!REF_NAME_PATTERN.test(name) || typeof value !== 'string' || value.length === 0) return undefined
+        env[name] = value
+      }
+      out.env = env
+    }
+    return out
+  }
+  return undefined
+}
+
+function cloneCredentialRecord(record: VaultCredentialRecord): VaultCredentialRecord {
+  if (record.kind === 'grant') {
+    return { kind: 'grant', payload: JSON.parse(JSON.stringify(record.payload)) as unknown }
+  }
+  return {
+    kind: 'api-key',
+    ...record.key === undefined ? {} : { key: record.key },
+    ...record.env === undefined ? {} : { env: { ...record.env } },
+  }
+}
+
+function toAllowedOAuthOrigin(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || rawUrl === '') return undefined
+  let url: URL
+  try { url = new URL(rawUrl) } catch { return undefined }
+  if (url.protocol === 'https:') return url.origin
+  if (url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]')) {
+    return url.origin
+  }
+  return undefined
 }
 
 function normalizeOrigins(origins: readonly unknown[] | undefined): string[] {
@@ -100,9 +165,9 @@ async function loadSnapshot(): Promise<VaultSnapshot> {
   if (snapshotPromise === undefined) {
     snapshotPromise = (async () => {
       const db = await openDatabase()
-      if (db === undefined) return { namedRefs: {} }
-      const [byok, anon, named] = await Promise.all([
-        idbGet(db, KEY_BYOK), idbGet(db, KEY_ANON_TOKEN), idbGet(db, KEY_NAMED_REFS),
+      if (db === undefined) return { namedRefs: {}, credentialRecords: {} }
+      const [byok, anon, named, recordsRaw] = await Promise.all([
+        idbGet(db, KEY_BYOK), idbGet(db, KEY_ANON_TOKEN), idbGet(db, KEY_NAMED_REFS), idbGet(db, KEY_RECORDS),
       ])
       const namedRefs: Record<string, NamedRefEntry> = {}
       if (typeof named === 'object' && named !== null && !Array.isArray(named)) {
@@ -122,10 +187,19 @@ async function loadSnapshot(): Promise<VaultSnapshot> {
           }
         }
       }
+      const credentialRecords: Record<string, VaultCredentialRecord> = {}
+      if (isPlainRecord(recordsRaw)) {
+        for (const [key, raw] of Object.entries(recordsRaw)) {
+          if (!CREDENTIAL_KEY_PATTERN.test(key)) continue
+          const record = normalizeCredentialRecord(raw)
+          if (record !== undefined) credentialRecords[key] = record
+        }
+      }
       return {
         ...(typeof byok === 'string' && byok.length > 0 ? { byokApiKey: byok } : {}),
         ...(typeof anon === 'string' && anon.length > 0 ? { anonToken: anon } : {}),
         namedRefs,
+        credentialRecords,
       }
     })()
   }
@@ -198,7 +272,97 @@ export async function getVaultSnapshot(): Promise<VaultSnapshot> {
     namedRefs: Object.fromEntries(Object.entries(current.namedRefs).map(([name, entry]) => [
       name, { value: entry.value, origins: [...entry.origins] },
     ])),
+    credentialRecords: Object.fromEntries(Object.entries(current.credentialRecords).map(([key, record]) => [
+      key, cloneCredentialRecord(record),
+    ])),
   }
+}
+
+/** Read one persisted credential record from the private vault (deep JSON clone). */
+export async function getCredentialRecord(key: string): Promise<VaultCredentialRecord | undefined> {
+  if (!CREDENTIAL_KEY_PATTERN.test(key)) return undefined
+  const record = (await loadSnapshot()).credentialRecords[key]
+  return record === undefined ? undefined : cloneCredentialRecord(record)
+}
+
+/** Enumerate persisted credential record keys and tags without exposing payloads. */
+export async function listCredentialRecords(): Promise<readonly { readonly key: string; readonly record: VaultCredentialRecord }[]> {
+  const records = (await loadSnapshot()).credentialRecords
+  return Object.keys(records).sort().flatMap(key => {
+    const record = records[key]
+    return record === undefined ? [] : [{ key, record: cloneCredentialRecord(record) }]
+  })
+}
+
+/** Persist one credential record under the private vault's kv store (never the credentials file). */
+export async function setCredentialRecord(key: string, record: VaultCredentialRecord): Promise<void> {
+  if (!CREDENTIAL_KEY_PATTERN.test(key)) throw new TypeError(`Invalid credential record key: ${key}`)
+  const normalized = normalizeCredentialRecord(record)
+  if (normalized === undefined) throw new TypeError(`Invalid credential record for "${key}"`)
+  const target = await loadSnapshot()
+  target.credentialRecords[key] = normalized
+  await persistKey(KEY_RECORDS, Object.fromEntries(Object.entries(target.credentialRecords).map(([name, value]) => [
+    name, cloneCredentialRecord(value),
+  ])))
+}
+
+/** Delete one credential record; returns whether an entry existed. */
+export async function deleteCredentialRecord(key: string): Promise<boolean> {
+  if (!CREDENTIAL_KEY_PATTERN.test(key)) throw new TypeError(`Invalid credential record key: ${key}`)
+  const target = await loadSnapshot()
+  if (!(key in target.credentialRecords)) return false
+  delete target.credentialRecords[key]
+  await persistKey(KEY_RECORDS, Object.fromEntries(Object.entries(target.credentialRecords).map(([name, value]) => [
+    name, cloneCredentialRecord(value),
+  ])))
+  return true
+}
+
+/** Extract OAuth origins from persisted MCP grants scoped to configured server origins. */
+export function extractOAuthOriginsFromRecords(
+  records: Readonly<Record<string, VaultCredentialRecord>>,
+  allowedServerOrigins: ReadonlySet<string>,
+): ReadonlyMap<string, readonly string[]> {
+  const result = new Map<string, string[]>()
+  for (const record of Object.values(records)) {
+    if (record.kind !== 'grant') continue
+    const payload = record.payload
+    if (!isPlainRecord(payload) || payload.type !== 'mcp-oauth-grant' || typeof payload.serverUrl !== 'string') continue
+    let serverOrigin: string
+    try {
+      const serverUrl = new URL(payload.serverUrl)
+      if (serverUrl.protocol !== 'https:' && serverUrl.protocol !== 'http:') continue
+      serverOrigin = serverUrl.origin
+    } catch {
+      continue
+    }
+    if (!allowedServerOrigins.has(serverOrigin)) continue
+    let origins = result.get(serverOrigin)
+    if (origins === undefined) {
+      origins = []
+      result.set(serverOrigin, origins)
+    }
+    const metadata = isPlainRecord(payload.metadata) ? payload.metadata : {}
+    const candidates: unknown[] = [
+      payload.issuer,
+      metadata.token_endpoint,
+      metadata.registration_endpoint,
+      metadata.revocation_endpoint,
+    ]
+    for (const candidate of candidates) {
+      if (origins.length >= 8) break
+      const origin = toAllowedOAuthOrigin(candidate)
+      if (origin !== undefined && !origins.includes(origin)) origins.push(origin)
+    }
+  }
+  return result
+}
+
+/** Read persisted OAuth origins from the primed vault snapshot (sync, fail-closed). */
+export function getPersistedOAuthOrigins(
+  allowedServerOrigins: ReadonlySet<string>,
+): ReadonlyMap<string, readonly string[]> {
+  return extractOAuthOriginsFromRecords(snapshot?.credentialRecords ?? {}, allowedServerOrigins)
 }
 
 /** Read one named credential reference value (MCP header/env secret) from the private vault. */

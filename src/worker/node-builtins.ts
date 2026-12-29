@@ -4,6 +4,7 @@
  * opens at /dsh/workspace instead of the internal /dsh/home state tree.
  */
 import { createNodeBuiltins, REPLACED_PREFIXES } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/builtins.ts'
+import * as upstreamCrypto from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/builtin_modules/implemented/crypto.ts'
 import * as upstreamFs from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/builtin_modules/implemented/fs.ts'
 import * as upstreamFsPromises from '@deepseek-ai/dsh-experimental-webworker-runtime/src/node/builtin_modules/implemented/fs/promises.ts'
 import { sharp } from './sharp-shim.ts'
@@ -12,6 +13,8 @@ export { REPLACED_PREFIXES }
 export const BROWSER_HOME = '/dsh/workspace'
 export const BROWSER_DSH_HOME = '/dsh/home'
 export const BROWSER_DSH_AGENTS_HOME = '/dsh/home/.agents'
+export const BROWSER_EXECA_UNAVAILABLE_ERROR =
+  'Desktop-only plugin: installing npm or native CLI plugins requires local OS binaries and is unavailable in the browser sandbox. Add a remote Streamable HTTP / OAuth MCP server in Plugins → Connectors instead, or use DSH Desktop for CLI plugins.'
 
 export type ModuleFactory = () => unknown
 
@@ -23,6 +26,26 @@ export function withBrowserHome(osModule: unknown): Record<string, unknown> {
     ? base.default as Record<string, unknown>
     : {}
   return { ...base, homedir, default: { ...baseDefault, homedir } }
+}
+
+/** Constant-time byte comparison for the `node:crypto.timingSafeEqual` surface used by MCP OAuth callbacks. */
+export function timingSafeEqual(left: ArrayBufferView, right: ArrayBufferView): boolean {
+  const a = left instanceof Uint8Array ? left : new Uint8Array(left.buffer, left.byteOffset, left.byteLength)
+  const b = right instanceof Uint8Array ? right : new Uint8Array(right.buffer, right.byteOffset, right.byteLength)
+  if (a.byteLength !== b.byteLength) throw new RangeError('Input buffers must have the same byte length')
+  let difference = 0
+  for (let index = 0; index < a.byteLength; index += 1) difference |= (a[index] as number) ^ (b[index] as number)
+  return difference === 0
+}
+
+function withTimingSafeEqualCrypto(): Record<string, unknown> {
+  const baseDefault = upstreamCrypto.default as unknown as Record<string, unknown>
+  return {
+    ...upstreamCrypto,
+    timingSafeEqual,
+    default: { ...baseDefault, timingSafeEqual },
+    __esModule: true as const,
+  }
 }
 
 /** Translate Node numeric open(2) flags into the string mode the VFS accepts. */
@@ -106,6 +129,13 @@ export function createBrowserStaticModules(options: BrowserStaticModuleOptions =
   const sharpFactory: ModuleFactory = () => sharpModule
   table.sharp = sharpFactory
   table['node:sharp'] = sharpFactory
+  const cryptoModule = withTimingSafeEqualCrypto()
+  const cryptoFactory: ModuleFactory = () => cryptoModule
+  table.crypto = cryptoFactory
+  table['node:crypto'] = cryptoFactory
+  const execaStub = (): never => { throw new Error(BROWSER_EXECA_UNAVAILABLE_ERROR) }
+  const execaModule = { execa: execaStub, default: { execa: execaStub }, __esModule: true as const }
+  table.execa = () => execaModule
   // dsh-attachment-local opens staging files with numeric O_CREAT|O_EXCL|O_WRONLY
   // flags and fsyncs directories; the upstream VFS fs constants omit O_EXCL and
   // its open parser expects string flags, so wrap both fs entry points.

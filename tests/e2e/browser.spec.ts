@@ -363,6 +363,317 @@ async function startMockMcpServer(options: { cors: boolean; token: string; sseTo
   }
 }
 
+interface MockOAuthMcpPair {
+  readonly resourceUrl: string
+  readonly authorizationServerOrigin: string
+  readonly counts: {
+    register: number
+    authorize: number
+    token: number
+    refresh: number
+    revoke: number
+    resource: number
+    resourceUnauthorized: number
+  }
+  readonly issuedAccessTokens: string[]
+  readonly issuedRefreshTokens: string[]
+  readonly resourceRequests: Array<{ rpc?: string; auth?: string }>
+  expireAccessToken(): void
+  close(): Promise<void>
+}
+
+async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
+  let authorizationServerOrigin = ''
+  let resourceOrigin = ''
+  let resourceUrl = ''
+  let currentAccess = ''
+  let currentRefresh = ''
+  let accessValid = false
+  let refreshValid = false
+  let tokenSeq = 0
+  const counts = { register: 0, authorize: 0, token: 0, refresh: 0, revoke: 0, resource: 0, resourceUnauthorized: 0 }
+  const issuedAccessTokens: string[] = []
+  const issuedRefreshTokens: string[] = []
+  const resourceRequests: Array<{ rpc?: string; auth?: string }> = []
+  const registeredClientIds = new Set<string>()
+  const codes = new Map<string, {
+    clientId: string
+    redirectUri: string
+    state: string
+    codeChallenge: string
+    used: boolean
+  }>()
+  const corsHeaders: Record<string, string> = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+    'access-control-allow-headers': 'authorization, content-type, accept, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name, last-event-id',
+    'access-control-expose-headers': 'mcp-session-id, www-authenticate',
+  }
+  const readBody = (req: IncomingMessage): Promise<string> => new Promise(resolvePromise => {
+    let body = ''
+    req.on('data', chunk => { body += String(chunk) })
+    req.on('end', () => resolvePromise(body))
+  })
+  const json = (res: ServerResponse, status: number, payload: unknown, extra: Record<string, string> = {}): void => {
+    res.writeHead(status, { ...corsHeaders, 'content-type': 'application/json', ...extra })
+    res.end(JSON.stringify(payload))
+  }
+  const issueTokens = (): Record<string, unknown> => {
+    tokenSeq += 1
+    currentAccess = `mock-access-token-${String(tokenSeq)}`
+    currentRefresh = `mock-refresh-token-${String(tokenSeq)}`
+    accessValid = true
+    refreshValid = true
+    issuedAccessTokens.push(currentAccess)
+    issuedRefreshTokens.push(currentRefresh)
+    return {
+      access_token: currentAccess,
+      token_type: 'Bearer',
+      expires_in: 3600,
+      refresh_token: currentRefresh,
+      scope: 'mcp',
+    }
+  }
+
+  const asServer = createServer((req, res) => {
+    void (async () => {
+      try {
+        const url = new URL(req.url ?? '/', authorizationServerOrigin || 'http://127.0.0.1')
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, corsHeaders)
+          res.end()
+          return
+        }
+        if (req.method === 'GET' && (url.pathname === '/.well-known/oauth-protected-resource'
+          || url.pathname.endsWith('/.well-known/oauth-protected-resource'))) {
+          json(res, 200, {
+            resource: resourceUrl,
+            authorization_servers: [authorizationServerOrigin],
+            scopes_supported: ['mcp'],
+            bearer_methods_supported: ['header'],
+          })
+          return
+        }
+        if (req.method === 'GET' && (url.pathname === '/.well-known/oauth-authorization-server'
+          || url.pathname === '/.well-known/openid-configuration'
+          || url.pathname.endsWith('/.well-known/oauth-authorization-server')
+          || url.pathname.endsWith('/.well-known/openid-configuration'))) {
+          json(res, 200, {
+            issuer: authorizationServerOrigin,
+            authorization_endpoint: `${authorizationServerOrigin}/authorize`,
+            token_endpoint: `${authorizationServerOrigin}/token`,
+            registration_endpoint: `${authorizationServerOrigin}/register`,
+            revocation_endpoint: `${authorizationServerOrigin}/revoke`,
+            response_types_supported: ['code'],
+            grant_types_supported: ['authorization_code', 'refresh_token'],
+            code_challenge_methods_supported: ['S256'],
+            token_endpoint_auth_methods_supported: ['none'],
+            scopes_supported: ['mcp'],
+            authorization_response_iss_parameter_supported: true,
+          })
+          return
+        }
+        if (req.method === 'POST' && url.pathname === '/register') {
+          counts.register += 1
+          const body = JSON.parse(await readBody(req)) as Record<string, unknown>
+          const clientId = `mock-oauth-client-${String(counts.register)}`
+          registeredClientIds.add(clientId)
+          json(res, 201, {
+            ...body,
+            client_id: clientId,
+            client_id_issued_at: Math.floor(Date.now() / 1000),
+          })
+          return
+        }
+        if (req.method === 'GET' && url.pathname === '/authorize') {
+          counts.authorize += 1
+          const clientId = url.searchParams.get('client_id') ?? ''
+          const redirectUri = url.searchParams.get('redirect_uri') ?? ''
+          const state = url.searchParams.get('state') ?? ''
+          const codeChallenge = url.searchParams.get('code_challenge') ?? ''
+          const method = url.searchParams.get('code_challenge_method') ?? ''
+          if (!registeredClientIds.has(clientId) || state === '' || codeChallenge === ''
+            || method !== 'S256' || !redirectUri.startsWith(`${BASE_URL}/mcp/oauth/callback/`)) {
+            json(res, 400, { error: 'invalid_request' })
+            return
+          }
+          const code = `mock-auth-code-${String(counts.authorize)}`
+          codes.set(code, { clientId, redirectUri, state, codeChallenge, used: false })
+          const location = new URL(redirectUri)
+          location.searchParams.set('code', code)
+          location.searchParams.set('state', state)
+          location.searchParams.set('iss', authorizationServerOrigin)
+          res.writeHead(302, { ...corsHeaders, location: location.href })
+          res.end()
+          return
+        }
+        if (req.method === 'POST' && url.pathname === '/token') {
+          const params = new URLSearchParams(await readBody(req))
+          const grantType = params.get('grant_type')
+          if (grantType === 'authorization_code') {
+            counts.token += 1
+            const code = params.get('code') ?? ''
+            const entry = codes.get(code)
+            const verifier = params.get('code_verifier') ?? ''
+            const challenge = createHash('sha256').update(verifier).digest('base64url')
+            if (entry === undefined || entry.used || entry.clientId !== params.get('client_id')
+              || entry.redirectUri !== params.get('redirect_uri') || challenge !== entry.codeChallenge) {
+              json(res, 400, { error: 'invalid_grant' })
+              return
+            }
+            entry.used = true
+            json(res, 200, issueTokens())
+            return
+          }
+          if (grantType === 'refresh_token') {
+            counts.token += 1
+            counts.refresh += 1
+            const refresh = params.get('refresh_token') ?? ''
+            if (!refreshValid || refresh !== currentRefresh) {
+              json(res, 400, { error: 'invalid_grant' })
+              return
+            }
+            json(res, 200, issueTokens())
+            return
+          }
+          json(res, 400, { error: 'unsupported_grant_type' })
+          return
+        }
+        if (req.method === 'POST' && url.pathname === '/revoke') {
+          counts.revoke += 1
+          await readBody(req)
+          json(res, 200, {})
+          return
+        }
+        json(res, 404, { error: 'not_found' })
+      } catch (error) {
+        json(res, 500, { error: error instanceof Error ? error.message : String(error) })
+      }
+    })()
+  })
+  await new Promise<void>(resolvePromise => { asServer.listen(0, '127.0.0.1', resolvePromise) })
+  const asAddress = asServer.address()
+  if (asAddress === null || typeof asAddress === 'string') throw new Error('mock OAuth AS did not bind a TCP port')
+  authorizationServerOrigin = `http://127.0.0.1:${String(asAddress.port)}`
+
+  const rsServer = createServer((req, res) => {
+    void (async () => {
+      try {
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, corsHeaders)
+          res.end()
+          return
+        }
+        counts.resource += 1
+        const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
+        const body = await readBody(req)
+        let parsed: { id?: unknown; method?: string; params?: Record<string, unknown> } = {}
+        try { parsed = JSON.parse(body) as typeof parsed } catch { parsed = {} }
+        resourceRequests.push({ rpc: parsed.method, auth })
+        if (auth !== `Bearer ${currentAccess}` || !accessValid) {
+          counts.resourceUnauthorized += 1
+          json(res, 401, { jsonrpc: '2.0', id: parsed.id ?? null, error: { code: -32001, message: 'Unauthorized' } }, {
+            'www-authenticate': `Bearer resource_metadata="${authorizationServerOrigin}/.well-known/oauth-protected-resource"`,
+          })
+          return
+        }
+        if (req.method === 'GET') {
+          res.writeHead(405, { ...corsHeaders, 'content-type': 'text/plain' })
+          res.end()
+          return
+        }
+        if (req.method === 'DELETE') {
+          res.writeHead(204, corsHeaders)
+          res.end()
+          return
+        }
+        const method = parsed.method
+        if (method === 'initialize') {
+          const requested = parsed.params?.protocolVersion
+          const protocolVersion = typeof requested === 'string' ? requested : '2025-06-18'
+          json(res, 200, {
+            jsonrpc: '2.0', id: parsed.id,
+            result: {
+              protocolVersion,
+              capabilities: { tools: {} },
+              serverInfo: { name: 'mock-oauth-mcp', version: '1.0.0' },
+            },
+          }, { 'mcp-session-id': 'mock-oauth-session-1' })
+          return
+        }
+        if (method === 'tools/list') {
+          json(res, 200, {
+            jsonrpc: '2.0', id: parsed.id,
+            result: {
+              tools: [{
+                name: 'echo', description: 'Echo text',
+                inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
+              }],
+            },
+          }, { 'mcp-session-id': 'mock-oauth-session-1' })
+          return
+        }
+        if (method === 'tools/call') {
+          const args = (parsed.params?.arguments ?? {}) as { message?: unknown }
+          json(res, 200, {
+            jsonrpc: '2.0', id: parsed.id,
+            result: { content: [{ type: 'text', text: `MCP echo: ${String(args.message ?? '')}` }] },
+          }, { 'mcp-session-id': 'mock-oauth-session-1' })
+          return
+        }
+        if (parsed.id !== undefined) {
+          json(res, 200, { jsonrpc: '2.0', id: parsed.id, result: {} }, { 'mcp-session-id': 'mock-oauth-session-1' })
+          return
+        }
+        res.writeHead(202, { ...corsHeaders, 'mcp-session-id': 'mock-oauth-session-1' })
+        res.end()
+      } catch (error) {
+        json(res, 500, { jsonrpc: '2.0', id: null, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } })
+      }
+    })()
+  })
+  await new Promise<void>(resolvePromise => { rsServer.listen(0, '127.0.0.1', resolvePromise) })
+  const rsAddress = rsServer.address()
+  if (rsAddress === null || typeof rsAddress === 'string') throw new Error('mock OAuth resource server did not bind a TCP port')
+  resourceOrigin = `http://127.0.0.1:${String(rsAddress.port)}`
+  resourceUrl = `${resourceOrigin}/mcp`
+  return {
+    resourceUrl,
+    authorizationServerOrigin,
+    counts,
+    issuedAccessTokens,
+    issuedRefreshTokens,
+    resourceRequests,
+    expireAccessToken() { accessValid = false },
+    close: async () => {
+      asServer.closeAllConnections?.()
+      rsServer.closeAllConnections?.()
+      await new Promise<void>(resolvePromise => { asServer.close(() => resolvePromise()) })
+      await new Promise<void>(resolvePromise => { rsServer.close(() => resolvePromise()) })
+    },
+  }
+}
+
+async function addOAuthMcpServerViaUi(target: Page, name: string, url: string): Promise<void> {
+  await openConnectorsTab(target)
+  await target.getByRole('button', { name: /Add MCP server/i }).click()
+  await target.waitForTimeout(400)
+  await target.locator('label').filter({ hasText: 'Name' }).locator('input').fill(name)
+  await target.locator('input[placeholder="https://"]').fill(url)
+  await target.getByText('OAuth', { exact: true }).click()
+  const row = target.locator(`[data-custom-server="${name}"]`)
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await target.getByRole('button', { name: 'Save', exact: true }).click()
+    const outcome = await Promise.race([
+      row.waitFor({ state: 'visible', timeout: 8_000 }).then(() => 'saved' as const),
+      target.getByText(/configuration changed elsewhere/i).waitFor({ state: 'visible', timeout: 8_000 }).then(() => 'conflict' as const),
+    ]).catch(() => 'retry' as const)
+    if (outcome === 'saved') return
+    await target.waitForTimeout(500)
+  }
+  await expect(row).toBeVisible({ timeout: 10_000 })
+}
+
 async function openConnectorsTab(target: Page): Promise<void> {
   await target.getByRole('button', { name: 'Plugins', exact: true }).click()
   const tab = target.getByRole('tab', { name: /Connectors/i }).first()
@@ -2972,5 +3283,152 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     expect(pageErrorsSkill).toEqual([])
   } finally {
     await skillContext.close()
+  }
+})
+
+test('22. browser-native OAuth 2.1 + PKCE MCP connects, refreshes after reload, signs out, isolates tokens, and reports desktop CLI boundary', async ({ browser }) => {
+  test.setTimeout(300_000)
+  const oauthServer = await startMockOAuthMcpPair()
+  const oauthContext = await browser.newContext()
+  await oauthContext.addInitScript(() => {
+    const state = window as unknown as { __dshOAuthCloseAttempted?: boolean }
+    state.__dshOAuthCloseAttempted = false
+    window.close = () => { state.__dshOAuthCloseAttempted = true }
+  })
+  const oauthPage = await oauthContext.newPage()
+  const errors: string[] = []
+  const callbackNavigationUrls: string[] = []
+  oauthPage.on('pageerror', error => { errors.push(error.message) })
+  oauthContext.on('request', request => {
+    if (request.url().includes('/mcp/oauth/callback/')) callbackNavigationUrls.push(request.url())
+  })
+  try {
+    await bootAutoWorkspace(oauthPage)
+    await addOAuthMcpServerViaUi(oauthPage, 'oauthdemo', oauthServer.resourceUrl)
+    await oauthPage.getByRole('button', { name: 'Settings for oauthdemo' }).click()
+    const detail = oauthPage.locator('[data-custom-server-page="oauthdemo"]')
+    await expect(detail).toBeVisible({ timeout: 20_000 })
+    const account = detail.locator('[data-connector-account-key="mcp:oauthdemo"]')
+    await expect(account).toBeVisible({ timeout: 30_000 })
+    const connectButton = account.getByRole('button', { name: 'Connect', exact: true })
+    await expect(connectButton).toBeVisible({ timeout: 30_000 })
+
+    const popupPromise = oauthContext.waitForEvent('page', { timeout: 60_000 })
+    await connectButton.click()
+    const popup = await popupPromise
+    await popup.waitForURL(url => url.pathname.startsWith('/mcp/oauth/callback/'), { timeout: 60_000 })
+    const expectedCallbackId = createHash('sha256').update('mcp-client/oauthdemo').digest('hex')
+    const callbackPath = `/mcp/oauth/callback/${expectedCallbackId}`
+    expect(new URL(popup.url()).pathname).toBe(callbackPath)
+    await expect.poll(async () => await popup.evaluate(() => window.location.search), { timeout: 20_000 }).toBe('')
+    await expect(popup.locator('#message')).toContainText('Authorization received', { timeout: 30_000 })
+    await expect.poll(async () => await popup.evaluate(() =>
+      (window as unknown as { __dshOAuthCloseAttempted?: boolean }).__dshOAuthCloseAttempted), { timeout: 10_000 }).toBe(true)
+    expect(callbackNavigationUrls.some(url => {
+      const parsed = new URL(url)
+      return parsed.pathname === callbackPath
+        && parsed.searchParams.get('code')?.startsWith('mock-auth-code-') === true
+        && parsed.searchParams.has('state')
+        && parsed.searchParams.get('iss') === oauthServer.authorizationServerOrigin
+    })).toBe(true)
+    expect(oauthServer.counts.register).toBeGreaterThanOrEqual(1)
+    expect(oauthServer.counts.token).toBeGreaterThanOrEqual(1)
+    await expect(account).toHaveAttribute('data-connector-account', 'connected', { timeout: 60_000 })
+
+    // Execute the OAuth-authenticated MCP tool through the mock model loop.
+    await oauthPage.getByRole('button', { name: 'New Session' }).first().click()
+    await expect(oauthPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 30_000 })
+    await sendMessage(oauthPage, 'run mcp: echo oauth-hello')
+    await expect(oauthPage.getByText('MCP echo: oauth-hello', { exact: false }).last()).toBeVisible({ timeout: 60_000 })
+    expect(oauthServer.resourceRequests.some(request => request.rpc === 'tools/call'
+      && request.auth === `Bearer ${oauthServer.issuedAccessTokens[0]}`)).toBe(true)
+
+    // S1 isolation: tokens live only in the IndexedDB vault, never the credentials file or OPFS.
+    const vault = await readVault(oauthPage) as {
+      credentialRecords?: Record<string, { kind?: string; payload?: { type?: string; tokens?: Record<string, string> } }>
+    }
+    const grantRecord = vault.credentialRecords?.['mcp-client/oauthdemo']
+    expect(grantRecord?.kind).toBe('grant')
+    expect(grantRecord?.payload?.type).toBe('mcp-oauth-grant')
+    expect(grantRecord?.payload?.tokens?.access_token).toBe(oauthServer.issuedAccessTokens[0])
+    const opfsFiles = await readOpfs(oauthPage)
+    expect(opfsFiles.some(file => file.path === 'home/.credentials.yaml')).toBe(false)
+    expect(opfsFiles.some(file => file.text.includes('mock-access-token-') || file.text.includes('mock-refresh-token-'))).toBe(false)
+    await sendMessage(oauthPage, 'run bash: if [ -f /dsh/home/.credentials.yaml ]; then cat /dsh/home/.credentials.yaml; else echo NO_CREDENTIALS_FILE; fi')
+    const credentialsReply = oauthPage.getByText('Bash result:', { exact: false }).last()
+    await expect(credentialsReply).toBeVisible({ timeout: 60_000 })
+    const credentialsText = await credentialsReply.innerText()
+    expect(credentialsText).not.toContain('access_token')
+    expect(credentialsText).not.toContain('refresh_token')
+    expect(credentialsText).not.toContain('client_secret')
+    for (const token of [...oauthServer.issuedAccessTokens, ...oauthServer.issuedRefreshTokens]) {
+      expect(credentialsText).not.toContain(token)
+      expect(opfsFiles.some(file => file.text.includes(token))).toBe(false)
+    }
+
+    // Reload: persisted grant reconnects; then expire the token and let the 401 trigger refresh rotation.
+    const requestsBeforeReload = oauthServer.resourceRequests.length
+    await bootAfterReload(oauthPage)
+    await expect.poll(() => oauthServer.resourceRequests.slice(requestsBeforeReload).some(request =>
+      request.rpc === 'initialize' && request.auth === `Bearer ${oauthServer.issuedAccessTokens[0]}`), { timeout: 60_000 }).toBe(true)
+    await expect(oauthPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 30_000 })
+    oauthServer.expireAccessToken()
+    const refreshCountBefore = oauthServer.counts.refresh
+    const issuedBefore = oauthServer.issuedAccessTokens.length
+    await sendMessage(oauthPage, 'run mcp: echo oauth-after-refresh')
+    await expect(oauthPage.getByText('MCP echo: oauth-after-refresh', { exact: false }).last()).toBeVisible({ timeout: 60_000 })
+    await expect.poll(() => oauthServer.counts.refresh, { timeout: 30_000 }).toBeGreaterThan(refreshCountBefore)
+    expect(oauthServer.issuedAccessTokens.length).toBeGreaterThan(issuedBefore)
+    const refreshedAccess = oauthServer.issuedAccessTokens.at(-1) as string
+    expect(oauthServer.resourceRequests.some(request => request.rpc === 'tools/call'
+      && request.auth === `Bearer ${refreshedAccess}`)).toBe(true)
+    await expect.poll(async () => {
+      const current = await readVault(oauthPage) as {
+        credentialRecords?: Record<string, { payload?: { tokens?: Record<string, string> } }>
+      }
+      return current.credentialRecords?.['mcp-client/oauthdemo']?.payload?.tokens?.access_token
+    }, { timeout: 30_000 }).toBe(refreshedAccess)
+
+    // Sign out deletes the grant from the private vault and requires authorization again.
+    await openConnectorsTab(oauthPage)
+    await oauthPage.getByRole('button', { name: 'Settings for oauthdemo' }).click()
+    const detailAfterReload = oauthPage.locator('[data-custom-server-page="oauthdemo"]')
+    await expect(detailAfterReload).toBeVisible({ timeout: 20_000 })
+    const accountAfterReload = detailAfterReload.locator('[data-connector-account-key="mcp:oauthdemo"]')
+    await expect(accountAfterReload).toHaveAttribute('data-connector-account', 'connected', { timeout: 30_000 })
+    await accountAfterReload.getByRole('button', { name: 'Sign out', exact: true }).click()
+    const signOutDialog = oauthPage.getByRole('dialog')
+    await expect(signOutDialog).toBeVisible({ timeout: 10_000 })
+    await signOutDialog.getByRole('button', { name: 'Sign out', exact: true }).click()
+    await expect.poll(async () => {
+      const current = await readVault(oauthPage) as { credentialRecords?: Record<string, unknown> }
+      return current.credentialRecords?.['mcp-client/oauthdemo']
+    }, { timeout: 30_000 }).toBeUndefined()
+    await expect(accountAfterReload).toHaveAttribute('data-connector-account', 'disconnected', { timeout: 30_000 })
+    await expect(accountAfterReload.getByRole('button', { name: 'Connect', exact: true })).toBeVisible({ timeout: 30_000 })
+
+    // Desktop-only official CLI connector install surfaces an honest sandbox boundary error.
+    await bootAfterReload(oauthPage)
+    await openConnectorsTab(oauthPage)
+    const feishuRow = oauthPage.locator('[data-connector="feishu"]')
+    await expect(feishuRow).toBeVisible({ timeout: 30_000 })
+    const installButton = feishuRow.getByRole('button', { name: /Install Feishu/i })
+    await expect(installButton).toBeVisible({ timeout: 30_000 })
+    await installButton.click()
+    const installDialog = oauthPage.getByRole('dialog')
+    await expect(installDialog).toBeVisible({ timeout: 15_000 })
+    const confirmInstall = installDialog.getByRole('button', { name: 'Install', exact: true })
+    if (await confirmInstall.isVisible().catch(() => false)) await confirmInstall.click()
+    await expect.poll(async () => (await oauthPage.locator('body').innerText()).includes('Desktop-only plugin:'), {
+      timeout: 30_000,
+    }).toBe(true)
+    const bodyText = await oauthPage.locator('body').innerText()
+    expect(bodyText).toContain('Desktop-only plugin:')
+    expect(bodyText).not.toContain('web-preview: execa.execa')
+
+    expect(errors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await oauthContext.close()
+    await oauthServer.close()
   }
 })

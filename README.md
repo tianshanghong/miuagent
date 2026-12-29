@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 - **Full shell and terminal in the browser:** a lazy Worker runs `just-bash` with heredocs, loops, and Unix tools, while the right-sidebar interactive terminal shares the same workspace with persistent cwd, environment, history, and completion.
 - **Offline Python for data and documents:** double-sandboxed Pyodide provides scientific, data, and document packages such as numpy, pandas, matplotlib, scipy, scikit-learn, PyMuPDF, openpyxl, python-docx, python-pptx, and reportlab, plus seven lazily loaded SIL OFL CJK TTF fonts for Chinese, Japanese, and Korean PDF and chart output without network access.
 - **Browser-native PDF rendering:** `document_render` renders multi-page and CJK PDFs through same-origin PDF.js behind virtual `pdfinfo` and `pdftoppm` commands, with no CDN and no native Poppler binary.
-- **One-click GitHub Skills and remote MCP:** load a standard plain-text `SKILL.md` bundle from GitHub with a review card and prefilled session, and connect Streamable HTTP MCP servers directly or through the optional companion extension.
+- **One-click GitHub Skills and remote MCP:** load a standard plain-text `SKILL.md` bundle from GitHub with a review card and prefilled session, and connect Streamable HTTP MCP servers with no auth, Bearer tokens, or browser-native OAuth 2.1 + PKCE directly or through the optional companion extension.
 
 ## Browser-Local vs Local CLI vs Cloud VM
 
@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 | PDF Rendering | Browser-native PDF.js via `pdfinfo` / `pdftoppm` (multi-page, CJK) | Native Poppler | Remote Poppler / tools |
 | GitHub Skills | One-click GitHub `SKILL.md` runner with review card | Manual download and setup | Requires custom tooling |
 | Local Folder Mount (`/dsh/local`) | Desktop Chromium via File System Access API | Native filesystem | Requires sync or mount |
-| Remote MCP | Streamable HTTP direct, or MV3 bridge for no-CORS servers | Native HTTP / stdio | Remote HTTP / stdio |
+| Remote MCP | Streamable HTTP (no auth, Bearer, OAuth 2.1 + PKCE) direct, or MV3 bridge for no-CORS servers | Native HTTP / stdio | Remote HTTP / stdio |
 
 ## Run Any GitHub Skill in One Click
 
@@ -91,7 +91,7 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
 ## Companion Extension for No-CORS MCP Servers
 
-Most remote MCP servers with proper CORS headers connect directly without an extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests or runs on localhost / an intranet without CORS headers.
+Most remote MCP servers with proper CORS headers—including OAuth 2.1 + PKCE servers using the browser callback tab—connect directly without an extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests (including OAuth servers that block CORS) or runs on localhost / an intranet without CORS headers.
 
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **15 Vitest files / 298 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **21 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, native VFS skill injection, overwrite, errors, ephemeral mode), right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
+`npm test` runs **15 Vitest files / 314 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **22 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, native VFS skill injection, overwrite, errors, ephemeral mode), browser-native OAuth 2.1 + PKCE MCP authorization and refresh, right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline package loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner with zero browser `api.github.com` requests.
 

@@ -693,6 +693,10 @@ describe('packed miuAgent brand assets', () => {
     expect(homePatch).toContain('miuagent-branding')
     expect(homePatch).toContain('welcomeNoticeVersion')
     expect(homePatch).toContain('2026-09-28.1')
+    expect(homePatch).toMatch(/id:\s*credentials[\s\S]{0,120}?disabled:\s*true/u)
+    expect(homePatch).toContain('browser-credentials')
+    expect(homePatch).toContain('miuagent-branding/credentials')
+    expect(entries.has('node_modules/miuagent-branding/lib/credentials.js')).toBe(true)
     const clientBytes = entries.get('node_modules/miuagent-branding/lib/client.js')
     expect(clientBytes).toBeDefined()
     const clientText = new TextDecoder().decode(clientBytes)
@@ -992,6 +996,12 @@ describe('miuagent-branding V2.9 Skill Runner bridge', () => {
     expect(pluginIndex).toContain('/dsh/home/skills/<name>/SKILL.md')
     expect(pluginIndex).toContain('Add workspace')
     expect(pluginIndex).toContain('/dsh/local')
+    expect(pluginIndex).toContain('OAuth 2.1 + PKCE')
+    expect(pluginIndex).toContain('browser callback tab')
+    expect(pluginIndex).not.toContain('desktop OAuth callbacks are not supported')
+    expect(pluginIndex).toContain('webServer')
+    expect(pluginIndex).toContain('getOrigin')
+    expect(pluginIndex).toContain('dsh-web.oauth-host-bridge')
   })
 
   it('suppresses WelcomeModal during pending launch, renders bilingual Cloud Sandbox Pro footer link, and registers the session opener', async () => {

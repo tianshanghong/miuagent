@@ -11,6 +11,7 @@ import { LocalMountManager } from './local-mount.ts'
 import { PyodideSandbox } from './pyodide-sandbox.ts'
 import { createPdfPageRenderer } from './pdf-renderer.ts'
 import { installTunnelBridge, type TunnelBridgeEnv } from './tunnel-bridge.ts'
+import { installOAuthCallbackBridge } from './oauth-callback-bridge.ts'
 import { McpPageBridge, type BridgeWindow } from './mcp-bridge.ts'
 import { LocalBackupClient, type LocalBackupBridge } from './local-backup.ts'
 import {
@@ -403,6 +404,7 @@ try {
   // the Host Worker before the boot init frame is sent.
   await mcpBridge.initialize()
   const { tunnel } = await connectWorkerHost(tunnelWorker, { image })
+  installOAuthCallbackBridge(tunnel, { origin: window.location.origin })
   workerConnected = true
   skillController?.markWorkerReady()
   // The session export client uses raw window.fetch / <a download>; route only

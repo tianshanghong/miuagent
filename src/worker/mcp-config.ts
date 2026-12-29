@@ -17,6 +17,7 @@ export interface McpServerConfig {
   readonly origin: string
   readonly headers: Readonly<Record<string, string>>
   readonly refs: readonly string[]
+  readonly hasOAuth: boolean
 }
 
 export interface ParsedMcpConfig {
@@ -24,6 +25,8 @@ export interface ParsedMcpConfig {
   readonly origins: readonly string[]
   /** Target origin -> credential reference names allowed to be substituted for that origin. */
   readonly refsByOrigin: Readonly<Record<string, readonly string[]>>
+  /** Deduplicated origins of enabled streamable-http servers configured with OAuth. */
+  readonly oauthOrigins: readonly string[]
 }
 
 const CREDENTIAL_TEMPLATE = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/g
@@ -113,6 +116,7 @@ function enabledMcpServers(value: unknown): McpServerConfig[] {
       origin,
       headers,
       refs: [...refs],
+      hasOAuth: record(config.oauth) !== undefined,
     })
   }
   return servers
@@ -125,20 +129,22 @@ function enabledMcpServers(value: unknown): McpServerConfig[] {
  */
 export function parseMcpConfigFromPatch(text: string): ParsedMcpConfig {
   if (typeof text !== 'string' || text.trim() === '') {
-    return { servers: [], origins: [], refsByOrigin: {} }
+    return { servers: [], origins: [], refsByOrigin: {}, oauthOrigins: [] }
   }
   try {
     const document = parseDocument(text, {
       customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }],
       uniqueKeys: false,
     })
-    if (document.errors.length > 0) return { servers: [], origins: [], refsByOrigin: {} }
+    if (document.errors.length > 0) return { servers: [], origins: [], refsByOrigin: {}, oauthOrigins: [] }
     const value: unknown = document.toJS({ maxAliasCount: 100 })
     const servers = enabledMcpServers(value)
     const origins = new Set<string>()
+    const oauthOrigins = new Set<string>()
     const refsByOriginSets = new Map<string, Set<string>>()
     for (const server of servers) {
       origins.add(server.origin)
+      if (server.hasOAuth) oauthOrigins.add(server.origin)
       let refs = refsByOriginSets.get(server.origin)
       if (refs === undefined) {
         refs = new Set<string>()
@@ -148,15 +154,15 @@ export function parseMcpConfigFromPatch(text: string): ParsedMcpConfig {
     }
     const refsByOrigin: Record<string, readonly string[]> = {}
     for (const [origin, refs] of refsByOriginSets) refsByOrigin[origin] = [...refs]
-    return { servers, origins: [...origins], refsByOrigin }
+    return { servers, origins: [...origins], refsByOrigin, oauthOrigins: [...oauthOrigins] }
   } catch {
-    return { servers: [], origins: [], refsByOrigin: {} }
+    return { servers: [], origins: [], refsByOrigin: {}, oauthOrigins: [] }
   }
 }
 
 /** Mutable registry shared between the VFS profile listener and fetch interceptor. */
 export class McpConfigRegistry {
-  private current: ParsedMcpConfig = { servers: [], origins: [], refsByOrigin: {} }
+  private current: ParsedMcpConfig = { servers: [], origins: [], refsByOrigin: {}, oauthOrigins: [] }
   private origins = new Set<string>()
   private refsByOrigin = new Map<string, Set<string>>()
 

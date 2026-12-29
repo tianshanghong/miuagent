@@ -228,6 +228,7 @@ function isGatewayPath(pathname: string): boolean {
     || pathname.startsWith('/anthropic/')
     || pathname.startsWith('/v1/tools/')
     || pathname === '/_skill/tree'
+    || pathname.startsWith('/mcp/oauth/callback/')
 }
 
 /** In-memory per-isolate BYOK throttle shared across per-request gateway instances. */

@@ -28,6 +28,7 @@ export interface FetchInterceptorHandle {
 export interface McpConfigView {
   readonly origins: readonly string[]
   readonly refsByOrigin: Readonly<Record<string, readonly string[]>>
+  readonly oauthOrigins?: readonly string[]
 }
 
 export interface NamedRefView {
@@ -47,6 +48,8 @@ export interface FetchInterceptorDeps {
   readonly extraByokOrigins?: readonly string[]
   /** Current parsed profile MCP config; absent means remote MCP is disabled. */
   readonly getMcpConfig?: () => McpConfigView
+  /** Persisted OAuth grant origins for configured OAuth MCP server origins. */
+  readonly getPersistedOAuthOrigins?: (allowedServerOrigins: ReadonlySet<string>) => ReadonlyMap<string, readonly string[]>
   /** Private vault named references (with pinned origins) used to resolve per-ref sentinels. */
   readonly getNamedRefEntry?: (name: string) => Promise<NamedRefView | undefined>
   /** Legacy value-only accessor; denied by Branch C when no pinned-origin entry is available. */
@@ -195,15 +198,151 @@ function corsErrorMessage(origin: string, error: unknown): string {
     + 'enable CORS on the MCP server or install/load the miuAgent Companion extension to use its no-CORS bridge.'
 }
 
+function toAllowedOAuthOrigin(rawUrl: string): string | undefined {
+  if (typeof rawUrl !== 'string' || rawUrl === '') return undefined
+  let url: URL
+  try { url = new URL(rawUrl) } catch { return undefined }
+  if (url.protocol === 'https:') return url.origin
+  if (url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]')) {
+    return url.origin
+  }
+  return undefined
+}
+
+function extractResourceMetadataUrl(header: string | null): string | undefined {
+  if (header === null || header === '') return undefined
+  const match = /(?:^|[,\s])resource_metadata\s*=\s*(?:"([^"]*)"|([^\s,]+))/iu.exec(header)
+  const raw = match?.[1] ?? match?.[2]
+  if (raw === undefined || raw === '') return undefined
+  return toAllowedOAuthOrigin(raw) === undefined ? undefined : raw
+}
+
+async function readBoundedJson(response: Response): Promise<unknown> {
+  const contentLength = response.headers.get('content-length')
+  if (contentLength !== null) {
+    const length = Number(contentLength)
+    if (Number.isFinite(length) && length > 65_536) return undefined
+  }
+  let cloned: Response
+  try { cloned = response.clone() } catch { return undefined }
+  if (cloned.body === null) return undefined
+  const reader = cloned.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      total += value.byteLength
+      if (total > 65_536) {
+        try { await reader.cancel() } catch { /* already closed */ }
+        return undefined
+      }
+      chunks.push(value)
+    }
+  } catch {
+    try { await reader.cancel() } catch { /* already closed */ }
+    return undefined
+  }
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  try { return JSON.parse(new TextDecoder().decode(bytes)) as unknown } catch { return undefined }
+}
+
 /** Install the Host Worker fetch interceptor (call once, before createWorkerHost). */
 export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterceptorHandle {
   const { origin } = deps
   const target = globalThis as { fetch: typeof fetch }
   let quotaNotified = false
   const corsBlockedOrigins = new Set<string>()
+  const derivedOAuthOrigins = new Map<string, Set<string>>()
+  const harvestedResourceMetadataUrls = new Map<string, Set<string>>()
+  const MAX_DERIVED_OAUTH_ORIGINS = 8
   const pendingBridge = new Map<number, PendingBridge>()
   let bridgeSeq = 0
   const postToPage = deps.postToPage ?? deps.notify
+
+  const addDerivedOAuthOrigin = (owner: string, origin: string): void => {
+    let origins = derivedOAuthOrigins.get(owner)
+    if (origins === undefined) {
+      origins = new Set<string>()
+      derivedOAuthOrigins.set(owner, origins)
+    }
+    if (origins.has(origin)) return
+    if (origins.size >= MAX_DERIVED_OAUTH_ORIGINS) return
+    origins.add(origin)
+  }
+
+  const addHarvestedMetadataUrl = (owner: string, metadataUrl: string): void => {
+    let urls = harvestedResourceMetadataUrls.get(owner)
+    if (urls === undefined) {
+      urls = new Set<string>()
+      harvestedResourceMetadataUrls.set(owner, urls)
+    }
+    if (urls.has(metadataUrl)) return
+    if (urls.size >= MAX_DERIVED_OAUTH_ORIGINS) return
+    urls.add(metadataUrl)
+  }
+
+  const harvestOAuthResponse = async (
+    response: Response,
+    requestUrl: URL,
+    requestMethod: string,
+    activeOAuthOwners: readonly string[],
+  ): Promise<void> => {
+    if (activeOAuthOwners.length === 0) return
+    try {
+      if (response.status === 401) {
+        const metadataUrl = extractResourceMetadataUrl(response.headers.get('www-authenticate'))
+        if (metadataUrl !== undefined) {
+          const metadataOrigin = toAllowedOAuthOrigin(metadataUrl)
+          if (metadataOrigin !== undefined) {
+            for (const owner of activeOAuthOwners) {
+              addHarvestedMetadataUrl(owner, metadataUrl)
+              addDerivedOAuthOrigin(owner, metadataOrigin)
+            }
+          }
+        }
+        return
+      }
+      if (requestMethod !== 'GET' || !response.ok) return
+      const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+      if (!contentType.includes('application/json')) return
+      const wellKnown = requestUrl.pathname.includes('/.well-known/oauth-')
+        || requestUrl.pathname.includes('/.well-known/openid-configuration')
+      let harvestedHit = false
+      if (!wellKnown) {
+        for (const owner of activeOAuthOwners) {
+          if (harvestedResourceMetadataUrls.get(owner)?.has(requestUrl.href) === true) {
+            harvestedHit = true
+            break
+          }
+        }
+      }
+      if (!wellKnown && !harvestedHit) return
+      const payload = await readBoundedJson(response)
+      if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return
+      const fields = payload as Record<string, unknown>
+      const candidates: unknown[] = []
+      if (Array.isArray(fields.authorization_servers)) {
+        for (const issuer of fields.authorization_servers) candidates.push(issuer)
+      }
+      candidates.push(fields.token_endpoint, fields.registration_endpoint, fields.revocation_endpoint)
+      for (const candidate of candidates) {
+        if (typeof candidate !== 'string') continue
+        const origin = toAllowedOAuthOrigin(candidate)
+        if (origin === undefined) continue
+        for (const owner of activeOAuthOwners) addDerivedOAuthOrigin(owner, origin)
+      }
+    } catch {
+      // Metadata harvesting is best-effort and never alters the MCP response.
+    }
+  }
 
   activeBridgeDispatch = (frame) => {
     const pending = pendingBridge.get(frame.id)
@@ -464,13 +603,22 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
     }
 
     // Branch C: every remaining cross-origin request fails closed unless it is
-    // an explicitly configured remote MCP origin with pinned-origin credentials.
+    // an explicitly configured remote MCP origin, a derived OAuth endpoint of
+    // an OAuth-configured MCP server, or a persisted grant endpoint.
     if (url.origin !== origin) {
       const mcpConfig = deps.getMcpConfig?.()
-      if (mcpConfig === undefined || !mcpConfig.origins.includes(url.origin)) {
+      if (mcpConfig === undefined) throw new Error(CROSS_ORIGIN_BLOCKED_ERROR)
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
         throw new Error(CROSS_ORIGIN_BLOCKED_ERROR)
       }
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      const oauthOwners = mcpConfig.oauthOrigins ?? []
+      const persistedOrigins = deps.getPersistedOAuthOrigins?.(new Set(oauthOwners))
+        ?? new Map<string, readonly string[]>()
+      const isDirectMcpOrigin = mcpConfig.origins.includes(url.origin)
+      const activeOAuthOwners = oauthOwners.filter(owner => owner === url.origin
+        || derivedOAuthOrigins.get(owner)?.has(url.origin) === true
+        || persistedOrigins.get(owner)?.includes(url.origin) === true)
+      if (!isDirectMcpOrigin && activeOAuthOwners.length === 0) {
         throw new Error(CROSS_ORIGIN_BLOCKED_ERROR)
       }
       const hasGenericSentinel = rawUrl.includes(ANON_SENTINEL) || rawUrl.includes(VAULT_SENTINEL)
@@ -478,7 +626,14 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
       if (hasGenericSentinel) {
         throw new Error('Refusing to send a managed credential sentinel to a cross-origin endpoint')
       }
-      const allowedRefs = new Set(mcpConfig.refsByOrigin[url.origin] ?? [])
+      if (!isDirectMcpOrigin) {
+        const hasRefSentinel = extractVaultRefSentinels(rawUrl).length > 0
+          || [...headers.values()].some(value => extractVaultRefSentinels(value).length > 0)
+        if (hasRefSentinel) {
+          throw new Error('Refusing to send a managed credential sentinel to a cross-origin endpoint')
+        }
+      }
+      const allowedRefs = isDirectMcpOrigin ? new Set(mcpConfig.refsByOrigin[url.origin] ?? []) : new Set<string>()
       const values = new Map<string, string>()
       const resolveNames = async (text: string): Promise<string> => {
         const names = extractVaultRefSentinels(text)
@@ -502,7 +657,7 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
       }
       let nextUrl: URL
       try { nextUrl = new URL(nextRawUrl, `${origin}/`) } catch { throw new Error('Invalid MCP server URL after credential substitution') }
-      if (nextUrl.origin !== url.origin || !mcpConfig.origins.includes(nextUrl.origin)) {
+      if (nextUrl.origin !== url.origin) {
         throw new Error(`Credential substitution changed the MCP origin; refusing ${nextUrl.origin}`)
       }
       const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
@@ -511,14 +666,19 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
       if (bodyInit === undefined && input instanceof Request && input.body !== null) {
         bodyInit = await input.clone().arrayBuffer()
       }
+      if (bodyInit instanceof URLSearchParams && !nextHeaders.has('content-type')) {
+        nextHeaders.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
+      }
       if (deps.isMcpBridgeAvailable?.() === true) {
         const body = await bodyToBase64(bodyInit)
-        return await fetchViaBridge(nextUrl.href, method, nextHeaders, body, signal)
+        const response = await fetchViaBridge(nextUrl.href, method, nextHeaders, body, signal)
+        await harvestOAuthResponse(response, nextUrl, method, activeOAuthOwners)
+        return response
       }
       // Direct transport from the Host Worker: never send ambient cookies and
       // never follow redirects to an unconfigured origin.
       try {
-        const response = await originalFetch(nextRawUrl, {
+        const response = await originalFetch(nextUrl.href, {
           ...init,
           method,
           headers: nextHeaders,
@@ -527,6 +687,7 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
           credentials: 'omit',
           redirect: 'error',
         })
+        await harvestOAuthResponse(response, nextUrl, method, activeOAuthOwners)
         if (corsBlockedOrigins.delete(nextUrl.origin)) {
           deps.notify({ t: 'dsh-web:mcp-cors-cleared', origin: nextUrl.origin })
         }
@@ -547,7 +708,23 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
 
   return {
     pruneCorsBlockedOrigins(activeOrigins: readonly string[]): void {
+      const oauthOwners = new Set(deps.getMcpConfig?.().oauthOrigins ?? [])
+      for (const owner of [...derivedOAuthOrigins.keys()]) {
+        if (!oauthOwners.has(owner)) derivedOAuthOrigins.delete(owner)
+      }
+      for (const owner of [...harvestedResourceMetadataUrls.keys()]) {
+        if (!oauthOwners.has(owner)) harvestedResourceMetadataUrls.delete(owner)
+      }
+      const persistedOrigins = deps.getPersistedOAuthOrigins?.(oauthOwners)
+        ?? new Map<string, readonly string[]>()
       const active = new Set(activeOrigins)
+      for (const origins of derivedOAuthOrigins.values()) {
+        for (const origin of origins) active.add(origin)
+      }
+      for (const [owner, origins] of persistedOrigins) {
+        if (!oauthOwners.has(owner)) continue
+        for (const origin of origins) active.add(origin)
+      }
       for (const origin of [...corsBlockedOrigins]) {
         if (active.has(origin)) continue
         corsBlockedOrigins.delete(origin)

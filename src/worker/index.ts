@@ -36,8 +36,9 @@ import { createChildProcessModule, type PdfExecResult, type PythonExecResult, ty
 import { createXtermHostModuleLoader, installBrowserTerminal, type TerminalVfs } from './browser-terminal.ts'
 import { createSqliteModuleFactory } from './sqlite-shim.ts'
 import {
-  getByokApiKey, getNamedRefEntry, getNamedRefs, primeVault, processCredentialWrite, removeNamedRefsNow, setByokApiKeyNow,
-  type CredentialScrubState, type NamedRefEntry,
+  deleteCredentialRecord, getByokApiKey, getCredentialRecord, getNamedRefEntry, getNamedRefs,
+  getPersistedOAuthOrigins, listCredentialRecords, primeVault, processCredentialWrite, removeNamedRefsNow,
+  setByokApiKeyNow, setCredentialRecord, type CredentialScrubState, type NamedRefEntry,
 } from './vault.ts'
 
 const HOST_WORKER_BOOTED = Symbol.for('dsh-web.host-worker.booted')
@@ -149,6 +150,7 @@ const runPython: RunPython = async (request) => {
   return result
 }
 
+const OAUTH_HOST_BRIDGE = Symbol.for('dsh-web.oauth-host-bridge')
 const TERMINAL_BRIDGE = Symbol.for('dsh-web.terminal-bridge')
 
 const terminalBridge = {
@@ -610,10 +612,36 @@ async function bootHost(data: { image: string }, origin: string, realFetch: type
     extraByokOrigins,
     getMcpConfig: () => mcpConfigRegistry.config,
     getNamedRefEntry,
+    getPersistedOAuthOrigins,
     isMcpBridgeAvailable: () => mcpBridgeReady && mcpExtensionAvailable,
     beginBusy: () => busyTracker.begin(),
   })
   pyodideLoader = createPyodideAssetLoader({ origin })
+
+  ;(globalThis as Record<symbol, unknown>)[OAUTH_HOST_BRIDGE] = {
+    origin,
+    readRecord: getCredentialRecord,
+    listRecords: listCredentialRecords,
+    setRecord: setCredentialRecord,
+    deleteRecord: deleteCredentialRecord,
+  }
+
+  const callbackHost = new URL(origin).host
+  const requestListener = async () => {
+    const listener = await whenRequestListener()
+    return (req: unknown, res: unknown): void => {
+      if (req !== null && typeof req === 'object') {
+        const record = req as { url?: unknown; headers?: Record<string, unknown> }
+        if (typeof record.url === 'string' && record.url.startsWith('/mcp/oauth/callback/')) {
+          if (record.headers !== null && typeof record.headers === 'object') {
+            record.headers.host = callbackHost
+            if ('Host' in record.headers) record.headers.Host = callbackHost
+          }
+        }
+      }
+      listener(req, res)
+    }
+  }
 
   const created = createWorkerHost({
     staticModules: createBrowserStaticModules({
@@ -626,7 +654,7 @@ async function bootHost(data: { image: string }, origin: string, realFetch: type
       extraModules: xtermLoader.staticModules,
     }),
     staticModulePrefixes: REPLACED_PREFIXES,
-    requestListener: whenRequestListener,
+    requestListener,
     alsCausality,
     image: data.image, // must stay a URL string for lazy archive resolution (P2)
     overlays: hostOverlays,
