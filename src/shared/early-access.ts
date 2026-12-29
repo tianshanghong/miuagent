@@ -23,9 +23,11 @@ export type FeedbackSource = 'sidebar_menu'
 export function buildEarlyAccessUrl(
   interest: EarlyAccessInterest,
   locale: EarlyAccessLocale = 'en',
+  source?: 'mcp_launch_card',
 ): string {
   const base = locale === 'zh' ? EARLY_ACCESS_FORM_BASE_URLS.zh : EARLY_ACCESS_FORM_BASE_URLS.en
-  return `${base}?interest=${encodeURIComponent(interest)}`
+  const url = `${base}?interest=${encodeURIComponent(interest)}`
+  return source === 'mcp_launch_card' ? `${url}&source=mcp_launch_card` : url
 }
 
 const FEEDBACK_ORIGIN = 'https://tally.so'

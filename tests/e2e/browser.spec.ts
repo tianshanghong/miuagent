@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
-import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { chromium, expect, test, type BrowserContext, type Page, type Route } from '@playwright/test'
 import { PDFJS_INTEGRITY, PYODIDE_FONT_FILES, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
+import { buildMcpStarterPrompt, buildSkillStarterPrompt } from '../../src/shared/mcp-launch.ts'
 
 const BASE_URL = process.env.E2E_PORT === undefined
   ? 'http://127.0.0.1:8791'
@@ -113,25 +114,41 @@ function buildMinimalTwoPagePdf(): Uint8Array {
 
 async function readOpfs(target: Page): Promise<Array<{ path: string; size: number; text: string; bytes: number[] }>> {
   return await target.evaluate(async () => {
-    const out: Array<{ path: string; size: number; text: string; bytes: number[] }> = []
-    const walk = async (directory: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
-      for await (const [name, handle] of (directory as unknown as {
-        entries(): AsyncIterableIterator<[string, FileSystemHandle]>
-      }).entries()) {
-        const path = prefix === '' ? name : `${prefix}/${name}`
-        if (handle.kind === 'directory') {
-          await walk(handle as FileSystemDirectoryHandle, path)
-        } else {
-          const file = await (handle as FileSystemFileHandle).getFile()
-          const bytes = Array.from(new Uint8Array(await file.arrayBuffer()))
-          let text = ''
-          try { text = await file.text() } catch { text = '' }
-          out.push({ path, size: file.size, text, bytes })
+    const readOnce = async (): Promise<Array<{ path: string; size: number; text: string; bytes: number[] }>> => {
+      const out: Array<{ path: string; size: number; text: string; bytes: number[] }> = []
+      const walk = async (directory: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
+        for await (const [name, handle] of (directory as unknown as {
+          entries(): AsyncIterableIterator<[string, FileSystemHandle]>
+        }).entries()) {
+          const path = prefix === '' ? name : `${prefix}/${name}`
+          if (handle.kind === 'directory') {
+            await walk(handle as FileSystemDirectoryHandle, path)
+          } else {
+            const file = await (handle as FileSystemFileHandle).getFile()
+            const bytes = Array.from(new Uint8Array(await file.arrayBuffer()))
+            let text = ''
+            try { text = await file.text() } catch { text = '' }
+            out.push({ path, size: file.size, text, bytes })
+          }
         }
       }
+      await walk(await navigator.storage.getDirectory(), '')
+      return out
     }
-    await walk(await navigator.storage.getDirectory(), '')
-    return out
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await readOnce()
+      } catch (error) {
+        const name = error !== null && typeof error === 'object' && 'name' in error
+          ? String((error as { name?: unknown }).name)
+          : ''
+        if (attempt < 5 && (name === 'NotFoundError' || name === 'NotReadableError')) {
+          await new Promise(resolvePromise => setTimeout(resolvePromise, 30))
+          continue
+        }
+        throw error
+      }
+    }
   })
 }
 
@@ -366,6 +383,8 @@ async function startMockMcpServer(options: { cors: boolean; token: string; sseTo
 interface MockOAuthMcpPair {
   readonly resourceUrl: string
   readonly authorizationServerOrigin: string
+  readonly localResourceUrl: string
+  readonly localAuthorizationServerOrigin: string
   readonly counts: {
     register: number
     authorize: number
@@ -382,10 +401,12 @@ interface MockOAuthMcpPair {
   close(): Promise<void>
 }
 
-async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
+async function startMockOAuthMcpPair(options: { readonly publicResourceUrl?: string; readonly publicAuthorizationServerOrigin?: string; readonly authorizeGate?: Promise<void> } = {}): Promise<MockOAuthMcpPair> {
   let authorizationServerOrigin = ''
   let resourceOrigin = ''
   let resourceUrl = ''
+  let advertisedAuthorizationServerOrigin = ''
+  let advertisedResourceUrl = ''
   let currentAccess = ''
   let currentRefresh = ''
   let accessValid = false
@@ -438,7 +459,7 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
   const asServer = createServer((req, res) => {
     void (async () => {
       try {
-        const url = new URL(req.url ?? '/', authorizationServerOrigin || 'http://127.0.0.1')
+        const url = new URL(req.url ?? '/', advertisedAuthorizationServerOrigin || 'http://127.0.0.1')
         if (req.method === 'OPTIONS') {
           res.writeHead(204, corsHeaders)
           res.end()
@@ -447,8 +468,8 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
         if (req.method === 'GET' && (url.pathname === '/.well-known/oauth-protected-resource'
           || url.pathname.endsWith('/.well-known/oauth-protected-resource'))) {
           json(res, 200, {
-            resource: resourceUrl,
-            authorization_servers: [authorizationServerOrigin],
+            resource: advertisedResourceUrl,
+            authorization_servers: [advertisedAuthorizationServerOrigin],
             scopes_supported: ['mcp'],
             bearer_methods_supported: ['header'],
           })
@@ -459,11 +480,11 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
           || url.pathname.endsWith('/.well-known/oauth-authorization-server')
           || url.pathname.endsWith('/.well-known/openid-configuration'))) {
           json(res, 200, {
-            issuer: authorizationServerOrigin,
-            authorization_endpoint: `${authorizationServerOrigin}/authorize`,
-            token_endpoint: `${authorizationServerOrigin}/token`,
-            registration_endpoint: `${authorizationServerOrigin}/register`,
-            revocation_endpoint: `${authorizationServerOrigin}/revoke`,
+            issuer: advertisedAuthorizationServerOrigin,
+            authorization_endpoint: `${advertisedAuthorizationServerOrigin}/authorize`,
+            token_endpoint: `${advertisedAuthorizationServerOrigin}/token`,
+            registration_endpoint: `${advertisedAuthorizationServerOrigin}/register`,
+            revocation_endpoint: `${advertisedAuthorizationServerOrigin}/revoke`,
             response_types_supported: ['code'],
             grant_types_supported: ['authorization_code', 'refresh_token'],
             code_challenge_methods_supported: ['S256'],
@@ -487,6 +508,7 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
         }
         if (req.method === 'GET' && url.pathname === '/authorize') {
           counts.authorize += 1
+          if (options.authorizeGate !== undefined) await options.authorizeGate
           const clientId = url.searchParams.get('client_id') ?? ''
           const redirectUri = url.searchParams.get('redirect_uri') ?? ''
           const state = url.searchParams.get('state') ?? ''
@@ -502,7 +524,7 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
           const location = new URL(redirectUri)
           location.searchParams.set('code', code)
           location.searchParams.set('state', state)
-          location.searchParams.set('iss', authorizationServerOrigin)
+          location.searchParams.set('iss', advertisedAuthorizationServerOrigin)
           res.writeHead(302, { ...corsHeaders, location: location.href })
           res.end()
           return
@@ -555,6 +577,7 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
   const asAddress = asServer.address()
   if (asAddress === null || typeof asAddress === 'string') throw new Error('mock OAuth AS did not bind a TCP port')
   authorizationServerOrigin = `http://127.0.0.1:${String(asAddress.port)}`
+  advertisedAuthorizationServerOrigin = options.publicAuthorizationServerOrigin ?? authorizationServerOrigin
 
   const rsServer = createServer((req, res) => {
     void (async () => {
@@ -573,7 +596,7 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
         if (auth !== `Bearer ${currentAccess}` || !accessValid) {
           counts.resourceUnauthorized += 1
           json(res, 401, { jsonrpc: '2.0', id: parsed.id ?? null, error: { code: -32001, message: 'Unauthorized' } }, {
-            'www-authenticate': `Bearer resource_metadata="${authorizationServerOrigin}/.well-known/oauth-protected-resource"`,
+            'www-authenticate': `Bearer resource_metadata="${advertisedAuthorizationServerOrigin}/.well-known/oauth-protected-resource"`,
           })
           return
         }
@@ -637,9 +660,12 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
   if (rsAddress === null || typeof rsAddress === 'string') throw new Error('mock OAuth resource server did not bind a TCP port')
   resourceOrigin = `http://127.0.0.1:${String(rsAddress.port)}`
   resourceUrl = `${resourceOrigin}/mcp`
+  advertisedResourceUrl = options.publicResourceUrl ?? resourceUrl
   return {
-    resourceUrl,
-    authorizationServerOrigin,
+    resourceUrl: advertisedResourceUrl,
+    authorizationServerOrigin: advertisedAuthorizationServerOrigin,
+    localResourceUrl: resourceUrl,
+    localAuthorizationServerOrigin: authorizationServerOrigin,
     counts,
     issuedAccessTokens,
     issuedRefreshTokens,
@@ -652,6 +678,36 @@ async function startMockOAuthMcpPair(): Promise<MockOAuthMcpPair> {
       await new Promise<void>(resolvePromise => { rsServer.close(() => resolvePromise()) })
     },
   }
+}
+
+async function forwardRouteToLocal(route: Route, localBase: string): Promise<void> {
+  const request = route.request()
+  const source = new URL(request.url())
+  const target = new URL(localBase)
+  target.pathname = source.pathname
+  target.search = source.search
+  const headers: Record<string, string> = {}
+  for (const [name, value] of Object.entries(request.headers())) {
+    if (name === 'host' || name === 'content-length' || name === 'connection' || name === 'accept-encoding') continue
+    headers[name] = value
+  }
+  const postData = request.postData()
+  const response = await fetch(target.href, {
+    method: request.method(),
+    headers,
+    ...(postData === null ? {} : { body: postData }),
+    redirect: 'manual',
+  })
+  const responseHeaders: Record<string, string> = {}
+  response.headers.forEach((value, key) => { responseHeaders[key] = value })
+  const body = response.status === 204 || response.status === 304
+    ? undefined
+    : Buffer.from(await response.arrayBuffer())
+  await route.fulfill({
+    status: response.status,
+    headers: responseHeaders,
+    ...(body === undefined ? {} : { body }),
+  })
 }
 
 async function addOAuthMcpServerViaUi(target: Page, name: string, url: string): Promise<void> {
@@ -3215,7 +3271,9 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(launchDialog).toHaveCount(0)
     expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
     await expect(composer).toBeVisible({ timeout: 60_000 })
-    await expect.poll(async () => (await composer.innerText()).trim(), { timeout: 30_000 }).toBe('/invoice-demo')
+    await expect.poll(async () => (await composer.innerText()).trim(), { timeout: 30_000 })
+      .toBe(buildSkillStarterPrompt('invoice-demo', true, 'en'))
+    expect((await composer.innerText()).trim().startsWith('/invoice-demo ')).toBe(true)
     await skillPage.waitForTimeout(400)
     expect(anthropicRequests).toEqual([])
     expect(quotaRequests).toEqual([])
@@ -3354,7 +3412,9 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     expect(new URL(ephemeralPage.url()).searchParams.has('gh')).toBe(false)
     const ephemeralComposer = ephemeralPage.locator('[data-composer-input="true"]')
     await expect(ephemeralComposer).toBeVisible({ timeout: 60_000 })
-    await expect.poll(async () => (await ephemeralComposer.innerText()).trim(), { timeout: 30_000 }).toBe('/invoice-demo')
+    await expect.poll(async () => (await ephemeralComposer.innerText()).trim(), { timeout: 30_000 })
+      .toBe(buildSkillStarterPrompt('invoice-demo', true, 'en'))
+    expect((await ephemeralComposer.innerText()).trim().startsWith('/invoice-demo ')).toBe(true)
     await expect(ephemeralPage.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
     const ephemeralBanner = ephemeralPage.locator('#dsh-web-banner')
     await expect(ephemeralBanner).toContainText('temporary memory', { timeout: 30_000 })
@@ -3512,5 +3572,264 @@ test('22. browser-native OAuth 2.1 + PKCE MCP connects, refreshes after reload, 
   } finally {
     await oauthContext.close()
     await oauthServer.close()
+  }
+})
+
+
+test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses existing servers, preserves CORS recovery, and yields to ?gh=', async ({ browser }) => {
+  test.setTimeout(480_000)
+  const demoServer = await startMockMcpServer({ cors: true, token: 'launch-secret-123' })
+  let releaseAuthorize: (() => void) | undefined
+  const authorizeGate = new Promise<void>(resolvePromise => { releaseAuthorize = resolvePromise })
+  const oauthPair = await startMockOAuthMcpPair({
+    publicResourceUrl: 'https://oauth-demo.example/mcp',
+    publicAuthorizationServerOrigin: 'https://auth-demo.example',
+    authorizeGate,
+  })
+
+  // Ordinary /app visits must not load the lazy mcp-runner chunk.
+  const plainContext = await browser.newContext()
+  const plainPage = await plainContext.newPage()
+  const plainAssets: string[] = []
+  plainPage.on('request', request => {
+    if (request.url().includes('/assets/')) plainAssets.push(request.url())
+  })
+  try {
+    await bootAutoWorkspace(plainPage)
+    expect(plainAssets.some(url => url.includes('/assets/mcp-runner-'))).toBe(false)
+    expect(plainAssets.some(url => url.includes('/assets/skill-runner-'))).toBe(false)
+  } finally {
+    await plainContext.close()
+  }
+
+  // 1/3/4: zero-click card, bare 401 -> API Key -> trusted starter prompt, then old-user revisit.
+  const launchContext = await browser.newContext()
+  await launchContext.route('https://mcp-demo.example/**', route => forwardRouteToLocal(route, demoServer.url))
+  const launchPage = await launchContext.newPage()
+  const launchErrors: string[] = []
+  const launchAssets: string[] = []
+  const launchAnthropicRequests: string[] = []
+  launchPage.on('pageerror', error => { launchErrors.push(error.message) })
+  launchPage.on('request', request => {
+    const url = request.url()
+    if (url.includes('/assets/')) launchAssets.push(url)
+    if (url.includes('/anthropic/')) launchAnthropicRequests.push(url)
+  })
+  try {
+    await launchPage.goto(`${APP_URL}?mcp=${encodeURIComponent('https://mcp-demo.example/mcp')}`, { waitUntil: 'commit' })
+    const mcpDialog = launchPage.locator('[data-miuagent-mcp-launch="dialog"]')
+    await expect(mcpDialog).toBeVisible({ timeout: 15_000 })
+    await expect(launchPage.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
+    expect(launchAssets.some(url => url.includes('/assets/mcp-runner-'))).toBe(true)
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="kicker"]')).toContainText('Third-party Remote MCP · mcp-demo.example')
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="source-url"]'))
+      .toHaveText('https://mcp-demo.example/mcp')
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="tab-none"]')).toHaveAttribute('data-active', 'true')
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="tab-bearer"]')).toBeVisible()
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="tab-oauth"]')).toBeVisible()
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="copy-badge"]')).toBeVisible()
+    await expect(launchPage.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
+    expect(demoServer.requests).toEqual([])
+    const initialOpfs = await readOpfs(launchPage)
+    expect(initialOpfs.some(file => file.path === 'home/profiles/web/cordis.patch.yml'
+      && file.text.includes('mcp-server-mcp-demo'))).toBe(false)
+
+    // Default No Login hits 401 without an OAuth challenge -> automatically switch to API Key.
+    await launchPage.locator('[data-miuagent-mcp-launch="connect"]').click()
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="tab-bearer"]')).toHaveAttribute('data-active', 'true', { timeout: 30_000 })
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="error"]')).toContainText('needs an API key')
+    const tokenInput = launchPage.locator('[data-miuagent-mcp-launch="token-input"]')
+    await expect(tokenInput).toBeVisible()
+    await tokenInput.fill('launch-secret-123')
+    await launchPage.locator('[data-miuagent-mcp-launch="connect"]').click()
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="connected-notice"]'))
+      .toContainText('✓ Connected · 1 tools ready', { timeout: 45_000 })
+    await expect(mcpDialog).toHaveCount(0, { timeout: 20_000 })
+    const composer = launchPage.locator('[data-composer-input="true"]')
+    await expect(composer).toBeVisible({ timeout: 60_000 })
+    const expectedPrompt = buildMcpStarterPrompt('mcp-demo', 1, 'en')
+    await expect.poll(async () => (await composer.innerText()).trim(), { timeout: 30_000 }).toBe(expectedPrompt)
+    expect(new URL(launchPage.url()).searchParams.has('mcp')).toBe(false)
+    await launchPage.waitForTimeout(500)
+    expect(launchAnthropicRequests).toEqual([])
+    expect(demoServer.requests.some(request => request.rpc === 'initialize'
+      && request.auth === 'Bearer launch-secret-123')).toBe(true)
+
+    // S1 isolation: bearer key is only in the private IndexedDB vault, never OPFS/storage/URL.
+    const vault = await readVault(launchPage)
+    expect(JSON.stringify(vault)).toContain('launch-secret-123')
+    const opfsAfter = await readOpfs(launchPage)
+    expect(opfsAfter.some(file => file.path === 'home/.credentials.yaml')).toBe(false)
+    expect(opfsAfter.some(file => file.text.includes('launch-secret-123'))).toBe(false)
+    const profilePatch = opfsAfter.find(file => file.path === 'home/profiles/web/cordis.patch.yml')
+    expect(profilePatch?.text).toContain('mcp-server-mcp-demo')
+    expect(profilePatch?.text).toContain('${credential:')
+    expect(profilePatch?.text).not.toContain('launch-secret-123')
+    expect(await launchPage.evaluate(() => JSON.stringify(sessionStorage))).not.toContain('launch-secret-123')
+    expect(launchPage.url()).not.toContain('launch-secret-123')
+
+    // 4. Old user revisiting the same normalized URL gets the gentle Already connected shortcut.
+    await launchPage.goto(`${APP_URL}?mcp=${encodeURIComponent('https://mcp-demo.example/mcp/')}`, { waitUntil: 'domcontentloaded' })
+    await expect(mcpDialog).toBeVisible({ timeout: 15_000 })
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="existing-message"]'))
+      .toContainText('Already connected as mcp-demo (1 tools)', { timeout: 60_000 })
+    await expect(launchPage.locator('[data-miuagent-mcp-launch="open-workspace"]')).toBeVisible()
+    await launchPage.locator('[data-miuagent-mcp-launch="open-workspace"]').click()
+    await expect(mcpDialog).toHaveCount(0, { timeout: 20_000 })
+    await expect.poll(async () => (await composer.innerText()).trim(), { timeout: 30_000 }).toBe(expectedPrompt)
+    expect(new URL(launchPage.url()).searchParams.has('mcp')).toBe(false)
+    await launchPage.waitForTimeout(400)
+    expect(launchAnthropicRequests).toEqual([])
+    expect(launchErrors).toEqual([])
+  } finally {
+    await launchContext.close()
+  }
+
+  // 2. Unsafe public URL is rejected before any request and guides local development to Connectors.
+  const invalidContext = await browser.newContext()
+  const invalidPage = await invalidContext.newPage()
+  const invalidRequests: string[] = []
+  invalidPage.on('request', request => {
+    if (request.url().includes('127.0.0.1:8080')) invalidRequests.push(request.url())
+  })
+  try {
+    await invalidPage.goto(`${APP_URL}?mcp=${encodeURIComponent('http://127.0.0.1:8080/mcp')}`, { waitUntil: 'domcontentloaded' })
+    const invalidDialog = invalidPage.locator('[data-miuagent-mcp-launch="dialog"]')
+    await expect(invalidDialog).toBeVisible({ timeout: 15_000 })
+    await expect(invalidPage.locator('[data-miuagent-mcp-launch="invalid-notice"]'))
+      .toContainText('Plugins → Connectors')
+    await expect(invalidPage.locator('[data-miuagent-mcp-launch="invalid-notice"]'))
+      .toContainText('http://127.0.0.1')
+    expect(invalidRequests).toEqual([])
+    await invalidPage.locator('[data-miuagent-mcp-launch="close"]').click()
+    await expect(invalidDialog).toHaveCount(0)
+    expect(new URL(invalidPage.url()).searchParams.has('mcp')).toBe(false)
+  } finally {
+    await invalidContext.close()
+  }
+
+  // 5. CORS block rolls back a newly created row, keeps ?mcp=, and renders privacy-stanced recovery.
+  const corsContext = await browser.newContext()
+  await corsContext.addInitScript(() => {
+    const state = window as unknown as { __copiedTexts?: string[] }
+    state.__copiedTexts = []
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (text: string) => { state.__copiedTexts!.push(text) } },
+      })
+    } catch { /* ignore */ }
+  })
+  await corsContext.route('https://mcp-cors.example/**', route => route.abort('failed'))
+  const corsPage = await corsContext.newPage()
+  const corsErrors: string[] = []
+  corsPage.on('pageerror', error => { corsErrors.push(error.message) })
+  try {
+    await corsPage.goto(`${APP_URL}?mcp=${encodeURIComponent('https://mcp-cors.example/mcp')}`, { waitUntil: 'domcontentloaded' })
+    const corsDialog = corsPage.locator('[data-miuagent-mcp-launch="dialog"]')
+    await expect(corsDialog).toBeVisible({ timeout: 15_000 })
+    await corsPage.locator('[data-miuagent-mcp-launch="connect"]').click()
+    const corsBox = corsPage.locator('[data-miuagent-mcp-launch="cors"]')
+    await expect(corsBox).toBeVisible({ timeout: 45_000 })
+    await expect(corsPage.locator('[data-miuagent-mcp-launch="cors-body"]')).toContainText('local-first')
+    await expect(corsPage.locator('[data-miuagent-mcp-launch="cors-body"]')).toContainText('https://mcp-cors.example')
+    await expect(corsPage.locator('[data-miuagent-mcp-launch="extension-link"]')).toBeVisible()
+    await expect(corsPage.locator('[data-miuagent-mcp-launch="cors-trust"]')).toContainText('never reads other pages')
+    await expect(corsPage.locator('[data-miuagent-mcp-launch="reload-retry"]')).toBeVisible()
+    expect(new URL(corsPage.url()).searchParams.get('mcp')).toBe('https://mcp-cors.example/mcp')
+    const copyCors = corsPage.locator('[data-miuagent-mcp-launch="copy-cors"]')
+    await copyCors.click()
+    await expect(copyCors).toContainText('Copied CORS request')
+    const copied = await corsPage.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [])
+    expect(copied).toHaveLength(1)
+    expect(copied[0]?.toLowerCase()).toContain('access-control-allow-origin')
+    expect(copied[0]?.toLowerCase()).toContain('www-authenticate')
+    expect(copied[0]?.toLowerCase()).toContain('mcp-session-id')
+    await expect.poll(async () => {
+      const corsFiles = await readOpfs(corsPage)
+      const corsPatch = corsFiles.find(file => file.path === 'home/profiles/web/cordis.patch.yml')
+      return (corsPatch?.text ?? '').includes('mcp-cors')
+    }, { timeout: 20_000 }).toBe(false)
+    expect(corsErrors).toEqual([])
+  } finally {
+    await corsContext.close()
+  }
+
+  // 6. OAuth 2.1 PKCE through ?mcp=...&auth=oauth with manual link and callback completion.
+  const oauthContext = await browser.newContext()
+  await oauthContext.route('https://oauth-demo.example/**', route => forwardRouteToLocal(route, oauthPair.localResourceUrl))
+  await oauthContext.route('https://auth-demo.example/**', route => forwardRouteToLocal(route, oauthPair.localAuthorizationServerOrigin))
+  const oauthPage = await oauthContext.newPage()
+  const oauthErrors: string[] = []
+  oauthPage.on('pageerror', error => { oauthErrors.push(error.message) })
+  try {
+    await oauthPage.goto(`${APP_URL}?mcp=${encodeURIComponent('https://oauth-demo.example/mcp')}&auth=oauth&name=oauth-demo`, {
+      waitUntil: 'domcontentloaded',
+    })
+    const oauthDialog = oauthPage.locator('[data-miuagent-mcp-launch="dialog"]')
+    await expect(oauthDialog).toBeVisible({ timeout: 15_000 })
+    await expect(oauthPage.locator('[data-miuagent-mcp-launch="tab-oauth"]')).toHaveAttribute('data-active', 'true')
+    const popupPromise = oauthContext.waitForEvent('page', { timeout: 60_000 })
+    await oauthPage.locator('[data-miuagent-mcp-launch="connect"]').click()
+    const authLink = oauthPage.locator('[data-miuagent-mcp-launch="auth-link"]')
+    await expect(authLink).toBeVisible({ timeout: 30_000 })
+    const authHref = await authLink.getAttribute('href')
+    expect(authHref?.startsWith('https://auth-demo.example/authorize')).toBe(true)
+    expect(await authLink.getAttribute('target')).toBe('_blank')
+    expect(await authLink.getAttribute('rel')).toBe('noopener noreferrer')
+    releaseAuthorize?.()
+    const popup = await popupPromise
+    await popup.waitForURL(url => url.pathname.startsWith('/mcp/oauth/callback/'), { timeout: 60_000 })
+    const expectedCallbackId = createHash('sha256').update('mcp-client/oauth-demo').digest('hex')
+    expect(new URL(popup.url()).pathname).toBe(`/mcp/oauth/callback/${expectedCallbackId}`)
+    await expect(oauthDialog).toHaveCount(0, { timeout: 60_000 })
+    const oauthComposer = oauthPage.locator('[data-composer-input="true"]')
+    await expect(oauthComposer).toBeVisible({ timeout: 60_000 })
+    const expectedOAuthPrompt = buildMcpStarterPrompt('oauth-demo', 1, 'en')
+    await expect.poll(async () => (await oauthComposer.innerText()).trim(), { timeout: 30_000 }).toBe(expectedOAuthPrompt)
+    expect(new URL(oauthPage.url()).searchParams.has('mcp')).toBe(false)
+    expect(oauthPair.counts.token).toBeGreaterThanOrEqual(1)
+    expect(oauthPair.counts.register).toBeGreaterThanOrEqual(1)
+    const oauthVault = await readVault(oauthPage) as {
+      credentialRecords?: Record<string, { kind?: string; payload?: { tokens?: Record<string, string> } }>
+    }
+    const grant = oauthVault.credentialRecords?.['mcp-client/oauth-demo']
+    expect(grant?.kind).toBe('grant')
+    expect(grant?.payload?.tokens?.access_token).toBe(oauthPair.issuedAccessTokens[0])
+    const oauthOpfs = await readOpfs(oauthPage)
+    for (const token of [...oauthPair.issuedAccessTokens, ...oauthPair.issuedRefreshTokens]) {
+      expect(oauthOpfs.some(file => file.text.includes(token))).toBe(false)
+    }
+    expect(oauthErrors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await oauthContext.close()
+  }
+
+  // 7. ?gh= wins over ?mcp=: only the Skill runner card mounts and mcp-runner stays unloaded.
+  const coexistContext = await browser.newContext()
+  await coexistContext.route(/\/_skill\/tree(?:\?|$)/u, route => route.fulfill({
+    status: 404,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+    body: JSON.stringify({ error: { type: 'not_found_error', message: 'Not found', code: 'not_found' } }),
+  }))
+  const coexistPage = await coexistContext.newPage()
+  const coexistRequests: string[] = []
+  coexistPage.on('request', request => {
+    const url = request.url()
+    if (url.includes('/assets/') || url.startsWith('https://mcp-demo.example')) coexistRequests.push(url)
+  })
+  try {
+    await coexistPage.goto(
+      `${APP_URL}?gh=${encodeURIComponent('demo/missing/main')}&mcp=${encodeURIComponent('https://mcp-demo.example/mcp')}`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await expect(coexistPage.locator('[data-miuagent-skill-launch="dialog"]')).toBeVisible({ timeout: 15_000 })
+    await expect(coexistPage.locator('[data-miuagent-mcp-launch="dialog"]')).toHaveCount(0)
+    expect(coexistRequests.some(url => url.includes('/assets/mcp-runner-'))).toBe(false)
+    expect(coexistRequests.some(url => url.startsWith('https://mcp-demo.example'))).toBe(false)
+  } finally {
+    await coexistContext.close()
+    await demoServer.close()
+    await oauthPair.close()
   }
 })

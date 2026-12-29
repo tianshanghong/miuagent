@@ -669,10 +669,17 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
       if (bodyInit instanceof URLSearchParams && !nextHeaders.has('content-type')) {
         nextHeaders.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
       }
+      const notifyMcpHttpStatus = (response: Response): void => {
+        if (response.status !== 401 && response.status !== 404) return
+        const wwwAuth = response.headers.get('www-authenticate') ?? ''
+        const oauthChallenge = response.status === 401 && extractResourceMetadataUrl(wwwAuth) !== undefined
+        deps.notify({ t: 'dsh-web:mcp-http-status', origin: nextUrl.origin, status: response.status, oauthChallenge })
+      }
       if (deps.isMcpBridgeAvailable?.() === true) {
         const body = await bodyToBase64(bodyInit)
         const response = await fetchViaBridge(nextUrl.href, method, nextHeaders, body, signal)
         await harvestOAuthResponse(response, nextUrl, method, activeOAuthOwners)
+        notifyMcpHttpStatus(response)
         return response
       }
       // Direct transport from the Host Worker: never send ambient cookies and
@@ -688,6 +695,7 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
           redirect: 'error',
         })
         await harvestOAuthResponse(response, nextUrl, method, activeOAuthOwners)
+        notifyMcpHttpStatus(response)
         if (corsBlockedOrigins.delete(nextUrl.origin)) {
           deps.notify({ t: 'dsh-web:mcp-cors-cleared', origin: nextUrl.origin })
         }

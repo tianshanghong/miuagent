@@ -958,6 +958,138 @@ window.__ModuleLoader__.load({
           }
         })
       }
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['remote', 'remote.connectors', 'remote.mcpManager', 'remote.connectorAccounts'], function (scope) {
+          var runner = typeof window !== 'undefined' ? window.__DSH_MCP_RUNNER__ : undefined
+          if (!runner || typeof runner.registerHostBridge !== 'function') return
+          function unwrapRemoteResult(res) {
+            if (res && res.ok === false) {
+              var remoteError = res.error || {}
+              var error = new Error(remoteError.message || remoteError.code || 'Remote call failed')
+              if (remoteError.code) error.code = remoteError.code
+              throw error
+            }
+            if (res && res.ok === true) return res.value
+            return res
+          }
+          function callRemote(run) {
+            return Promise.resolve().then(run).then(unwrapRemoteResult)
+          }
+          var activeWatchers = new Set()
+          function trackedWatch(name, open, endedMessage, onUpdate, onError) {
+            var disposed = false
+            var stream
+            var controller
+            var fallbackHandle
+            function watchStream() {
+              if (scope.remote && typeof scope.remote.$stream === 'function') {
+                stream = scope.remote.$stream({
+                  name: name,
+                  open: open,
+                  ended: function () { return new Error(endedMessage) }
+                })
+                return (async function () {
+                  try {
+                    for await (var item of stream) {
+                      if (disposed) break
+                      try {
+                        if (item && typeof onUpdate === 'function') onUpdate(item.value)
+                      } finally {
+                        if (item && typeof item.accept === 'function') item.accept()
+                      }
+                    }
+                  } catch (error) {
+                    if (!disposed && typeof onError === 'function') onError(error)
+                  }
+                })()
+              }
+              controller = typeof AbortController !== 'undefined' ? new AbortController() : { signal: undefined, abort: function () {} }
+              fallbackHandle = open(controller.signal)
+              return (async function () {
+                try {
+                  for await (var value of fallbackHandle) {
+                    if (disposed) break
+                    if (typeof onUpdate === 'function') onUpdate(value)
+                  }
+                } catch (error) {
+                  if (!disposed && typeof onError === 'function') onError(error)
+                }
+              })()
+            }
+            watchStream()
+            var dispose = function () {
+              if (disposed) return
+              disposed = true
+              activeWatchers.delete(dispose)
+              try {
+                if (stream && typeof stream.dispose === 'function') {
+                  var pending = stream.dispose()
+                  if (pending && typeof pending.catch === 'function') pending.catch(function () {})
+                }
+              } catch (error) {}
+              try {
+                if (stream && typeof stream.return === 'function') stream.return()
+              } catch (error) {}
+              try { if (controller && typeof controller.abort === 'function') controller.abort() } catch (error) {}
+              try {
+                if (fallbackHandle && typeof fallbackHandle.dispose === 'function') fallbackHandle.dispose()
+              } catch (error) {}
+              try {
+                if (fallbackHandle && typeof fallbackHandle.return === 'function') fallbackHandle.return()
+              } catch (error) {}
+            }
+            activeWatchers.add(dispose)
+            return dispose
+          }
+          var bridge = {
+            watchServers: function (onUpdate, onError) {
+              return trackedWatch('miuagent:connectors', function (signal) {
+                return scope.remote.connectors.watchServers(signal)
+              }, 'connectors stream ended', onUpdate, onError)
+            },
+            watchStatus: function (onUpdate, onError) {
+              return trackedWatch('miuagent:mcp-status', function (signal) {
+                return scope.remote.mcpManager.watch(signal)
+              }, 'mcp status stream ended', onUpdate, onError)
+            },
+            watchAccounts: function (onUpdate, onError) {
+              return trackedWatch('miuagent:connector-accounts', function (signal) {
+                return scope.remote.connectorAccounts.watch(signal)
+              }, 'connector accounts stream ended', onUpdate, onError)
+            },
+            saveServer: function (draft, revision, id) {
+              return callRemote(function () { return scope.remote.connectors.saveServer(draft, revision, id) })
+            },
+            removeServer: function (id, revision) {
+              return callRemote(function () { return scope.remote.connectors.removeServer(id, revision) })
+            },
+            setServerEnabled: function (id, enabled, revision) {
+              return callRemote(function () { return scope.remote.connectors.setServerEnabled(id, enabled, revision) })
+            },
+            restartServer: function (name) {
+              return callRemote(function () { return scope.remote.mcpManager.restart(name) })
+            },
+            startOAuth: function (name) {
+              return callRemote(function () { return scope.remote.connectorAccounts.start('mcp:' + name, 'connect') })
+            },
+            cancelOAuth: function (name, operationId) {
+              return callRemote(function () { return scope.remote.connectorAccounts.cancel('mcp:' + name, operationId) })
+            }
+          }
+          var unregister = runner.registerHostBridge(bridge)
+          if (typeof scope.effect === 'function') {
+            scope.effect(function () {
+              return function () {
+                try { if (typeof unregister === 'function') unregister() } catch (error) {}
+                for (var dispose of Array.from(activeWatchers)) {
+                  try { dispose() } catch (error) {}
+                }
+                activeWatchers.clear()
+              }
+            }, 'miuagent-branding: mcp host bridge')
+          }
+        })
+      }
     }
     return { inject: ['slots', 'theme', 'locale'], apply: apply }
   }

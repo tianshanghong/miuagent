@@ -7,6 +7,7 @@
 import { parse as parseYaml } from 'yaml'
 import type { PageToWorkerFrame } from '../shared/protocol.ts'
 import type { EarlyAccessInterest, EarlyAccessLocale } from '../shared/early-access.ts'
+import { buildSkillStarterPrompt } from '../shared/mcp-launch.ts'
 import {
   GITHUB_OWNER_PATTERN,
   GITHUB_REF_PATTERN,
@@ -1350,9 +1351,7 @@ export class SkillRunnerController {
     if (data.ok === true) {
       const bundle = state.bundle
       if (bundle === undefined) return true
-      const prompt = bundle.userInvocable
-        ? `/${bundle.name} `
-        : `Please use the ${bundle.name} skill: `
+      const prompt = buildSkillStarterPrompt(bundle.name, bundle.userInvocable, this.env.getLocale())
       this.postPending(true)
       try {
         const opened = this.env.openSkillSession(prompt)

@@ -24,6 +24,15 @@ import {
 import { dispatchWorkerControlFrame } from '../src/worker/control-router.ts'
 import { McpPageBridge, MCP_BRIDGE_CHANNEL, MCP_BRIDGE_READY_TIMEOUT_MS, MCP_BRIDGE_SOURCE_EXTENSION } from '../src/web/mcp-bridge.ts'
 import { base64ToBytes, bytesToBase64 } from '../src/shared/base64.ts'
+import {
+  McpLaunchError, buildMcpBadgeMarkdown, buildMcpStarterPrompt, buildSkillStarterPrompt, deriveMcpServerName,
+  normalizeMcpNameKey, normalizeMcpUrl, parseMcpLaunchSpec, validateMcpServerName,
+} from '../src/shared/mcp-launch.ts'
+import {
+  McpRunnerController, buildCorsRequestText, detectCorsRecoveryBrowser,
+  type ConnectorAccountsView, type ConnectorsListView, type McpHostBridge, type McpRunnerEnvironment,
+  type McpServerDraft, type McpServerStatusView,
+} from '../src/web/mcp-runner.ts'
 
 const realFetch = globalThis.fetch
 
@@ -775,8 +784,11 @@ describe('fetch interceptor Branch C remote MCP transport', () => {
     expect(notifications).toContainEqual({ t: 'dsh-web:mcp-cors-cleared', origin: 'https://mcp.example' })
     notifications.length = 0
     await globalThis.fetch('https://mcp.example/mcp')
-    expect(notifications).toEqual([])
-    // An origin that was never blocked emits no redundant cleared frame.
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 401, oauthChallenge: false,
+    }])
+    // An origin that was never blocked emits no redundant cleared frame or status frame.
+    notifications.length = 0
     impl = async () => new Response('ok', { status: 200 })
     await globalThis.fetch('http://127.0.0.1:9999/mcp')
     expect(notifications).toEqual([])
@@ -1850,3 +1862,1005 @@ describe('production companion extension packaging', () => {
   })
 })
 
+
+
+// ── V2.10a MCP launch runner ────────────────────────────────────────────────
+
+interface FakeDomEvent {
+  readonly type?: string
+  readonly key?: string
+  readonly target?: unknown
+  preventDefault?(): void
+}
+
+class FakeMcpElement {
+  readonly tagName: string
+  readonly attributes: Record<string, string> = {}
+  readonly children: FakeMcpElement[] = []
+  parent: FakeMcpElement | null = null
+  readonly listeners = new Map<string, Array<(event: FakeDomEvent) => void>>()
+  private text = ''
+  value = ''
+  checked = false
+  disabled = false
+  inert = false
+  focused = false
+  id = ''
+  className = ''
+  href = ''
+  removed = false
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase()
+  }
+
+  get textContent(): string {
+    if (this.children.length === 0) return this.text
+    return this.text + this.children.map(child => child.textContent).join('')
+  }
+
+  set textContent(value: string) {
+    this.text = String(value)
+    for (const child of this.children) child.parent = null
+    this.children.length = 0
+  }
+
+  appendChild(child: FakeMcpElement): FakeMcpElement {
+    if (child.parent !== null) {
+      const index = child.parent.children.indexOf(child)
+      if (index >= 0) child.parent.children.splice(index, 1)
+    }
+    child.parent = this
+    this.children.push(child)
+    return child
+  }
+
+  replaceChildren(...nodes: FakeMcpElement[]): void {
+    for (const child of this.children) child.parent = null
+    this.children.length = 0
+    this.text = ''
+    for (const node of nodes) this.appendChild(node)
+  }
+
+  remove(): void {
+    this.removed = true
+    if (this.parent !== null) {
+      const index = this.parent.children.indexOf(this)
+      if (index >= 0) this.parent.children.splice(index, 1)
+      this.parent = null
+    }
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes[name] = String(value)
+    if (name === 'id') this.id = String(value)
+    if (name === 'class') this.className = String(value)
+    if (name === 'href') this.href = String(value)
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes[name] ?? null
+  }
+
+  removeAttribute(name: string): void {
+    delete this.attributes[name]
+  }
+
+  addEventListener(type: string, listener: (event: FakeDomEvent) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(listener)
+    this.listeners.set(type, list)
+  }
+
+  removeEventListener(type: string, listener: (event: FakeDomEvent) => void): void {
+    const list = this.listeners.get(type) ?? []
+    const index = list.indexOf(listener)
+    if (index >= 0) list.splice(index, 1)
+  }
+
+  dispatchEvent(event: FakeDomEvent): void {
+    for (const listener of [...(this.listeners.get(event.type ?? '') ?? [])]) listener(event)
+  }
+
+  click(): void {
+    if (this.disabled) return
+    this.dispatchEvent({ type: 'click', target: this, preventDefault() {} })
+  }
+
+  focus(): void {
+    this.focused = true
+  }
+}
+
+class FakeMcpDocument {
+  readonly root = new FakeMcpElement('div')
+  readonly head = new FakeMcpElement('head')
+  readonly body = new FakeMcpElement('body')
+  readonly keydownListeners = new Set<(event: FakeDomEvent) => void>()
+
+  constructor() {
+    this.root.id = 'root'
+    this.root.setAttribute('id', 'root')
+  }
+
+  createElement(tag: string): FakeMcpElement {
+    return new FakeMcpElement(tag)
+  }
+
+  getElementById(id: string): FakeMcpElement | null {
+    if (id === 'root') return this.root
+    const find = (node: FakeMcpElement): FakeMcpElement | null => {
+      if (node.id === id || node.attributes.id === id) return node
+      for (const child of node.children) {
+        const found = find(child)
+        if (found !== null) return found
+      }
+      return null
+    }
+    return find(this.head) ?? find(this.body)
+  }
+
+  addEventListener(type: string, listener: (event: FakeDomEvent) => void): void {
+    if (type === 'keydown') this.keydownListeners.add(listener)
+  }
+
+  removeEventListener(type: string, listener: (event: FakeDomEvent) => void): void {
+    if (type === 'keydown') this.keydownListeners.delete(listener)
+  }
+
+  dispatchKeydown(key: string): void {
+    for (const listener of [...this.keydownListeners]) listener({ type: 'keydown', key, preventDefault() {} })
+  }
+
+  asDocument(): Document {
+    return this as unknown as Document
+  }
+}
+
+function findMcpDom(root: FakeMcpElement, value: string): FakeMcpElement[] {
+  const out: FakeMcpElement[] = []
+  const visit = (node: FakeMcpElement): void => {
+    if (node.attributes['data-miuagent-mcp-launch'] === value) out.push(node)
+    for (const child of node.children) visit(child)
+  }
+  visit(root)
+  return out
+}
+
+function findOneMcpDom(root: FakeMcpElement, value: string): FakeMcpElement {
+  const found = findMcpDom(root, value)
+  if (found.length === 0) throw new Error(`missing data-miuagent-mcp-launch="${value}"`)
+  return found[0] as FakeMcpElement
+}
+
+interface BridgeHarness {
+  readonly bridge: McpHostBridge
+  readonly calls: {
+    readonly save: Array<{ draft: McpServerDraft; revision: string; id?: string }>
+    readonly remove: Array<{ id: string; revision: string }>
+    readonly setEnabled: Array<{ id: string; enabled: boolean; revision: string }>
+    readonly restart: string[]
+    readonly startOAuth: string[]
+    readonly cancelOAuth: Array<{ name: string; operationId: string }>
+  }
+  readonly disposed: { servers: number; status: number; accounts: number }
+  saveHandler?: (draft: McpServerDraft, revision: string, id?: string) => Promise<unknown>
+  removeHandler?: (id: string, revision: string) => Promise<unknown>
+  emitServers(value: ConnectorsListView): void
+  emitStatus(value: readonly McpServerStatusView[]): void
+  emitAccounts(value: ConnectorAccountsView): void
+}
+
+function createBridgeHarness(): BridgeHarness {
+  let serversCb: ((value: ConnectorsListView) => void) | undefined
+  let statusCb: ((value: readonly McpServerStatusView[]) => void) | undefined
+  let accountsCb: ((value: ConnectorAccountsView) => void) | undefined
+  const calls: BridgeHarness['calls'] = {
+    save: [], remove: [], setEnabled: [], restart: [], startOAuth: [], cancelOAuth: [],
+  }
+  const disposed = { servers: 0, status: 0, accounts: 0 }
+  const harness: BridgeHarness = {
+    calls,
+    disposed,
+    emitServers(value) { serversCb?.(value) },
+    emitStatus(value) { statusCb?.(value) },
+    emitAccounts(value) { accountsCb?.(value) },
+    bridge: undefined as unknown as McpHostBridge,
+  }
+  const bridge: McpHostBridge = {
+    watchServers(onUpdate) {
+      serversCb = onUpdate
+      return () => { disposed.servers += 1 }
+    },
+    watchStatus(onUpdate) {
+      statusCb = onUpdate
+      return () => { disposed.status += 1 }
+    },
+    watchAccounts(onUpdate) {
+      accountsCb = onUpdate
+      return () => { disposed.accounts += 1 }
+    },
+    saveServer(draft, revision, id) {
+      calls.save.push({ draft, revision, ...(id === undefined ? {} : { id }) })
+      return harness.saveHandler !== undefined ? harness.saveHandler(draft, revision, id) : Promise.resolve(undefined)
+    },
+    removeServer(id, revision) {
+      calls.remove.push({ id, revision })
+      return harness.removeHandler !== undefined ? harness.removeHandler(id, revision) : Promise.resolve(undefined)
+    },
+    setServerEnabled(id, enabled, revision) {
+      calls.setEnabled.push({ id, enabled, revision })
+      return Promise.resolve(undefined)
+    },
+    restartServer(name) {
+      calls.restart.push(name)
+      return Promise.resolve(undefined)
+    },
+    startOAuth(name) {
+      calls.startOAuth.push(name)
+      return Promise.resolve('op-1')
+    },
+    cancelOAuth(name, operationId) {
+      calls.cancelOAuth.push({ name, operationId })
+      return Promise.resolve(undefined)
+    },
+  }
+  ;(harness as { bridge: McpHostBridge }).bridge = bridge
+  return harness
+}
+
+interface EnvHarness {
+  readonly env: McpRunnerEnvironment
+  readonly state: {
+    cleared: number
+    reloaded: number
+    readonly prompts: string[]
+    readonly windows: string[]
+    readonly pending: boolean[]
+  }
+  setLocale(locale: 'en' | 'zh'): void
+  setBridge(bridge: McpHostBridge | undefined): void
+}
+
+function createEnvHarness(
+  search: string,
+  options: {
+    readonly bridge?: McpHostBridge
+    readonly locale?: 'en' | 'zh'
+    readonly document?: Document
+    readonly userAgent?: string
+    readonly maxTouchPoints?: number
+    readonly ephemeral?: boolean
+    readonly mounted?: boolean
+    readonly extension?: boolean
+  } = {},
+): EnvHarness {
+  let locale: 'en' | 'zh' = options.locale ?? 'en'
+  let currentBridge = options.bridge
+  const localeListeners = new Set<() => void>()
+  const hostListeners = new Set<() => void>()
+  const state: EnvHarness['state'] = {
+    cleared: 0, reloaded: 0, prompts: [], windows: [], pending: [],
+  }
+  const env: McpRunnerEnvironment = {
+    search,
+    getLocale: () => locale,
+    subscribeLocale: listener => {
+      localeListeners.add(listener)
+      return () => { localeListeners.delete(listener) }
+    },
+    hasMountedFolders: () => options.mounted === true,
+    isEphemeral: () => options.ephemeral === true,
+    hasExtension: () => options.extension === true,
+    earlyAccessUrl: (interest, requestedLocale) =>
+      `https://early.example/${interest}?locale=${requestedLocale ?? locale}&source=mcp_launch_card`,
+    clearMcpFromUrl: () => { state.cleared += 1 },
+    reloadWithUrl: () => { state.reloaded += 1 },
+    openSession: prompt => { state.prompts.push(prompt) },
+    getHostBridge: () => currentBridge,
+    subscribeHostBridge: listener => {
+      hostListeners.add(listener)
+      return () => { hostListeners.delete(listener) }
+    },
+    getCurrentUrl: () => `https://miuagent.com/app${search}`,
+    openWindow: url => { state.windows.push(url) },
+    ...(options.document === undefined ? {} : { document: options.document }),
+    ...(options.userAgent === undefined ? {} : { userAgent: options.userAgent }),
+    ...(options.maxTouchPoints === undefined ? {} : { maxTouchPoints: options.maxTouchPoints }),
+    onPendingChange: pending => { state.pending.push(pending) },
+  }
+  return {
+    env,
+    state,
+    setLocale(next) {
+      locale = next
+      for (const listener of [...localeListeners]) listener()
+    },
+    setBridge(bridge) {
+      currentBridge = bridge
+      for (const listener of [...hostListeners]) listener()
+    },
+  }
+}
+
+const tick = (ms = 0): Promise<void> => new Promise(resolvePromise => setTimeout(resolvePromise, ms))
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 500): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for condition')
+    await tick(2)
+  }
+}
+
+async function mountReadyController(options: {
+  readonly mcp?: string
+  readonly extra?: Record<string, string>
+  readonly servers?: ConnectorsListView
+  readonly statuses?: readonly McpServerStatusView[]
+  readonly accounts?: ConnectorAccountsView
+  readonly bridge?: BridgeHarness
+  readonly envOptions?: Parameters<typeof createEnvHarness>[1]
+  readonly controllerOptions?: {
+    readonly initTimeoutMs?: number
+    readonly connectTimeoutMs?: number
+    readonly oauthEntryTimeoutMs?: number
+    readonly successDelayMs?: number
+    readonly rowTimeoutMs?: number
+  }
+} = {}) {
+  const params = new URLSearchParams()
+  params.set('mcp', options.mcp ?? 'https://mcp-demo.example/mcp')
+  for (const [key, value] of Object.entries(options.extra ?? {})) params.set(key, value)
+  const bridge = options.bridge ?? createBridgeHarness()
+  const envHarness = createEnvHarness(`?${params.toString()}`, {
+    bridge: bridge.bridge,
+    ...options.envOptions,
+  })
+  const controller = new McpRunnerController({
+    env: envHarness.env,
+    initTimeoutMs: options.controllerOptions?.initTimeoutMs ?? 100,
+    connectTimeoutMs: options.controllerOptions?.connectTimeoutMs ?? 40,
+    oauthEntryTimeoutMs: options.controllerOptions?.oauthEntryTimeoutMs ?? 30,
+    successDelayMs: options.controllerOptions?.successDelayMs ?? 5,
+    rowTimeoutMs: options.controllerOptions?.rowTimeoutMs ?? 5,
+  })
+  controller.mount()
+  bridge.emitServers(options.servers ?? { available: true, revision: 'rev-1', servers: [] })
+  bridge.emitStatus(options.statuses ?? [])
+  bridge.emitAccounts(options.accounts ?? { accounts: [] })
+  await tick()
+  return { controller, bridge, envHarness }
+}
+
+describe('V2.10a MCP launch runner', () => {
+  const noQuota = { getToken: async () => 'dsh_anon_test', invalidate: async () => {} }
+  const getNamedRefEntry = async (name: string) => name === 'MCP_TOKEN'
+    ? { value: 'secret-token', origins: ['https://mcp.example'] }
+    : undefined
+
+  it('validates public https MCP links, derives safe names, normalizes identity, and builds bilingual copy helpers', () => {
+    const spec = parseMcpLaunchSpec(new URLSearchParams({
+      mcp: '  https://mcp-demo.example/mcp#fragment  ',
+      name: 'my-server',
+      auth: 'oauth',
+      client_id: ' pre-client ',
+      scope: ' read write ',
+      token: 'should-not-be-read',
+      prompt: 'ignored prompt',
+      header: 'x-secret',
+    }))
+    expect(spec).toEqual({
+      url: 'https://mcp-demo.example/mcp',
+      host: 'mcp-demo.example',
+      name: 'my-server',
+      auth: 'oauth',
+      clientId: 'pre-client',
+      scope: 'read write',
+      hasUrlOAuthParams: true,
+    })
+    expect(JSON.stringify(spec)).not.toContain('should-not-be-read')
+    expect(JSON.stringify(spec)).not.toContain('ignored prompt')
+    expect(JSON.stringify(spec)).not.toContain('x-secret')
+    const minimal = parseMcpLaunchSpec(new URLSearchParams({ mcp: 'https://api.future-mcp.example/mcp' }))
+    expect(minimal.name).toBe('future-mcp')
+    expect(minimal.auth).toBeUndefined()
+    expect(minimal.hasUrlOAuthParams).toBe(false)
+    expect(parseMcpLaunchSpec(new URLSearchParams({ mcp: 'https://mcp.example.com/mcp', auth: 'unknown' })).auth)
+      .toBeUndefined()
+    expect(parseMcpLaunchSpec(new URLSearchParams({ mcp: 'https://[2606:4700:4700::1111]/mcp' })).host)
+      .toBe('[2606:4700:4700::1111]')
+    expect(parseMcpLaunchSpec(new URLSearchParams({ mcp: 'https://8.8.8.8/mcp' })).host).toBe('8.8.8.8')
+
+    const invalidUrls = [
+      '',
+      'http://mcp-demo.example/mcp',
+      'javascript:alert(1)',
+      'data:text/html,hi',
+      'file:///etc/passwd',
+      'https://user:pass@mcp-demo.example/mcp',
+      'https://localhost/mcp',
+      'https://foo.localhost/mcp',
+      'https://device.local/mcp',
+      'https://svc.internal/mcp',
+      'https://host.localdomain/mcp',
+      'https://intranet/mcp',
+      'https://0.0.0.0/mcp',
+      'https://10.1.2.3/mcp',
+      'https://100.64.0.1/mcp',
+      'https://100.127.255.254/mcp',
+      'https://127.0.0.1/mcp',
+      'https://169.254.1.1/mcp',
+      'https://172.16.0.1/mcp',
+      'https://172.31.255.255/mcp',
+      'https://192.168.1.1/mcp',
+      'https://224.0.0.1/mcp',
+      'https://239.255.255.255/mcp',
+      'https://240.0.0.1/mcp',
+      'https://255.255.255.255/mcp',
+      'https://2130706433/mcp',
+      'https://[::]/mcp',
+      'https://[::1]/mcp',
+      'https://[fc00::1]/mcp',
+      'https://[fd12::1]/mcp',
+      'https://[fe80::1]/mcp',
+      'https://[febf::1]/mcp',
+      'https://[::ffff:127.0.0.1]/mcp',
+      'https://mcp-demo.example/mcp\u0001',
+      `https://mcp-demo.example/${'a'.repeat(2050)}`,
+    ]
+    for (const raw of invalidUrls) {
+      expect(() => parseMcpLaunchSpec(new URLSearchParams({ mcp: raw })), raw).toThrowError(McpLaunchError)
+      try {
+        parseMcpLaunchSpec(new URLSearchParams({ mcp: raw }))
+      } catch (error) {
+        expect((error as { code?: string }).code, raw).toBe('invalid_url')
+      }
+    }
+    expect(() => parseMcpLaunchSpec(new URLSearchParams()))
+      .toThrowError(McpLaunchError)
+    expect(() => parseMcpLaunchSpec(new URLSearchParams({
+      mcp: 'https://mcp-demo.example/mcp', client_id: `bad\u0001id`,
+    }))).toThrowError(McpLaunchError)
+    expect(() => parseMcpLaunchSpec(new URLSearchParams({
+      mcp: 'https://mcp-demo.example/mcp', scope: 's'.repeat(257),
+    }))).toThrowError(McpLaunchError)
+
+    const nameSamples = [
+      'mcp-demo.example', 'api.my_app.example', 'www.example.com', 'open.foo-bar.io',
+      '123.example.com', 'a..b.example', '[2606:4700::1]', '', 'mcp.', 'very-long-' + 'x'.repeat(80) + '.example',
+    ]
+    for (const host of nameSamples) {
+      const derived = deriveMcpServerName(host)
+      expect(derived, host).toMatch(/^[a-z][a-z0-9-]{0,31}$/u)
+    }
+    expect(deriveMcpServerName('mcp-demo.example')).toBe('mcp-demo')
+    expect(deriveMcpServerName('api.my_app.example')).toBe('my-app')
+    expect(deriveMcpServerName('www.example.com')).toBe('example')
+    expect(deriveMcpServerName('123.example.com')).toBe('mcp-123')
+    expect(deriveMcpServerName('')).toBe('remote-mcp')
+    expect(validateMcpServerName('my-app', 'oauth')).toBeNull()
+    expect(validateMcpServerName('My-App', 'oauth')).toBeTypeOf('string')
+    expect(validateMcpServerName('My_App', 'none')).toBeNull()
+    expect(validateMcpServerName('My App', 'bearer')).toBeTypeOf('string')
+    expect(validateMcpServerName('', 'none')).toBeTypeOf('string')
+
+    expect(normalizeMcpUrl('HTTPS://MCP.Example.COM/mcp/#frag')).toBe('https://mcp.example.com/mcp')
+    expect(normalizeMcpUrl('HTTPS://MCP.Example.COM/#frag')).toBe('https://mcp.example.com/')
+    expect(normalizeMcpUrl('https://mcp.example.com/mcp/?x=1#h')).toBe('https://mcp.example.com/mcp?x=1')
+    expect(normalizeMcpNameKey('my-app')).toBe('MY_APP')
+    expect(normalizeMcpNameKey('my_app')).toBe('MY_APP')
+
+    const badge = buildMcpBadgeMarkdown(spec)
+    expect(badge).toBe(
+      '[![Connect in miuAgent](https://miuagent.com/badge-connect-mcp.svg)](https://miuagent.com/app?mcp=https%3A%2F%2Fmcp-demo.example%2Fmcp&name=my-server&auth=oauth&client_id=pre-client&scope=read+write)',
+    )
+    expect(badge).not.toContain('should-not-be-read')
+
+    expect(buildMcpStarterPrompt('demo', 3, 'en')).toBe(
+      'I just connected the "demo" MCP server (3 tools ready). Briefly summarize what you can do with it and suggest 3 concrete tasks I can try right now.',
+    )
+    expect(buildMcpStarterPrompt('demo', 3, 'zh')).toBe(
+      '我刚连接了「demo」MCP 服务（共 3 个工具已就绪）。请先简要说明你能用它帮我做什么，并给我 3 个可以直接尝试的具体任务。',
+    )
+    expect(buildSkillStarterPrompt('invoice-demo', true, 'en')).toBe(
+      '/invoice-demo Briefly explain what this skill can do for me, and walk me through 1 quick starter example (if it includes sample data, run it directly).',
+    )
+    expect(buildSkillStarterPrompt('invoice-demo', true, 'zh')).toBe(
+      '/invoice-demo 请先简要说明这个 Skill 能帮我做什么，并给出 1 个最快的上手示例（如果自带样例数据，直接带我跑一遍）。',
+    )
+    expect(buildSkillStarterPrompt('admin-tool', false, 'en')).toContain('Please use the admin-tool skill.')
+    expect(buildSkillStarterPrompt('admin-tool', false, 'zh')).toContain('请使用 admin-tool Skill。')
+
+    expect(detectCorsRecoveryBrowser('Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36', 0)).toBe('desktop-chromium')
+    expect(detectCorsRecoveryBrowser('Mozilla/5.0 Edg/131.0.0.0 Chrome/131.0.0.0 Safari/537.36', 0)).toBe('desktop-chromium')
+    expect(detectCorsRecoveryBrowser('Mozilla/5.0 OPR/114.0.0.0 Chrome/128.0.0.0 Safari/537.36', 0)).toBe('desktop-chromium')
+    expect(detectCorsRecoveryBrowser('Mozilla/5.0 Version/17.0 Safari/605.1.15', 0)).toBe('limited')
+    expect(detectCorsRecoveryBrowser('Mozilla/5.0 Firefox/131.0', 0)).toBe('limited')
+    expect(detectCorsRecoveryBrowser('Mozilla/5.0 Android Mobile Chrome/131.0.0.0', 0)).toBe('limited')
+    expect(detectCorsRecoveryBrowser('Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36', 1)).toBe('limited')
+    const corsEn = buildCorsRequestText('https://mcp-demo.example', 'en')
+    const corsZh = buildCorsRequestText('https://mcp-demo.example', 'zh')
+    for (const text of [corsEn, corsZh]) {
+      expect(text).toContain('https://mcp-demo.example')
+      expect(text.toLowerCase()).toContain('access-control-allow-origin')
+      expect(text.toLowerCase()).toContain('www-authenticate')
+      expect(text.toLowerCase()).toContain('mcp-session-id')
+    }
+  })
+
+  it('emits shallow mcp-http-status frames for direct and bridged 401/404 responses without leaking paths or headers', async () => {
+    const notifications: Array<Record<string, unknown>> = []
+    let responseFactory: () => Response = () => new Response('unauthorized', {
+      status: 401,
+      headers: { 'www-authenticate': 'Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource"' },
+    })
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async () => responseFactory(),
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.example'],
+        refsByOrigin: { 'https://mcp.example': ['MCP_TOKEN'] },
+      }),
+      getNamedRefEntry,
+    })
+    const first = await globalThis.fetch('https://mcp.example/.well-known/secret-path', {
+      headers: { authorization: 'Bearer secret-token-value' },
+    })
+    expect(first.status).toBe(401)
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 401, oauthChallenge: true,
+    }])
+    notifications.length = 0
+    responseFactory = () => new Response('unauthorized', { status: 401, headers: { 'www-authenticate': 'Bearer realm="mcp"' } })
+    await globalThis.fetch('https://mcp.example/mcp')
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 401, oauthChallenge: false,
+    }])
+    notifications.length = 0
+    responseFactory = () => new Response('missing', { status: 404 })
+    await globalThis.fetch('https://mcp.example/secret/not-found')
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 404, oauthChallenge: false,
+    }])
+    expect(JSON.stringify(notifications)).not.toContain('secret')
+    notifications.length = 0
+    responseFactory = () => new Response('ok', { status: 200 })
+    await globalThis.fetch('https://mcp.example/mcp')
+    expect(notifications).toEqual([])
+
+    // Companion bridge path also emits the same shallow frame before returning the response.
+    const bridgeNotifications: Array<Record<string, unknown>> = []
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async () => { throw new Error('direct fetch should not run') },
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { bridgeNotifications.push(frame as unknown as Record<string, unknown>) },
+      postToPage: frame => {
+        if (frame.t !== 'dsh-web:mcp-fetch-start') return
+        const id = frame.id
+        queueMicrotask(() => {
+          handleMcpBridgeFrame({
+            t: 'dsh-web:mcp-fetch-head', id, status: 401, statusText: 'Unauthorized',
+            headers: [['www-authenticate', 'Bearer resource_metadata="https://mcp.example/prm"']],
+          })
+          handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-end', id })
+        })
+      },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.example'],
+        refsByOrigin: { 'https://mcp.example': ['MCP_TOKEN'] },
+      }),
+      getNamedRefEntry,
+      isMcpBridgeAvailable: () => true,
+    })
+    const bridged = await globalThis.fetch('https://mcp.example/bridge-path')
+    expect(bridged.status).toBe(401)
+    expect(bridgeNotifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 401, oauthChallenge: true,
+    }])
+  })
+
+  it('gates cold start on both watch streams, fails closed after timeout/unavailable, and short-circuits on lock conflict', async () => {
+    const bridge = createBridgeHarness()
+    const envHarness = createEnvHarness('?mcp=https://mcp-demo.example/mcp', { bridge: bridge.bridge })
+    const controller = new McpRunnerController({
+      env: envHarness.env, initTimeoutMs: 100, connectTimeoutMs: 30, oauthEntryTimeoutMs: 20, successDelayMs: 1, rowTimeoutMs: 2,
+    })
+    controller.mount()
+    expect(controller.getViewState().phase).toBe('preparing')
+    expect(controller.getViewState().bridgeReady).toBe(false)
+    bridge.emitServers({ available: true, revision: 'rev-1', servers: [] })
+    expect(controller.getViewState().phase).toBe('preparing')
+    bridge.emitStatus([])
+    await tick()
+    expect(controller.getViewState().phase).toBe('form')
+    expect(controller.getViewState().bridgeReady).toBe(true)
+
+    const timeoutBridge = createBridgeHarness()
+    const timeoutEnv = createEnvHarness('?mcp=https://mcp-demo.example/mcp', { bridge: timeoutBridge.bridge })
+    const timedOut = new McpRunnerController({
+      env: timeoutEnv.env, initTimeoutMs: 15, connectTimeoutMs: 30, oauthEntryTimeoutMs: 20, successDelayMs: 1, rowTimeoutMs: 2,
+    })
+    timedOut.mount()
+    await tick(25)
+    expect(timedOut.getViewState().phase).toBe('unavailable')
+
+    const unavailableBridge = createBridgeHarness()
+    const unavailableEnv = createEnvHarness('?mcp=https://mcp-demo.example/mcp', { bridge: unavailableBridge.bridge })
+    const unavailable = new McpRunnerController({ env: unavailableEnv.env })
+    unavailable.mount()
+    unavailableBridge.emitServers({ available: false })
+    unavailableBridge.emitStatus([])
+    await tick()
+    expect(unavailable.getViewState().phase).toBe('unavailable')
+
+    const lockedBridge = createBridgeHarness()
+    const lockedEnv = createEnvHarness('?mcp=https://mcp-demo.example/mcp', { bridge: lockedBridge.bridge })
+    const locked = new McpRunnerController({ env: lockedEnv.env, initTimeoutMs: 50 })
+    locked.mount()
+    locked.handleWorkerFrame({ t: 'dsh-web:lock-conflict' })
+    expect(locked.getViewState().phase).toBe('locked')
+    lockedBridge.emitServers({ available: true, revision: 'rev-1', servers: [] })
+    lockedBridge.emitStatus([])
+    await tick()
+    expect(locked.getViewState().phase).toBe('locked')
+    locked.handleWorkerFrame({ t: 'dsh-web:ephemeral-mode' })
+    expect(locked.getViewState().ephemeral).toBe(true)
+    await locked.cancel()
+    expect(lockedEnv.state.cleared).toBe(1)
+    expect(locked.hasPendingLaunch()).toBe(false)
+  })
+
+  it('switches bare 401 to API Key, cleans up new failures, connects with Bearer, and opens the trusted starter prompt', async () => {
+    const { controller, bridge, envHarness } = await mountReadyController({
+      controllerOptions: { connectTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 5 },
+    })
+    expect(controller.getViewState().phase).toBe('form')
+    const connecting = controller.connect()
+    await tick()
+    expect(bridge.calls.save).toHaveLength(1)
+    expect(bridge.calls.save[0]?.draft.auth).toBe('none')
+    expect(bridge.calls.save[0]?.revision).toBe('rev-1')
+    expect(controller.getViewState().phase).toBe('connecting')
+    bridge.emitServers({
+      available: true,
+      revision: 'rev-2',
+      servers: [{ id: 'row-new-1', name: 'mcp-demo', state: 'on', raw: { url: 'https://mcp-demo.example/mcp' } }],
+    })
+    controller.handleWorkerFrame({
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp-demo.example', status: 401, oauthChallenge: false,
+    })
+    bridge.emitStatus([{ name: 'mcp-demo', status: { state: 'reconnecting', attempt: 1, lastError: 'HTTP 401' } }])
+    await connecting
+    await tick(5)
+    expect(bridge.calls.remove).toEqual([{ id: 'row-new-1', revision: 'rev-2' }])
+    let view = controller.getViewState()
+    expect(view.phase).toBe('form')
+    expect(view.form.auth).toBe('bearer')
+    expect(view.error?.kind).toBe('auth-required')
+    expect(view.focusTarget).toBe('token')
+
+    controller.setFormValue({ token: 'secret-bearer-token' })
+    view = controller.getViewState()
+    expect(view.form.token).toBe('secret-bearer-token')
+    const retry = controller.connect()
+    await tick()
+    expect(bridge.calls.save).toHaveLength(2)
+    expect(bridge.calls.save[1]?.draft.auth).toBe('token')
+    expect(bridge.calls.save[1]?.draft.token).toBe('secret-bearer-token')
+    bridge.emitStatus([{ name: 'mcp-demo', status: { state: 'connected', toolCount: 1, connectedAt: 1 } }])
+    await retry
+    expect(controller.getViewState().phase).toBe('connected')
+    expect(controller.getViewState().connected).toEqual({ name: 'mcp-demo', toolCount: 1 })
+    await tick(10)
+    expect(envHarness.state.cleared).toBe(1)
+    expect(envHarness.state.prompts).toEqual([buildMcpStarterPrompt('mcp-demo', 1, 'en')])
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(envHarness.state.pending.at(-1)).toBe(false)
+  })
+
+  it('auto-switches 401 with resource_metadata to OAuth and maps 404 to a precise non-MCP endpoint error', async () => {
+    const first = await mountReadyController({ controllerOptions: { connectTimeoutMs: 30, rowTimeoutMs: 2 } })
+    const p1 = first.controller.connect()
+    await tick()
+    first.bridge.emitServers({
+      available: true, revision: 'rev-2',
+      servers: [{ id: 'row-oauth-switch', name: 'mcp-demo', state: 'on', raw: { url: 'https://mcp-demo.example/mcp' } }],
+    })
+    first.controller.handleWorkerFrame({
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp-demo.example', status: 401, oauthChallenge: true,
+    })
+    first.bridge.emitStatus([{ name: 'mcp-demo', status: { state: 'failed', reason: 'gave-up', lastError: '401' } }])
+    await p1
+    await tick(5)
+    const oauthView = first.controller.getViewState()
+    expect(oauthView.phase).toBe('form')
+    expect(oauthView.form.auth).toBe('oauth')
+    expect(oauthView.error?.kind).toBe('oauth-required')
+    expect(oauthView.focusTarget).toBe('connect')
+    expect(first.bridge.calls.remove).toHaveLength(1)
+
+    const second = await mountReadyController({ controllerOptions: { connectTimeoutMs: 30, rowTimeoutMs: 2 } })
+    const p2 = second.controller.connect()
+    await tick()
+    second.controller.handleWorkerFrame({
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp-demo.example', status: 404, oauthChallenge: false,
+    })
+    second.bridge.emitStatus([{ name: 'mcp-demo', status: { state: 'failed', reason: 'gave-up', lastError: '404' } }])
+    await p2
+    await tick(5)
+    const notMcp = second.controller.getViewState()
+    expect(notMcp.phase).toBe('form')
+    expect(notMcp.error?.kind).toBe('not-mcp')
+    expect(notMcp.form.auth).toBe('none')
+  })
+
+  it('removes a freshly saved server on CORS failure and renders browser-specific recovery while preserving ?mcp=', async () => {
+    for (const entry of [
+      {
+        name: 'desktop-chromium',
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        maxTouchPoints: 0,
+        desktop: true,
+      },
+      {
+        name: 'safari-mobile',
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1',
+        maxTouchPoints: 5,
+        desktop: false,
+      },
+      {
+        name: 'touch-chromium',
+        userAgent: 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+        maxTouchPoints: 2,
+        desktop: false,
+      },
+    ]) {
+      const doc = new FakeMcpDocument()
+      const { controller, bridge, envHarness } = await mountReadyController({
+        envOptions: {
+          document: doc.asDocument(),
+          userAgent: entry.userAgent,
+          maxTouchPoints: entry.maxTouchPoints,
+        },
+        controllerOptions: { connectTimeoutMs: 30, rowTimeoutMs: 2 },
+      })
+      const connecting = controller.connect()
+      await tick()
+      bridge.emitServers({
+        available: true, revision: 'rev-2',
+        servers: [{ id: `row-${entry.name}`, name: 'mcp-demo', state: 'on', raw: { url: 'https://mcp-demo.example/mcp' } }],
+      })
+      controller.handleWorkerFrame({ t: 'dsh-web:mcp-cors-blocked', origin: 'https://mcp-demo.example' })
+      await waitForCondition(() => controller.getViewState().phase === 'cors')
+      await tick(5)
+      const view = controller.getViewState()
+      expect(view.phase, entry.name).toBe('cors')
+      expect(view.cors, entry.name).toEqual({ origin: 'https://mcp-demo.example', desktopChromium: entry.desktop })
+      expect(envHarness.state.cleared, entry.name).toBe(0)
+      expect(view.currentUrl, entry.name).toContain('mcp=https%3A%2F%2Fmcp-demo.example%2Fmcp')
+      expect(bridge.calls.remove, entry.name).toEqual([{ id: `row-${entry.name}`, revision: 'rev-2' }])
+      const body = doc.body
+      expect(findOneMcpDom(body, 'cors-title').textContent, entry.name).toContain('CORS')
+      if (entry.desktop) {
+        expect(findMcpDom(body, 'extension-link'), entry.name).toHaveLength(1)
+        expect(findMcpDom(body, 'reload-retry'), entry.name).toHaveLength(1)
+        expect(findOneMcpDom(body, 'cors-trust').textContent, entry.name).toContain('never reads other pages')
+      } else {
+        expect(findMcpDom(body, 'extension-link'), entry.name).toHaveLength(0)
+        expect(findOneMcpDom(body, 'cors-other-browser').textContent, entry.name).toContain('desktop Chrome/Edge')
+      }
+      expect(findMcpDom(body, 'copy-cors'), entry.name).toHaveLength(1)
+      await controller.cancel()
+      await connecting.catch(() => {})
+      expect(doc.keydownListeners.size, entry.name).toBe(0)
+    }
+  })
+
+  it('shows gentle Already connected for the same URL and treats same-name overwrite failures as non-destructive', async () => {
+    const doc = new FakeMcpDocument()
+    const existing = await mountReadyController({
+      envOptions: { document: doc.asDocument() },
+      servers: {
+        available: true,
+        revision: 'rev-old',
+        servers: [{
+          id: 'row-old', name: 'oldmcp', state: 'on',
+          raw: { transport: 'streamable-http', url: 'https://mcp-demo.example/mcp/' },
+        }],
+      },
+      statuses: [{ name: 'oldmcp', status: { state: 'connected', toolCount: 3, connectedAt: 1 } }],
+    })
+    expect(existing.controller.getViewState().phase).toBe('existing-connected')
+    expect(existing.controller.getViewState().existing?.toolCount).toBe(3)
+    expect(findOneMcpDom(doc.body, 'existing-message').textContent).toBe('Already connected as oldmcp (3 tools)')
+    findOneMcpDom(doc.body, 'open-workspace').click()
+    expect(existing.envHarness.state.cleared).toBe(1)
+    expect(existing.envHarness.state.prompts).toEqual([buildMcpStarterPrompt('oldmcp', 3, 'en')])
+    expect(existing.controller.hasPendingLaunch()).toBe(false)
+    expect(doc.keydownListeners.size).toBe(0)
+
+    const conflict = await mountReadyController({
+      servers: {
+        available: true,
+        revision: 'rev-conflict',
+        servers: [{
+          id: 'row-existing', name: 'mcp-demo', state: 'on',
+          raw: { transport: 'streamable-http', url: 'https://other.example/mcp' },
+        }],
+      },
+      controllerOptions: { connectTimeoutMs: 20, rowTimeoutMs: 2 },
+    })
+    expect(conflict.controller.getViewState().conflict?.server.id).toBe('row-existing')
+    expect(conflict.controller.getViewState().nameError).toBeUndefined()
+    // Unchecked overwrite cannot connect.
+    await conflict.controller.connect()
+    expect(conflict.bridge.calls.save).toHaveLength(0)
+    conflict.controller.setFormValue({ overwriteChecked: true })
+    const p = conflict.controller.connect()
+    await tick()
+    expect(conflict.bridge.calls.save).toHaveLength(1)
+    expect(conflict.bridge.calls.save[0]?.id).toBe('row-existing')
+    conflict.bridge.emitStatus([{ name: 'mcp-demo', status: { state: 'failed', reason: 'gave-up', lastError: 'boom' } }])
+    await p
+    await tick(5)
+    expect(conflict.bridge.calls.remove).toHaveLength(0)
+    expect(conflict.controller.getViewState().phase).toBe('form')
+    expect(conflict.controller.getViewState().error?.kind).toBe('generic')
+  })
+
+  it('keeps URL OAuth client_id/scope visible, waits for mcp:<name> before startOAuth, renders the manual link, switches locale, and cleans up on cancel', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller, bridge, envHarness } = await mountReadyController({
+      extra: { auth: 'oauth', name: 'oauth-demo', client_id: 'preclient', scope: 'read write' },
+      envOptions: { document: doc.asDocument(), locale: 'en' },
+      controllerOptions: { connectTimeoutMs: 80, oauthEntryTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    let view = controller.getViewState()
+    expect(view.form.auth).toBe('oauth')
+    expect(view.form.clientId).toBe('preclient')
+    expect(view.form.scope).toBe('read write')
+    expect(findMcpDom(doc.body, 'oauth-advanced-fields')).toHaveLength(1)
+    const clientInput = findOneMcpDom(doc.body, 'client-id-input')
+    expect(clientInput.value).toBe('preclient')
+    expect(findOneMcpDom(doc.body, 'scope-input').value).toBe('read write')
+
+    envHarness.setLocale('zh')
+    expect(findOneMcpDom(doc.body, 'kicker').textContent).toContain('第三方远端 MCP')
+    expect(findOneMcpDom(doc.body, 'tab-oauth').textContent).toBe('账号登录')
+    expect(findOneMcpDom(doc.body, 'cloud-sandbox-link').getAttribute('href')).toContain('source=mcp_launch_card')
+    envHarness.setLocale('en')
+
+    const connecting = controller.connect()
+    await tick(5)
+    expect(bridge.calls.startOAuth).toHaveLength(0)
+    expect(controller.getViewState().phase).toBe('connecting')
+    bridge.emitAccounts({ accounts: [{ key: 'mcp:oauth-demo' }] })
+    await waitForCondition(() => bridge.calls.startOAuth.length === 1)
+    expect(bridge.calls.startOAuth).toEqual(['oauth-demo'])
+    const authUrl = 'https://auth.example/authorize?client_id=preclient&state=abc'
+    bridge.emitStatus([{
+      name: 'oauth-demo',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'attempt-1', phase: 'waiting-browser', authorizationUrl: authUrl },
+    }])
+    bridge.emitAccounts({
+      accounts: [{
+        key: 'mcp:oauth-demo',
+        operation: { id: 'op-1', authorizationUrl: authUrl },
+        display: { phase: 'connecting' },
+      }],
+    })
+    await tick(5)
+    view = controller.getViewState()
+    expect(view.authUrl).toBe(authUrl)
+    expect(envHarness.state.windows).toEqual([authUrl])
+    const authLink = findOneMcpDom(doc.body, 'auth-link')
+    expect(authLink.getAttribute('href')).toBe(authUrl)
+    expect(authLink.getAttribute('target')).toBe('_blank')
+    expect(authLink.getAttribute('rel')).toBe('noopener noreferrer')
+    expect(authLink.textContent).toBe('Open authorization page →')
+
+    await controller.cancel()
+    await connecting.catch(() => {})
+    expect(bridge.calls.cancelOAuth).toEqual([{ name: 'oauth-demo', operationId: 'op-1' }])
+    expect(bridge.calls.remove).toHaveLength(1)
+    expect(envHarness.state.cleared).toBe(1)
+    expect(doc.keydownListeners.size).toBe(0)
+    expect(doc.body.children).toHaveLength(0)
+  })
+
+  it('completes OAuth after connected status, auto-opens one auth URL, and expands Client ID on DCR failure', async () => {
+    const doc = new FakeMcpDocument()
+    const success = await mountReadyController({
+      extra: { auth: 'oauth', name: 'oauth-ok' },
+      envOptions: { document: doc.asDocument() },
+      controllerOptions: { connectTimeoutMs: 80, oauthEntryTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    // default optional OAuth fields are collapsed until needed
+    expect(findMcpDom(doc.body, 'oauth-advanced')).toHaveLength(1)
+    expect(findMcpDom(doc.body, 'oauth-advanced-fields')).toHaveLength(0)
+    const connecting = success.controller.connect()
+    await tick(5)
+    success.bridge.emitAccounts({ accounts: [{ key: 'mcp:oauth-ok' }] })
+    await waitForCondition(() => success.bridge.calls.startOAuth.length === 1)
+    const url = 'https://auth.example/authorize?state=ok'
+    success.bridge.emitStatus([{
+      name: 'oauth-ok',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'a-ok', phase: 'waiting-browser', authorizationUrl: url },
+    }])
+    await tick(3)
+    expect(success.envHarness.state.windows).toEqual([url])
+    success.bridge.emitStatus([{
+      name: 'oauth-ok',
+      status: { state: 'connected', toolCount: 2, connectedAt: 1 },
+      authorization: { id: 'a-ok', phase: 'authorized' },
+    }])
+    await connecting
+    expect(success.controller.getViewState().phase).toBe('connected')
+    await tick(10)
+    expect(success.envHarness.state.cleared).toBe(1)
+    expect(success.envHarness.state.prompts).toEqual([buildMcpStarterPrompt('oauth-ok', 2, 'en')])
+    expect(success.controller.hasPendingLaunch()).toBe(false)
+    expect(doc.keydownListeners.size).toBe(0)
+
+    const dcrDoc = new FakeMcpDocument()
+    const dcr = await mountReadyController({
+      extra: { auth: 'oauth', name: 'oauth-dcr' },
+      envOptions: { document: dcrDoc.asDocument() },
+      controllerOptions: { connectTimeoutMs: 80, oauthEntryTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    const dcrConnecting = dcr.controller.connect()
+    await tick(5)
+    dcr.bridge.emitAccounts({ accounts: [{ key: 'mcp:oauth-dcr' }] })
+    await waitForCondition(() => dcr.bridge.calls.startOAuth.length === 1)
+    dcr.bridge.emitStatus([{
+      name: 'oauth-dcr',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'a-dcr', phase: 'failed', lastError: 'Dynamic client registration failed: registration_endpoint rejected' },
+    }])
+    await waitForCondition(() => dcr.controller.getViewState().phase === 'form')
+    await tick(5)
+    const dcrView = dcr.controller.getViewState()
+    expect(dcrView.error?.kind).toBe('dcr')
+    expect(dcrView.oauthHighlight).toBe(true)
+    expect(dcrView.form.showOAuthAdvanced).toBe(true)
+    expect(dcrView.focusTarget).toBe('client-id')
+    expect(findMcpDom(dcrDoc.body, 'oauth-advanced-fields')).toHaveLength(1)
+    expect(findMcpDom(dcrDoc.body, 'dcr-highlight')).toHaveLength(1)
+    expect(findOneMcpDom(dcrDoc.body, 'client-id-input').focused).toBe(true)
+    expect(dcr.bridge.calls.remove).toHaveLength(1)
+    await dcrConnecting.catch(() => {})
+    await dcr.controller.cancel()
+  })
+
+  it('cancels an in-flight new non-OAuth save/connection with removeServer rollback and full stream cleanup', async () => {
+    let resolveSave: ((value: unknown) => void) | undefined
+    const bridge = createBridgeHarness()
+    bridge.saveHandler = () => new Promise<unknown>(resolve => { resolveSave = resolve })
+    const doc = new FakeMcpDocument()
+    const { controller, envHarness } = await mountReadyController({
+      bridge,
+      envOptions: { document: doc.asDocument() },
+      controllerOptions: { connectTimeoutMs: 100, rowTimeoutMs: 2, successDelayMs: 5 },
+    })
+    const connecting = controller.connect()
+    await tick()
+    expect(bridge.calls.save).toHaveLength(1)
+    const cancelling = controller.cancel()
+    resolveSave?.(undefined)
+    await cancelling
+    await connecting
+    expect(bridge.calls.remove.length).toBeGreaterThanOrEqual(1)
+    expect(bridge.disposed).toEqual({ servers: 1, status: 1, accounts: 1 })
+    expect(envHarness.state.cleared).toBe(1)
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(doc.keydownListeners.size).toBe(0)
+  })
+})

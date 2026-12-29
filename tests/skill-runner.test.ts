@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { HTML_CSP, WORKER_CSP } from '../src/gateway/app.ts'
 import { buildEarlyAccessUrl, buildFeedbackUrl, EARLY_ACCESS_FORM_BASE_URLS, FEEDBACK_FORM_BASE_URLS, isSafeFeedbackUrl } from '../src/shared/early-access.ts'
+import { buildSkillStarterPrompt } from '../src/shared/mcp-launch.ts'
 import {
   GITHUB_OWNER_PATTERN, GITHUB_REF_PATTERN, GITHUB_REPO_PATTERN,
   SKILL_BINARY_EXTS, SKILL_MAX_DEPTH, SKILL_MAX_FILES, SKILL_MAX_SUBREQUESTS, SKILL_MAX_TOTAL_BYTES,
@@ -305,6 +306,12 @@ describe('V2.9 gateway, CSP and early-access constants', () => {
     expect(buildEarlyAccessUrl('cloud_sandbox', 'en')).toBe('https://tally.so/r/zEeaJg?interest=cloud_sandbox')
     expect(buildEarlyAccessUrl('cloud_sandbox', 'zh')).toBe('https://tally.so/r/M159dl?interest=cloud_sandbox')
     expect(buildEarlyAccessUrl('cloud_sandbox')).toBe('https://tally.so/r/zEeaJg?interest=cloud_sandbox')
+    expect(buildEarlyAccessUrl('cloud_sandbox', 'en', 'mcp_launch_card'))
+      .toBe('https://tally.so/r/zEeaJg?interest=cloud_sandbox&source=mcp_launch_card')
+    expect(buildEarlyAccessUrl('cloud_sandbox', 'zh', 'mcp_launch_card'))
+      .toBe('https://tally.so/r/M159dl?interest=cloud_sandbox&source=mcp_launch_card')
+    expect(buildEarlyAccessUrl('cloud_sandbox', 'en', 'other' as 'mcp_launch_card'))
+      .toBe('https://tally.so/r/zEeaJg?interest=cloud_sandbox')
     expect(FEEDBACK_FORM_BASE_URLS).toEqual({
       en: 'https://tally.so/r/kb55Wo',
       zh: 'https://tally.so/r/LDXXYl',
@@ -1203,7 +1210,7 @@ describe('SkillRunnerController', () => {
     expect(controller.hasPendingLaunch()).toBe(false)
     expect(harness.pending).toEqual([true, false])
     expect(harness.clearGh).toBe(1)
-    expect(harness.opened).toEqual(['/invoice-demo '])
+    expect(harness.opened).toEqual([buildSkillStarterPrompt('invoice-demo', true, 'en')])
     expect(harness.doc.root.inert).toBe(false)
     expect(harness.doc.body.children).toHaveLength(0)
   })
@@ -1323,7 +1330,7 @@ describe('SkillRunnerController', () => {
     ;(findOneByLaunch(harness.doc.body, 'install') as unknown as FakeElement).click()
     const installFrame = harness.frames.find(frame => frame.t === 'dsh-web:skill-install')!
     controller.handleWorkerFrame({ t: 'dsh-web:skill-install-result', reqId: installFrame.reqId, ok: true })
-    expect(harness.opened).toEqual(['Please use the admin-tool skill: '])
+    expect(harness.opened).toEqual([buildSkillStarterPrompt('admin-tool', false, 'en')])
   })
 })
 

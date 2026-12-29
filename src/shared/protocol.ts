@@ -204,6 +204,12 @@ export type WorkerToPageFrame =
     readonly hasBody: boolean
   }
   | { readonly t: 'dsh-web:mcp-fetch-abort'; readonly id: number }
+  | {
+    readonly t: 'dsh-web:mcp-http-status'
+    readonly origin: string
+    readonly status: 401 | 404
+    readonly oauthChallenge: boolean
+  }
   | { readonly t: 'dsh-web:mcp-cors-blocked'; readonly origin: string }
   | { readonly t: 'dsh-web:mcp-cors-cleared'; readonly origin?: string }
   | { readonly t: 'dsh-web:ephemeral-mode' }

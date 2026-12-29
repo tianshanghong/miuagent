@@ -1507,7 +1507,7 @@ describe('miuagent-branding V2.9 Skill Runner bridge', () => {
       throw new Error(`unexpected require: ${id}`)
     })
     const slots = new Map<string, { component: (props: Record<string, unknown>) => unknown }>()
-    let injectedDeps: string[] | undefined
+    const injectedCalls: string[][] = []
     const startCalls: unknown[][] = []
     const ctx = {
       theme: { overrideTokens() { return () => {} } },
@@ -1528,7 +1528,11 @@ describe('miuagent-branding V2.9 Skill Runner bridge', () => {
         },
       },
       inject(deps: string[], callback: (scope: unknown) => void) {
-        injectedDeps = deps
+        injectedCalls.push(deps)
+        if (deps[0] !== 'uiWorkspace') {
+          callback({})
+          return
+        }
         callback({
           effect(callback2: () => void | (() => void)) {
             const cleanup = callback2()
@@ -1546,7 +1550,10 @@ describe('miuagent-branding V2.9 Skill Runner bridge', () => {
       },
     }
     plugin.apply(ctx)
-    expect(injectedDeps).toEqual(['uiWorkspace', 'workspaces'])
+    expect(injectedCalls).toEqual([
+      ['uiWorkspace', 'workspaces'],
+      ['remote', 'remote.connectors', 'remote.mcpManager', 'remote.connectorAccounts'],
+    ])
     expect(opener).toBeDefined()
     expect(plugin.inject).toEqual(['slots', 'theme', 'locale'])
     await opener!('/invoice-demo ')
@@ -1593,5 +1600,257 @@ describe('miuagent-branding V2.9 Skill Runner bridge', () => {
 
     expect(styleNodes).toHaveLength(1)
     expect(styleNodes[0]?.getAttribute('data-plugin')).toBe('miuagent-branding')
+  })
+})
+
+describe('miuagent-branding MCP runner host bridge', () => {
+  it('registers the optional remote bridge, unwraps RemoteResult failures, accepts stream items, and cleans up watchers', async () => {
+    const source = readFileSync(resolve(process.cwd(), 'packages', 'miuagent-branding', 'lib', 'client.js'), 'utf8')
+    let registration: { factory?: (req: (id: string) => unknown) => { inject: string[]; apply: (ctx: unknown) => void } } | undefined
+    const windowMock: {
+      __ModuleLoader__: { load(entry: typeof registration): void }
+      __DSH_MCP_RUNNER__?: { registerHostBridge(bridge: unknown): () => void }
+      __DSH_SKILL_RUNNER__?: unknown
+      localStorage?: unknown
+    } = {
+      __ModuleLoader__: { load(entry: typeof registration) { registration = entry } },
+    }
+    const documentMock = {
+      body: { tagName: 'BODY' },
+      head: { appendChild() {} },
+      getElementById() { return null },
+      createElement(tag: string) {
+        return {
+          tagName: tag.toUpperCase(),
+          attributes: {} as Record<string, string>,
+          textContent: '',
+          setAttribute(name: string, value: string) { this.attributes[name] = value },
+          getAttribute(name: string) { return this.attributes[name] },
+          remove() {},
+        }
+      },
+    }
+    new Function('window', 'document', source)(windowMock, documentMock)
+    const createElement = (type: unknown, props: Record<string, unknown> | null, ...children: Child[]): VNode => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity),
+    })
+    const React = {
+      createElement,
+      Fragment: 'Fragment',
+      useState(initial: unknown) { return [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}] },
+      useRef(initial: unknown) { return { current: initial } },
+      useEffect(effect: () => void | (() => void)) { effect() },
+    }
+    const plugin = registration!.factory!((id: string) => {
+      if (id === 'react') return React
+      throw new Error(`unexpected require: ${id}`)
+    })
+
+    const registered: Array<Record<string, (...args: unknown[]) => unknown>> = []
+    let unregisterCalls = 0
+    windowMock.__DSH_MCP_RUNNER__ = {
+      registerHostBridge(bridge) {
+        registered.push(bridge as Record<string, (...args: unknown[]) => unknown>)
+        return () => { unregisterCalls += 1 }
+      },
+    }
+
+    const acceptCalls: unknown[] = []
+    const streamDisposed: boolean[] = []
+    const abortedSignals: AbortSignal[] = []
+    const streamValues = new Map<string, unknown>([
+      ['servers', { available: true, revision: 'r1', servers: [] }],
+      ['status', []],
+      ['accounts', { accounts: [] }],
+    ])
+    const streams: Array<{ readonly name: string; dispose(): Promise<void>; disposed: boolean }> = []
+    const remote = {
+      $stream(options: { name: string; open(signal: AbortSignal): AsyncIterable<unknown> }) {
+        const controller = new AbortController()
+        const iterable = options.open(controller.signal)
+        let index = 0
+        const stream = {
+          name: options.name,
+          disposed: false,
+          async *[Symbol.asyncIterator]() {
+            for await (const value of iterable) {
+              index += 1
+              yield { value, accept: () => { acceptCalls.push({ name: options.name, value, index }) } }
+            }
+          },
+          async dispose() {
+            stream.disposed = true
+            streamDisposed.push(true)
+            controller.abort()
+          },
+        }
+        streams.push(stream)
+        return stream
+      },
+      connectors: {
+        watchServers(signal: AbortSignal) {
+          return (async function* () {
+            abortedSignals.push(signal)
+            yield streamValues.get('servers')
+          })()
+        },
+        async saveServer(...args: unknown[]) {
+          saveArgs.push(args)
+          return saveResult
+        },
+        async removeServer(...args: unknown[]) {
+          removeArgs.push(args)
+          return { ok: true, value: 'removed' }
+        },
+        async setServerEnabled(...args: unknown[]) {
+          setEnabledArgs.push(args)
+          return { ok: true, value: undefined }
+        },
+      },
+      mcpManager: {
+        watch(signal: AbortSignal) {
+          return (async function* () {
+            abortedSignals.push(signal)
+            yield streamValues.get('status')
+          })()
+        },
+        async restart(...args: unknown[]) {
+          restartArgs.push(args)
+          return { ok: true, value: undefined }
+        },
+      },
+      connectorAccounts: {
+        watch(signal: AbortSignal) {
+          return (async function* () {
+            abortedSignals.push(signal)
+            yield streamValues.get('accounts')
+          })()
+        },
+        async start(...args: unknown[]) {
+          startArgs.push(args)
+          return { ok: true, value: 'op-123' }
+        },
+        async cancel(...args: unknown[]) {
+          cancelArgs.push(args)
+          return { ok: true, value: undefined }
+        },
+      },
+    }
+    const saveArgs: unknown[][] = []
+    const removeArgs: unknown[][] = []
+    const setEnabledArgs: unknown[][] = []
+    const restartArgs: unknown[][] = []
+    const startArgs: unknown[][] = []
+    const cancelArgs: unknown[][] = []
+    let saveResult: unknown = { ok: false, error: { code: 'connectors/refused', message: 'refused test' } }
+
+    const scopeCleanups: Array<() => void> = []
+    const pluginInjectCalls: string[][] = []
+    const ctx = {
+      theme: { overrideTokens() { return () => {} } },
+      locale: {
+        register() { return () => {} },
+        getLocale() { return { active: 'en' } },
+        subscribe() { return () => {} },
+      },
+      effect(callback: () => void | (() => void)) {
+        const cleanup = callback()
+        return () => { cleanup?.() }
+      },
+      slots: {
+        inject(_name: string, callback: () => unknown) { return callback() },
+        register() { return () => {} },
+      },
+      inject(deps: string[], callback: (scope: unknown) => void) {
+        pluginInjectCalls.push(deps)
+        if (deps[0] !== 'remote') return
+        callback({
+          effect(callback2: () => void | (() => void)) {
+            const cleanup = callback2()
+            if (typeof cleanup === 'function') scopeCleanups.push(cleanup)
+            return () => { cleanup?.() }
+          },
+          remote,
+        })
+      },
+    }
+    plugin.apply(ctx)
+    expect(pluginInjectCalls).toEqual([
+      ['uiWorkspace', 'workspaces'],
+      ['remote', 'remote.connectors', 'remote.mcpManager', 'remote.connectorAccounts'],
+    ])
+    expect(registered).toHaveLength(1)
+    const bridge = registered[0] as unknown as {
+      watchServers(update: (value: unknown) => void, error: (error: unknown) => void): () => void
+      watchStatus(update: (value: unknown) => void, error: (error: unknown) => void): () => void
+      watchAccounts(update: (value: unknown) => void, error: (error: unknown) => void): () => void
+      saveServer(draft: unknown, revision: string, id?: string): Promise<unknown>
+      removeServer(id: string, revision: string): Promise<unknown>
+      setServerEnabled(id: string, enabled: boolean, revision: string): Promise<unknown>
+      restartServer(name: string): Promise<unknown>
+      startOAuth(name: string): Promise<unknown>
+      cancelOAuth(name: string, operationId: string): Promise<unknown>
+    }
+    const seenServers: unknown[] = []
+    const seenStatus: unknown[] = []
+    const seenAccounts: unknown[] = []
+    const stopServers = bridge.watchServers(value => { seenServers.push(value) }, () => {})
+    const stopStatus = bridge.watchStatus(value => { seenStatus.push(value) }, () => {})
+    const stopAccounts = bridge.watchAccounts(value => { seenAccounts.push(value) }, () => {})
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 0))
+    expect(seenServers).toEqual([streamValues.get('servers')])
+    expect(seenStatus).toEqual([streamValues.get('status')])
+    expect(seenAccounts).toEqual([streamValues.get('accounts')])
+    expect(acceptCalls).toHaveLength(3)
+    expect(streams).toHaveLength(3)
+    expect(new Set(streams.map(stream => stream.name)).size).toBe(3)
+
+    const draft = { name: 'demo', transport: 'streamable-http', url: 'https://mcp.example/mcp' }
+    await expect(bridge.saveServer(draft, 'rev-1')).rejects.toMatchObject({
+      message: 'refused test',
+      code: 'connectors/refused',
+    })
+    expect(saveArgs).toEqual([[draft, 'rev-1', undefined]])
+    saveResult = { ok: true, value: undefined }
+    await expect(bridge.saveServer(draft, 'rev-2', 'row-1')).resolves.toBeUndefined()
+    expect(saveArgs[1]).toEqual([draft, 'rev-2', 'row-1'])
+    await expect(bridge.removeServer('row-1', 'rev-3')).resolves.toBe('removed')
+    expect(removeArgs).toEqual([['row-1', 'rev-3']])
+    await expect(bridge.setServerEnabled('row-1', true, 'rev-4')).resolves.toBeUndefined()
+    expect(setEnabledArgs).toEqual([['row-1', true, 'rev-4']])
+    await expect(bridge.restartServer('demo')).resolves.toBeUndefined()
+    expect(restartArgs).toEqual([['demo']])
+    await expect(bridge.startOAuth('demo')).resolves.toBe('op-123')
+    expect(startArgs).toEqual([['mcp:demo', 'connect']])
+    await expect(bridge.cancelOAuth('demo', 'op-123')).resolves.toBeUndefined()
+    expect(cancelArgs).toEqual([['mcp:demo', 'op-123']])
+
+    stopServers()
+    stopStatus()
+    stopAccounts()
+    expect(streams.every(stream => stream.disposed)).toBe(true)
+    expect(streamDisposed).toHaveLength(3)
+
+    // Fallback without $stream uses AbortController + direct iteration and cleanup aborts it.
+    const fallbackSignal: AbortSignal[] = []
+    remote.$stream = undefined as unknown as typeof remote.$stream
+    remote.connectorAccounts.watch = (signal: AbortSignal) => {
+      fallbackSignal.push(signal)
+      return (async function* () {
+        yield { accounts: [{ key: 'mcp:demo' }] }
+      })()
+    }
+    const fallbackSeen: unknown[] = []
+    const stopFallback = bridge.watchAccounts(value => { fallbackSeen.push(value) }, () => {})
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 0))
+    expect(fallbackSeen).toEqual([{ accounts: [{ key: 'mcp:demo' }] }])
+    expect(fallbackSignal).toHaveLength(1)
+    stopFallback()
+    expect(fallbackSignal[0]?.aborted).toBe(true)
+
+    for (const cleanup of scopeCleanups) cleanup()
+    expect(unregisterCalls).toBe(1)
   })
 })

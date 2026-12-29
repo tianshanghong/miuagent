@@ -7,6 +7,7 @@ import { VFS_INTEGRITY } from '../generated/vfs-integrity.ts'
 import { isDshWebControlFrame, type PageToWorkerFrame, type WorkerToPageFrame } from '../shared/protocol.ts'
 import { buildEarlyAccessUrl, buildFeedbackUrl, isSafeFeedbackUrl, type EarlyAccessInterest, type EarlyAccessLocale, type FeedbackSource } from '../shared/early-access.ts'
 import type { SkillRunnerController } from './skill-runner.ts'
+import type { McpHostBridge, McpRunnerController } from './mcp-runner.ts'
 import { LocalMountManager } from './local-mount.ts'
 import { PyodideSandbox } from './pyodide-sandbox.ts'
 import { createPdfPageRenderer } from './pdf-renderer.ts'
@@ -53,17 +54,40 @@ interface SkillRunnerWindowBridge {
   registerSessionOpener(opener: (prompt: string) => void | Promise<void>): () => void
 }
 
-const initialGhRaw = new URLSearchParams(window.location.search).get('gh')?.trim() ?? ''
+const initialSearchParams = new URLSearchParams(window.location.search)
+const initialGhRaw = initialSearchParams.get('gh')?.trim() ?? ''
+const initialMcpRaw = initialGhRaw === '' ? (initialSearchParams.get('mcp')?.trim() ?? '') : ''
 let skillLaunchPending = initialGhRaw !== ''
+let mcpLaunchPending = initialMcpRaw !== ''
 let sessionOpener: ((prompt: string) => void | Promise<void>) | undefined
 const sessionOpenerListeners = new Set<() => void>()
 let skillController: SkillRunnerController | undefined
+let mcpController: McpRunnerController | undefined
+let mcpHostBridge: McpHostBridge | undefined
+const mcpHostBridgeListeners = new Set<() => void>()
 let workerConnected = false
+const notifyMcpHostBridgeListeners = (): void => {
+  for (const listener of [...mcpHostBridgeListeners]) listener()
+}
+interface McpRunnerWindowBridge {
+  registerHostBridge(bridge: McpHostBridge): () => void
+}
+;(window as Window & { __DSH_MCP_RUNNER__?: McpRunnerWindowBridge }).__DSH_MCP_RUNNER__ = {
+  registerHostBridge: (bridge) => {
+    mcpHostBridge = bridge
+    notifyMcpHostBridgeListeners()
+    return () => {
+      if (mcpHostBridge !== bridge) return
+      mcpHostBridge = undefined
+      notifyMcpHostBridgeListeners()
+    }
+  },
+}
 const notifySessionOpenerListeners = (): void => {
   for (const listener of [...sessionOpenerListeners]) listener()
 }
 ;(window as Window & { __DSH_SKILL_RUNNER__?: SkillRunnerWindowBridge }).__DSH_SKILL_RUNNER__ = {
-  hasPendingLaunch: () => skillLaunchPending,
+  hasPendingLaunch: () => skillLaunchPending || mcpLaunchPending,
   earlyAccessUrl: (interest, locale) => buildEarlyAccessUrl(interest, locale ?? uiLocale.getLocale()),
   feedbackUrl: (source, locale) => {
     if (source !== undefined && source !== 'sidebar_menu') return ''
@@ -286,10 +310,90 @@ if (initialGhRaw !== '') {
   })
 }
 
+if (initialMcpRaw !== '') {
+  void import('./mcp-runner.ts').then(({ McpRunnerController: Controller }) => {
+    if (mcpController !== undefined) return
+    const openSession = async (prompt: string): Promise<void> => {
+      if (sessionOpener !== undefined) {
+        await sessionOpener(prompt)
+        return
+      }
+      await new Promise<void>((resolvePromise, rejectPromise) => {
+        let settled = false
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const cleanup = (): void => {
+          if (timer !== undefined) clearTimeout(timer)
+          sessionOpenerListeners.delete(onReady)
+        }
+        const onReady = (): void => {
+          if (settled || sessionOpener === undefined) return
+          settled = true
+          cleanup()
+          Promise.resolve(sessionOpener(prompt)).then(resolvePromise, rejectPromise)
+        }
+        sessionOpenerListeners.add(onReady)
+        if (sessionOpener !== undefined) {
+          onReady()
+          return
+        }
+        timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          cleanup()
+          rejectPromise(new Error('MCP session opener is not registered'))
+        }, 10_000)
+      })
+    }
+    const controller = new Controller({
+      env: {
+        search: window.location.search,
+        getLocale: () => uiLocale.getLocale(),
+        subscribeLocale: listener => uiLocale.subscribe(listener),
+        hasMountedFolders: () => localMount.hasMountedFolders(),
+        isEphemeral: () => localBackup.isEphemeral(),
+        hasExtension: () => mcpBridge.hasExtension,
+        earlyAccessUrl: (interest, locale) => buildEarlyAccessUrl(interest, locale ?? uiLocale.getLocale(), 'mcp_launch_card'),
+        clearMcpFromUrl: () => {
+          const url = new URL(window.location.href)
+          for (const key of ['mcp', 'name', 'auth', 'client_id', 'scope']) url.searchParams.delete(key)
+          window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+        },
+        reloadWithUrl: () => {
+          reloadBypass = true
+          setBusyGuard(false)
+          window.location.reload()
+        },
+        openSession,
+        hasSessionOpener: () => sessionOpener !== undefined,
+        subscribeSessionOpener: listener => {
+          sessionOpenerListeners.add(listener)
+          return () => { sessionOpenerListeners.delete(listener) }
+        },
+        getHostBridge: () => mcpHostBridge,
+        subscribeHostBridge: listener => {
+          mcpHostBridgeListeners.add(listener)
+          return () => { mcpHostBridgeListeners.delete(listener) }
+        },
+        onPendingChange: pending => { mcpLaunchPending = pending },
+      },
+    })
+    mcpController = controller
+    controller.mount()
+  }).catch((error: unknown) => {
+    console.error('dsh-web: failed to load the MCP runner', error)
+  })
+}
+
 worker.addEventListener('message', (event: MessageEvent) => {
   const data = event.data as { t?: unknown; ok?: unknown; message?: unknown; origin?: unknown; root?: unknown; busy?: unknown } | null
   if (data === null || typeof data !== 'object' || typeof data.t !== 'string') return
   if (skillController !== undefined && skillController.handleWorkerFrame(data)) return
+  if (data.t === 'dsh-web:mcp-http-status' || data.t === 'dsh-web:mcp-cors-blocked'
+    || data.t === 'dsh-web:mcp-cors-cleared' || data.t === 'dsh-web:ephemeral-mode'
+    || data.t === 'dsh-web:lock-conflict') {
+    mcpController?.handleWorkerFrame(data)
+    if (data.t === 'dsh-web:mcp-http-status') return
+  }
   if (data.t === 'dsh-web:ephemeral-mode') {
     localBackup.markEphemeral()
     skillController?.refresh()
