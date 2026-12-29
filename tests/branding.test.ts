@@ -1119,6 +1119,26 @@ describe('packed miuAgent brand assets', () => {
     expect(clientText.startsWith('window.__ModuleLoader__.load(')).toBe(true)
     expect(clientText).toContain("id: 'miuagent-branding'")
     expect(entries.has('node_modules/miuagent-branding/lib/index.js')).toBe(true)
+    const officialBundlesSource = new TextDecoder().decode(
+      entries.get('node_modules/@deepseek-ai/dsh-official-bundles/lib/index.js'),
+    )
+    expect(officialBundlesSource).toContain(
+      'web: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-client-ui-connectors"] }',
+    )
+    const sessionSearchManifest = new TextDecoder().decode(
+      entries.get('node_modules/@deepseek-ai/dsh-experimental-session-search/package.json'),
+    )
+    expect(sessionSearchManifest).not.toMatch(/"listedByDefault"\s*:\s*false/u)
+    const packVfsSource = readFileSync(resolve(process.cwd(), 'scripts', 'pack-vfs.mjs'), 'utf8')
+    expect(packVfsSource).toContain('let sawSessionSearchManifest = false')
+    expect(packVfsSource).toContain('let sawOfficialBundles = false')
+    expect(packVfsSource).toContain('let patchedOfficialBundles = false')
+    expect(packVfsSource).toContain(
+      'vfs pack: failed to patch @deepseek-ai/dsh-official-bundles web profile bundles; upstream template format changed',
+    )
+    expect(packVfsSource).toContain('vfs pack: missing ${sessionSearchManifest} in packed VFS image')
+    expect(packVfsSource).toContain('vfs pack: missing ${officialBundles} in packed VFS image')
+    expect(packVfsSource).toContain('vfs pack: @deepseek-ai/dsh-official-bundles web profile patch did not apply')
 
     const fontPath = resolve(process.cwd(), 'public', 'fonts', 'newsreader-latin-500-v1.woff2')
     const licensePath = resolve(process.cwd(), 'public', 'fonts', 'Newsreader-OFL.txt')

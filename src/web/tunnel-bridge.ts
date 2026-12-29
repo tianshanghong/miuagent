@@ -39,15 +39,7 @@ export interface TunnelBridgeEnv {
   readonly schedule?: (callback: () => void, delayMs: number) => unknown
 }
 
-export const TUNNEL_BRIDGED_PATHS: ReadonlySet<string> = new Set([
-  '/api/session.export',
-  '/api/session.markdown',
-  '/api/present.host',
-  '/api/present.open',
-  '/api/changes.summary',
-  '/api/changes.diff',
-  '/api/changes.open',
-])
+export const TUNNEL_API_PREFIX = '/api/'
 
 /** Strip a trailing-slash `/app/` prefix from bridged API and desktop-probe paths. */
 export function normalizeBridgePathname(pathname: string): string {
@@ -79,7 +71,9 @@ export function tunnelApiTarget(
   const url = resolveBridgeUrl(input, baseHref)
   if (url === undefined || url.origin !== origin) return undefined
   const normalized = normalizeBridgePathname(url.pathname)
-  if (!TUNNEL_BRIDGED_PATHS.has(normalized)) return undefined
+  if (!normalized.startsWith(TUNNEL_API_PREFIX) || normalized.length <= TUNNEL_API_PREFIX.length) {
+    return undefined
+  }
   return new URL(`${normalized}${url.search}`, origin)
 }
 

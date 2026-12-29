@@ -237,9 +237,13 @@ function exposeSessionSearchListing(image) {
   const entries = parseTar(new Uint8Array(gunzipSync(image)))
   const files = {}
   let changed = false
+  let sawSessionSearchManifest = false
+  let sawOfficialBundles = false
+  let patchedOfficialBundles = false
   for (const entry of entries) {
     const key = entry.directory && !entry.name.endsWith('/') ? `${entry.name}/` : entry.name
     if (!entry.directory && entry.name === sessionSearchManifest) {
+      sawSessionSearchManifest = true
       const manifest = JSON.parse(new TextDecoder().decode(entry.bytes))
       if (manifest.dsh?.bundle?.listedByDefault === false) {
         delete manifest.dsh.bundle.listedByDefault
@@ -249,16 +253,32 @@ function exposeSessionSearchListing(image) {
       }
     }
     if (!entry.directory && entry.name === officialBundles) {
+      sawOfficialBundles = true
       const text = new TextDecoder().decode(entry.bytes)
       const needle = 'web: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] }'
       const replacement = 'web: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-client-ui-connectors"] }'
       if (text.includes(needle)) {
         files[key] = new TextEncoder().encode(text.replace(needle, replacement))
+        patchedOfficialBundles = true
         changed = true
         continue
       }
+      if (text.includes(replacement)) {
+        patchedOfficialBundles = true
+      } else {
+        throw new Error('vfs pack: failed to patch @deepseek-ai/dsh-official-bundles web profile bundles; upstream template format changed')
+      }
     }
     files[key] = entry.bytes
+  }
+  if (!sawSessionSearchManifest) {
+    throw new Error(`vfs pack: missing ${sessionSearchManifest} in packed VFS image`)
+  }
+  if (!sawOfficialBundles) {
+    throw new Error(`vfs pack: missing ${officialBundles} in packed VFS image`)
+  }
+  if (!patchedOfficialBundles) {
+    throw new Error('vfs pack: @deepseek-ai/dsh-official-bundles web profile patch did not apply')
   }
   if (!changed) return image
   const compressed = gzipSync(packTar(files), { level: 9 })

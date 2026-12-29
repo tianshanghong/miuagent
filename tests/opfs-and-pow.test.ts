@@ -22,7 +22,7 @@ import {
   BROWSER_DSH_AGENTS_HOME, BROWSER_DSH_HOME, BROWSER_HOME, createBrowserStaticModules,
 } from '../src/worker/node-builtins.ts'
 import {
-  TUNNEL_BRIDGED_PATHS, installTunnelBridge, normalizeBridgePathname, tunnelApiTarget,
+  TUNNEL_API_PREFIX, installTunnelBridge, normalizeBridgePathname, tunnelApiTarget,
   type BridgeAnchor, type BridgeDocument, type BridgeWindow,
 } from '../src/web/tunnel-bridge.ts'
 
@@ -1389,7 +1389,8 @@ function fakeAnchor(): BridgeAnchor {
 describe('tunnel bridge', () => {
   const origin = 'https://app.example'
 
-  it('routes only same-origin session export/markdown fetches through tunnel.fetch', async () => {
+  it('routes every same-origin /api/* fetch through tunnel.fetch and leaves gateway, boundary, and cross-origin paths native', async () => {
+    expect(TUNNEL_API_PREFIX).toBe('/api/')
     const tunnelCalls: Array<{ url: string; init: RequestInit | undefined }> = []
     const tunnel = {
       fetch: async (input: URL | string, init?: RequestInit) => {
@@ -1418,27 +1419,68 @@ describe('tunnel bridge', () => {
     const request = new Request(`${origin}/api/session.export?sessionId=req`, { method: 'HEAD', headers: { 'x-test': '1' } })
     await win.fetch(request)
 
+    const futureController = new AbortController()
+    await win.fetch('/api/future.action?x=1', {
+      method: 'POST', headers: { 'x-test': 'future' }, body: '{"a":1}', signal: futureController.signal,
+    })
+    await win.fetch('api/future.action?x=2', {
+      method: 'PUT', headers: { accept: 'application/json' }, body: '{"b":2}',
+    })
+    await win.fetch('/app/api/future.action?x=3', {
+      method: 'PATCH', headers: { 'x-app': '3' }, body: '{"c":3}',
+    })
+    await win.fetch('/api/session.export.more', { method: 'GET' })
+
     expect(tunnelCalls.map(call => call.url)).toEqual([
       `${origin}/api/session.export?sessionId=s1&includeDescendants=true`,
       `${origin}/api/session.markdown?sessionId=s1`,
       `${origin}/api/session.export?sessionId=req`,
+      `${origin}/api/future.action?x=1`,
+      `${origin}/api/future.action?x=2`,
+      `${origin}/api/future.action?x=3`,
+      `${origin}/api/session.export.more`,
     ])
     expect(tunnelCalls[0]?.init?.method).toBe('HEAD')
     expect(tunnelCalls[2]?.init?.method).toBe('HEAD')
     expect(new Headers(tunnelCalls[2]?.init?.headers).get('x-test')).toBe('1')
     expect(tunnelCalls[2]?.init?.signal).toBe(request.signal)
+    expect(tunnelCalls[3]?.init?.method).toBe('POST')
+    expect(new Headers(tunnelCalls[3]?.init?.headers).get('x-test')).toBe('future')
+    expect(tunnelCalls[3]?.init?.body).toBe('{"a":1}')
+    expect(tunnelCalls[3]?.init?.signal).toBe(futureController.signal)
+    expect(tunnelCalls[4]?.init?.method).toBe('PUT')
+    expect(new Headers(tunnelCalls[4]?.init?.headers).get('accept')).toBe('application/json')
+    expect(tunnelCalls[4]?.init?.body).toBe('{"b":2}')
+    expect(tunnelCalls[5]?.init?.method).toBe('PATCH')
+    expect(new Headers(tunnelCalls[5]?.init?.headers).get('x-app')).toBe('3')
+    expect(tunnelCalls[5]?.init?.body).toBe('{"c":3}')
+    expect(tunnelCalls[6]?.init?.method).toBe('GET')
     expect(nativeCalls).toEqual([])
 
-    await win.fetch('https://evil.example/api/session.export?sessionId=s1')
-    await win.fetch('/anthropic/messages')
-    await win.fetch('/api/session.export.more')
-    expect(tunnelCalls).toHaveLength(3)
-    expect(nativeCalls).toEqual([
+    const passthrough = [
       'https://evil.example/api/session.export?sessionId=s1',
+      'https://evil.example/api/future.action',
+      '/_quota/challenge',
+      '/models',
       '/anthropic/messages',
-      '/api/session.export.more',
-    ])
+      '/v1/tools/search',
+      '/_skill/tree?owner=octo&repo=repo',
+      '/mcp/oauth/callback/id',
+      '/api',
+      '/api/',
+      '/app/api/',
+      '/api-other/foo',
+    ]
+    for (const input of passthrough) await win.fetch(input)
+    expect(tunnelCalls).toHaveLength(7)
+    expect(nativeCalls).toEqual(passthrough)
     expect(tunnelApiTarget('https://evil.example/api/session.export', `${origin}/`, origin)).toBeUndefined()
+    expect(tunnelApiTarget('https://evil.example/api/future.action', `${origin}/`, origin)).toBeUndefined()
+    expect(tunnelApiTarget('/api/', `${origin}/`, origin)).toBeUndefined()
+    expect(tunnelApiTarget('/app/api/', `${origin}/app/`, origin)).toBeUndefined()
+    expect(tunnelApiTarget('/api-other/foo', `${origin}/`, origin)).toBeUndefined()
+    expect(tunnelApiTarget('/api/future.action?ok=1', `${origin}/app/`, origin)?.href)
+      .toBe(`${origin}/api/future.action?ok=1`)
   })
 
   it('turns <a download href="api/session.export..."> clicks into a blob download and logs failures', async () => {
@@ -1547,10 +1589,7 @@ describe('tunnel bridge', () => {
       urlApi: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
       schedule: () => 0,
     })
-    expect([...TUNNEL_BRIDGED_PATHS].sort()).toEqual([
-      '/api/changes.diff', '/api/changes.open', '/api/changes.summary',
-      '/api/present.host', '/api/present.open', '/api/session.export', '/api/session.markdown',
-    ])
+    expect(TUNNEL_API_PREFIX).toBe('/api/')
 
     const controller = new AbortController()
     await win.fetch('/api/present.host', { headers: { 'x-test': '1' }, signal: controller.signal })
