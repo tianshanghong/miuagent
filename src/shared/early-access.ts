@@ -53,7 +53,8 @@ export function buildFeedbackUrl(
   locale: EarlyAccessLocale = 'en',
 ): string {
   if (source !== 'sidebar_menu') return ''
-  const base = locale === 'zh' ? FEEDBACK_FORM_BASE_URLS.zh : FEEDBACK_FORM_BASE_URLS.en
-  const url = `${base}?source=${encodeURIComponent(source)}`
+  if (locale !== 'en' && locale !== 'zh') return ''
+  const base = FEEDBACK_FORM_BASE_URLS[locale]
+  const url = `${base}?source=${encodeURIComponent(source)}&lang=${locale}`
   return isSafeFeedbackUrl(url) ? url : ''
 }

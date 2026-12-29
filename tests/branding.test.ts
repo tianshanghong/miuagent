@@ -162,13 +162,14 @@ describe('feedback and early-access URL helpers', () => {
       en: 'https://tally.so/r/kb55Wo',
       zh: 'https://tally.so/r/LDXXYl',
     })
-    expect(buildFeedbackUrl('sidebar_menu', 'en')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
-    expect(buildFeedbackUrl('sidebar_menu', 'zh')).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu')
-    expect(buildFeedbackUrl('sidebar_menu')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(buildFeedbackUrl('sidebar_menu', 'en')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en')
+    expect(buildFeedbackUrl('sidebar_menu', 'zh')).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu&lang=zh')
+    expect(buildFeedbackUrl('sidebar_menu')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en')
     expect(buildFeedbackUrl('other' as 'sidebar_menu', 'en')).toBe('')
+    expect(buildFeedbackUrl('sidebar_menu', 'fr' as 'en')).toBe('')
     for (const url of [
-      'https://tally.so/r/kb55Wo?source=sidebar_menu',
-      'https://tally.so/r/LDXXYl?source=sidebar_menu',
+      'https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en',
+      'https://tally.so/r/LDXXYl?source=sidebar_menu&lang=zh',
     ]) {
       expect(isSafeFeedbackUrl(url), url).toBe(true)
     }
@@ -963,7 +964,7 @@ describe('miuagent-branding local client plugin', () => {
     windowMock.__DSH_SKILL_RUNNER__ = {
       feedbackUrl: (source?: string) => {
         calls.push(`feedback:${String(source)}`)
-        return source === 'sidebar_menu' ? 'https://tally.so/r/kb55Wo?source=sidebar_menu' : ''
+        return source === 'sidebar_menu' ? 'https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en' : ''
       },
     }
     let tree = render({
@@ -998,7 +999,7 @@ describe('miuagent-branding local client plugin', () => {
     expect(settingsOf(tree).type).toBe('button')
     const feedbackLink = feedbackOf(tree)
     expect(feedbackLink.type).toBe('a')
-    expect(feedbackLink.props.href).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(feedbackLink.props.href).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en')
     expect(feedbackLink.props.target).toBe('_blank')
     expect(feedbackLink.props.rel).toBe('noopener noreferrer')
     expect(calls).toContain('feedback:sidebar_menu')
@@ -1069,7 +1070,7 @@ describe('miuagent-branding local client plugin', () => {
 
     // Narrow/collapsed trigger hides the label; Chinese labels follow the locale.
     windowMock.__DSH_SKILL_RUNNER__ = {
-      feedbackUrl: (source?: string) => source === 'sidebar_menu' ? 'https://tally.so/r/LDXXYl?source=sidebar_menu' : '',
+      feedbackUrl: (source?: string) => source === 'sidebar_menu' ? 'https://tally.so/r/LDXXYl?source=sidebar_menu&lang=zh' : '',
     }
     tree = render({ wide: false, settingsOpen: false, openSettings: () => {}, t: tZh })
     const collapsedTrigger = triggerOf(tree)
@@ -1080,7 +1081,7 @@ describe('miuagent-branding local client plugin', () => {
     tree = currentTree
     expect(findAll(menuOf(tree)!, node => node.props.role === 'menuitem').map(item => textOf(item)))
       .toEqual(['设置', '意见反馈'])
-    expect(feedbackOf(tree).props.href).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu')
+    expect(feedbackOf(tree).props.href).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu&lang=zh')
 
     // Unmount cleans any pending listeners.
     ;(triggerOf(tree).props.onClick as () => void)()

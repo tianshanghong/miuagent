@@ -1060,8 +1060,8 @@ function inspectGitHubTreeListing(
     for (const ext of SKILL_BINARY_EXTS) {
       if (lower.endsWith(ext)) { binary = true; break }
     }
-    const size = typeof entry.size === 'number' && Number.isFinite(entry.size) ? entry.size : undefined
-    const isSkillMd = name === 'SKILL.md'
+    const size = typeof entry.size === 'number' && Number.isFinite(entry.size) && entry.size >= 0 ? entry.size : undefined
+    const isSkillMd = relPath === 'SKILL.md'
     if (isSkillMd && size !== undefined && size > SKILL_MD_MAX_BYTES) {
       throw new SkillTreeLimitExceededError(`SKILL.md exceeds ${String(SKILL_MD_MAX_BYTES)} bytes`)
     }

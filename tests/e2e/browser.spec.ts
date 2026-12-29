@@ -1215,7 +1215,7 @@ test('3. second tab hits navigator.locks conflict and shows the minimal banner',
   await expect(launcherMenu.getByRole('menuitem')).toHaveCount(2)
   await expect(launcherMenu.getByRole('menuitem', { name: 'Settings', exact: true })).toBeVisible()
   const feedbackItem = launcherMenu.getByRole('menuitem', { name: 'Feedback', exact: true })
-  await expect(feedbackItem).toHaveAttribute('href', 'https://tally.so/r/kb55Wo?source=sidebar_menu')
+  await expect(feedbackItem).toHaveAttribute('href', 'https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en')
   await expect(feedbackItem).toHaveAttribute('target', '_blank')
   await expect(feedbackItem).toHaveAttribute('rel', 'noopener noreferrer')
   const launcherGeometry = await page.evaluate(() => {
@@ -1258,7 +1258,7 @@ test('3. second tab hits navigator.locks conflict and shows the minimal banner',
   await expect(launcherMenu.getByRole('menuitem')).toHaveCount(2)
   await expect(launcherMenu.getByRole('menuitem', { name: '设置', exact: true })).toBeVisible()
   const zhFeedbackItem = launcherMenu.getByRole('menuitem', { name: '意见反馈', exact: true })
-  await expect(zhFeedbackItem).toHaveAttribute('href', 'https://tally.so/r/LDXXYl?source=sidebar_menu')
+  await expect(zhFeedbackItem).toHaveAttribute('href', 'https://tally.so/r/LDXXYl?source=sidebar_menu&lang=zh')
   await page.keyboard.press('Escape')
   await expect(launcherMenu).toHaveCount(0)
   await zhLauncherTrigger.click()

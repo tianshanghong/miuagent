@@ -309,12 +309,12 @@ describe('V2.9 gateway, CSP and early-access constants', () => {
       en: 'https://tally.so/r/kb55Wo',
       zh: 'https://tally.so/r/LDXXYl',
     })
-    expect(buildFeedbackUrl('sidebar_menu', 'en')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
-    expect(buildFeedbackUrl('sidebar_menu', 'zh')).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu')
-    expect(buildFeedbackUrl('sidebar_menu')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu')
+    expect(buildFeedbackUrl('sidebar_menu', 'en')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en')
+    expect(buildFeedbackUrl('sidebar_menu', 'zh')).toBe('https://tally.so/r/LDXXYl?source=sidebar_menu&lang=zh')
+    expect(buildFeedbackUrl('sidebar_menu')).toBe('https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en')
     expect(buildFeedbackUrl('unsupported' as 'sidebar_menu', 'en')).toBe('')
-    expect(isSafeFeedbackUrl('https://tally.so/r/kb55Wo?source=sidebar_menu')).toBe(true)
-    expect(isSafeFeedbackUrl('https://tally.so/r/LDXXYl?source=sidebar_menu')).toBe(true)
+    expect(isSafeFeedbackUrl('https://tally.so/r/kb55Wo?source=sidebar_menu&lang=en')).toBe(true)
+    expect(isSafeFeedbackUrl('https://tally.so/r/LDXXYl?source=sidebar_menu&lang=zh')).toBe(true)
     for (const unsafe of [
       'http://tally.so/r/kb55Wo', 'javascript:alert(1)', 'https://evil.example/r/kb55Wo',
       'https://tally.so/r/other', 'https://user:pass@tally.so/r/kb55Wo', '',

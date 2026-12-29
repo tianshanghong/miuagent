@@ -1748,6 +1748,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
           { name: 'SKILL.md', type: 'file', size: 100 },
           { name: 'preview.png', type: 'file', size: 50 },
           { name: 'huge.txt', type: 'file', size: SKILL_MAX_TOTAL_BYTES + 1 },
+          { name: 'negative.txt', type: 'file', size: -1 },
           { name: 'sub', type: 'dir', size: 0 },
         ])
       }
@@ -1764,7 +1765,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
     const skippedResponse = await skipped.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
     expect(skippedResponse.status).toBe(200)
     expect(await skippedResponse.json()).toMatchObject({
-      files: ['SKILL.md', 'sub/a.txt', 'sub/b.txt'],
+      files: ['SKILL.md', 'negative.txt', 'sub/a.txt', 'sub/b.txt'],
       skippedFiles: ['preview.png', 'huge.txt', 'sub/diagram.pdf'],
     })
     expect(skippedCalls).toHaveLength(2)
@@ -1805,8 +1806,8 @@ describe('GET /_skill/tree skill discovery plane', () => {
     }
     const childSkill = makeApp({}, { fetchImpl: childSkillFetch })
     const childSkillResponse = await childSkill.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
-    expect(childSkillResponse.status).toBe(422)
-    expect((await childSkillResponse.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+    expect(childSkillResponse.status).toBe(200)
+    expect(await childSkillResponse.json()).toMatchObject({ files: ['SKILL.md', 'sub/SKILL.md'] })
 
     let childCallsAfterLimit = 0
     const childCountFetch: typeof fetch = async (input) => {
