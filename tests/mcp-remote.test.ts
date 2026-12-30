@@ -2388,6 +2388,9 @@ describe('V2.10a MCP launch runner', () => {
       expect(text.toLowerCase()).toContain('access-control-allow-origin')
       expect(text.toLowerCase()).toContain('www-authenticate')
       expect(text.toLowerCase()).toContain('mcp-session-id')
+      expect(text.toLowerCase()).toContain('mcp-protocol-version')
+      expect(text.toLowerCase()).toContain('mcp-method')
+      expect(text.toLowerCase()).toContain('mcp-name')
     }
   })
 
@@ -2664,6 +2667,26 @@ describe('V2.10a MCP launch runner', () => {
         expect(findOneMcpDom(body, 'cors-other-browser').textContent, entry.name).toContain('desktop Chrome/Edge')
       }
       expect(findMcpDom(body, 'copy-cors'), entry.name).toHaveLength(1)
+      if (entry.name === 'desktop-chromium') {
+        const copiedTexts: string[] = []
+        vi.stubGlobal('navigator', {
+          clipboard: { writeText: async (text: string) => { copiedTexts.push(text) } },
+        })
+        try {
+          findOneMcpDom(body, 'copy-cors').click()
+          await tick(2)
+          expect(copiedTexts).toHaveLength(1)
+          const copiedText = copiedTexts[0] ?? ''
+          const lowerCopied = copiedText.toLowerCase()
+          expect(copiedText).toContain('https://miuagent.com')
+          expect(copiedText).not.toContain('mcp-demo.example')
+          expect(lowerCopied).toContain('mcp-protocol-version')
+          expect(lowerCopied).toContain('mcp-method')
+          expect(lowerCopied).toContain('mcp-name')
+        } finally {
+          vi.unstubAllGlobals()
+        }
+      }
       await controller.cancel()
       await connecting.catch(() => {})
       expect(doc.keydownListeners.size, entry.name).toBe(0)

@@ -3742,9 +3742,15 @@ test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses ex
     await expect(copyCors).toContainText('Copied CORS request')
     const copied = await corsPage.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [])
     expect(copied).toHaveLength(1)
+    const clientOrigin = new URL(corsPage.url()).origin
     expect(copied[0]?.toLowerCase()).toContain('access-control-allow-origin')
     expect(copied[0]?.toLowerCase()).toContain('www-authenticate')
     expect(copied[0]?.toLowerCase()).toContain('mcp-session-id')
+    expect(copied[0]?.toLowerCase()).toContain('mcp-protocol-version')
+    expect(copied[0]?.toLowerCase()).toContain('mcp-method')
+    expect(copied[0]?.toLowerCase()).toContain('mcp-name')
+    expect(copied[0]).toContain(clientOrigin)
+    expect(copied[0]).not.toContain('mcp-cors.example')
     await expect.poll(async () => {
       const corsFiles = await readOpfs(corsPage)
       const corsPatch = corsFiles.find(file => file.path === 'home/profiles/web/cordis.patch.yml')

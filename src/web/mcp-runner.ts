@@ -222,14 +222,14 @@ export function buildCorsRequestText(origin: string, locale: EarlyAccessLocale):
     return [
       '你好！我正在用一个纯本地运行、不经服务端中转的浏览器客户端（miuAgent）连接这个 MCP 服务。',
       `能否考虑为浏览器客户端开启 CORS 支持（来源 ${origin}）？`,
-      '需要：Access-Control-Allow-Origin 允许该来源，允许 Authorization、Content-Type、Mcp-Session-Id 请求头，',
+      '需要：Access-Control-Allow-Origin 允许该来源，允许 Authorization、Content-Type、Mcp-Session-Id、MCP-Protocol-Version、Mcp-Method、Mcp-Name 请求头，',
       '并在响应中暴露 Mcp-Session-Id 与 WWW-Authenticate，同时允许 OPTIONS 预检请求。谢谢！',
     ].join('')
   }
   return [
     'Hi! I am connecting to this MCP server from a local-first browser client (miuAgent) that connects directly from the browser and does not proxy traffic through a server. ',
     `Could you consider enabling CORS for browser clients from ${origin}? `,
-    'Useful headers: allow Access-Control-Allow-Origin for that origin, allow the Authorization, Content-Type, and Mcp-Session-Id request headers, ',
+    'Useful headers: allow Access-Control-Allow-Origin for that origin, allow the Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, and Mcp-Name request headers, ',
     'expose Mcp-Session-Id and WWW-Authenticate on responses, and allow OPTIONS preflight requests. Thank you!',
   ].join('')
 }
@@ -1009,8 +1009,12 @@ export function mountMcpLaunchModal(options: McpLaunchModalOptions): McpLaunchMo
   }
   async function copyCors(): Promise<void> {
     const state = options.getState()
-    const origin = state.cors?.origin ?? (state.spec !== undefined ? new URL(state.spec.url).origin : '')
-    if (!await copyWithClipboard(buildCorsRequestText(origin, options.getLocale()))) return
+    let clientOrigin = 'https://miuagent.com'
+    try {
+      const parsed = new URL(state.currentUrl)
+      if (parsed.origin !== '' && parsed.origin !== 'null') clientOrigin = parsed.origin
+    } catch { /* fall back to the public app origin */ }
+    if (!await copyWithClipboard(buildCorsRequestText(clientOrigin, options.getLocale()))) return
     if (closed) return
     corsCopied = true
     corsTimer = clearTimer(corsTimer)
