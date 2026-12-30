@@ -6,6 +6,7 @@ import DshWorker from '../worker/index.ts?worker'
 import { VFS_INTEGRITY } from '../generated/vfs-integrity.ts'
 import { isDshWebControlFrame, type PageToWorkerFrame, type WorkerToPageFrame } from '../shared/protocol.ts'
 import { buildEarlyAccessUrl, buildFeedbackUrl, isSafeFeedbackUrl, type EarlyAccessInterest, type EarlyAccessLocale, type FeedbackSource } from '../shared/early-access.ts'
+import { consumePendingSkillDraft } from '../shared/mcp-launch.ts'
 import type { SkillRunnerController } from './skill-runner.ts'
 import type { McpHostBridge, McpRunnerController } from './mcp-runner.ts'
 import { LocalMountManager } from './local-mount.ts'
@@ -56,6 +57,14 @@ interface SkillRunnerWindowBridge {
 
 const initialSearchParams = new URLSearchParams(window.location.search)
 const initialSkillRaw = initialSearchParams.get('skill')?.trim() || initialSearchParams.get('gh')?.trim() || ''
+function safeSessionStorage(): Storage | undefined {
+  try {
+    return window.sessionStorage
+  } catch {
+    return undefined
+  }
+}
+const initialSkillDraft = consumePendingSkillDraft(safeSessionStorage(), initialSkillRaw)
 const initialMcpRaw = initialSkillRaw === '' ? (initialSearchParams.get('mcp')?.trim() ?? '') : ''
 let skillLaunchPending = initialSkillRaw !== ''
 let mcpLaunchPending = initialMcpRaw !== ''
@@ -279,6 +288,7 @@ if (initialSkillRaw !== '') {
     if (skillController !== undefined) return
     const controller = new Controller({
       rawGh: initialSkillRaw,
+      ...(initialSkillDraft === undefined ? {} : { initialDraft: initialSkillDraft }),
       env: {
         getLocale: () => uiLocale.getLocale(),
         subscribeLocale: listener => uiLocale.subscribe(listener),

@@ -277,6 +277,63 @@ export function buildSkillStarterPrompt(skillName: string, userInvocable: boolea
   return `Please use the ${name} skill. Briefly explain what this skill can do for me, and walk me through 1 quick starter example (if it includes sample data, run it directly).`
 }
 
+export const PENDING_SKILL_DRAFT_KEY = 'miuagent:pending-skill-draft'
+export const PENDING_SKILL_DRAFT_TTL_MS = 5 * 60 * 1000
+
+/** One-shot same-origin sessionStorage draft consumer with fail-closed validation. */
+export function consumePendingSkillDraft(
+  storage: Pick<Storage, 'getItem' | 'removeItem'> | undefined,
+  expectedSkill: string,
+  now = Date.now(),
+): string | undefined {
+  if (storage === undefined) return undefined
+  const expected = expectedSkill.trim()
+  let raw: string | null = null
+  try {
+    raw = storage.getItem(PENDING_SKILL_DRAFT_KEY)
+  } catch {
+    raw = null
+  }
+  try {
+    storage.removeItem(PENDING_SKILL_DRAFT_KEY)
+  } catch { /* ignore unavailable storage */ }
+  if (expected === '' || raw === null) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw) as unknown
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const payload = parsed as Record<string, unknown>
+  if (payload.skill !== expected) return undefined
+  if (typeof payload.expiresAt !== 'number' || !Number.isFinite(payload.expiresAt) || now > payload.expiresAt) {
+    return undefined
+  }
+  if (typeof payload.text !== 'string' || payload.text.trim() === '') return undefined
+  return payload.text.trim()
+}
+
+/** Build a local-only starter prompt that carries a consumed draft verbatim. */
+export function buildSkillDraftPrompt(
+  skillName: string,
+  userInvocable: boolean,
+  draftText: string,
+  locale: 'en' | 'zh',
+): string {
+  const name = safeSkillName(skillName)
+  if (locale === 'zh') {
+    if (userInvocable) {
+      return `/${name} 请使用 ${name} Skill 处理以下文本（完整保留所有事实、引语与数字）：\n\n${draftText}`
+    }
+    return `请使用 ${name} Skill 处理以下文本（完整保留所有事实、引语与数字）：\n\n${draftText}`
+  }
+  if (userInvocable) {
+    return `/${name} Please apply the ${name} skill to the following text (keep all facts intact):\n\n${draftText}`
+  }
+  return `Please use the ${name} skill on the following text (keep all facts intact):\n\n${draftText}`
+}
+
 
 function safeCollectionSkillNames(skillNames: readonly string[]): string[] {
   const out: string[] = []

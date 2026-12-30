@@ -13,4 +13,14 @@
     <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://miuagent.com/zh" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://miuagent.com/" />
   </url>
+  <url>
+    <loc>https://miuagent.com/skills/pstack</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://miuagent.com/skills/pstack" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://miuagent.com/skills/pstack" />
+  </url>
+  <url>
+    <loc>https://miuagent.com/skills/humanizer</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://miuagent.com/skills/humanizer" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://miuagent.com/skills/humanizer" />
+  </url>
 </urlset>

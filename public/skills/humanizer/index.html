@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Run Blader Humanizer Online — Humanizer Skill | miuAgent</title>
+    <meta name="description" content="Run the official MIT-licensed blader/humanizer skill online in your browser. Zero install, no CLI or login—paste AI prose and strip AI writing tells locally." />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="canonical" href="https://miuagent.com/skills/humanizer" />
+    <link rel="alternate" hreflang="en" href="https://miuagent.com/skills/humanizer" />
+    <link rel="alternate" hreflang="x-default" href="https://miuagent.com/skills/humanizer" />
+    <meta property="og:site_name" content="miuAgent" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content="https://miuagent.com/skills/humanizer" />
+    <meta property="og:title" content="Run Blader Humanizer Online — Humanizer Skill | miuAgent" />
+    <meta property="og:description" content="Run the official MIT-licensed blader/humanizer skill online in your browser. Zero install, no CLI or login—paste AI prose and strip AI writing tells locally." />
+    <meta property="og:image" content="https://miuagent.com/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="miuAgent browser-local Blader Humanizer skill" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Run Blader Humanizer Online — Humanizer Skill | miuAgent" />
+    <meta name="twitter:description" content="Run the official MIT-licensed blader/humanizer skill online in your browser. Zero install, no CLI or login—paste AI prose and strip AI writing tells locally." />
+    <meta name="twitter:image" content="https://miuagent.com/og-card.png" />
+    <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/landing.css" />
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "SoftwareApplication",
+          "@id": "https://miuagent.com/skills/humanizer#app",
+          "name": "miuAgent Blader Humanizer",
+          "url": "https://miuagent.com/skills/humanizer",
+          "applicationCategory": "BrowserApplication",
+          "operatingSystem": "Web Browser",
+          "inLanguage": "en",
+          "description": "Run the official MIT-licensed blader/humanizer skill online in your browser. Zero install, no CLI or login—paste AI prose and strip AI writing tells locally.",
+          "isAccessibleForFree": true,
+          "license": "https://opensource.org/licenses/MIT",
+          "isBasedOn": "https://github.com/blader/humanizer",
+          "publisher": {
+            "@id": "https://miuagent.com/#organization"
+          },
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD"
+          }
+        },
+        {
+          "@type": "BreadcrumbList",
+          "@id": "https://miuagent.com/skills/humanizer#breadcrumbs",
+          "itemListElement": [
+            {
+              "@type": "ListItem",
+              "position": 1,
+              "name": "miuAgent",
+              "item": "https://miuagent.com/"
+            },
+            {
+              "@type": "ListItem",
+              "position": 2,
+              "name": "Blader Humanizer",
+              "item": "https://miuagent.com/skills/humanizer"
+            }
+          ]
+        }
+      ]
+    }
+    </script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/" aria-label="miuAgent home">
+          <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path d="M9.5 3 H22.5 A6.5 6.5 0 0 1 29 9.5 V22.5 A6.5 6.5 0 0 1 22.5 29 H9.5 A6.5 6.5 0 0 1 3 22.5 V9.5 A6.5 6.5 0 0 1 9.5 3 Z M8.8 11.2 L15 8.8 L15 20.8 L8.8 23.2 Z M17 8.8 L23.2 11.2 L23.2 23.2 L17 20.8 Z" fill="currentColor" fill-rule="evenodd"/></svg>
+          <span class="brand-wordmark">miuAgent</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="/">Home</a>
+          <a href="/skills/pstack">pstack Skills</a>
+          <a href="/skills/humanizer">Humanizer</a>
+          <a href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a class="nav-cta" href="/app">Open Workspace →</a>
+        </nav>
+      </div>
+    </header>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">miuAgent</a>
+      <span aria-hidden="true">/</span>
+      <span aria-current="page">Blader Humanizer</span>
+    </nav>
+
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <p class="eyebrow">Community Skill Spotlight · Official blader/humanizer v5.0.2</p>
+        <h1 id="hero-title">Run the Official Blader Humanizer Skill Online in Your Browser</h1>
+        <p class="lede">Paste AI-sounding prose, review the official MIT-licensed <code>blader/humanizer</code> skill, and get a locally rewritten draft with edits shown. No CLI, Claude Code install, account login, or Node.js setup.</p>
+        <form class="skill-form" action="/app" method="get" data-skill-draft-form="blader/humanizer/main/skills/humanizer">
+          <input type="hidden" name="skill" value="blader/humanizer/main/skills/humanizer" />
+          <label for="humanizer-draft">Paste a draft to rewrite with official blader/humanizer (v5.0.2)</label>
+          <textarea id="humanizer-draft" rows="5" placeholder="Paste any length of AI-sounding prose here. Your draft stays inside this browser tab (never sent in the URL) and opens locally with the official MIT SKILL.md preloaded."></textarea>
+          <div class="cta-row">
+            <button class="button button-primary" type="submit">Humanize Locally in Browser →</button>
+            <a class="button button-secondary" href="/app?skill=blader/humanizer/main/skills/humanizer">Open Empty Workspace</a>
+          </div>
+        </form>
+        <p class="note">Full repository chain: <a href="/app?skill=blader/humanizer/main">/app?skill=blader/humanizer/main</a> (11 files). miuAgent includes a built-in daily free allowance; you can also connect your own DeepSeek API key with BYOK in about 30 seconds from Settings → General.</p>
+      </section>
+
+      <section class="block" id="comparison" aria-labelledby="comparison-title">
+        <h2 id="comparison-title">Three ways to run Humanizer</h2>
+        <p class="block-intro">Compare the browser-local official skill with local CLI packages and pattern-only checkers.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col">miuAgent (Browser-Local Official Skill)</th>
+                <th scope="col">npx skills add / Claude Code CLI</th>
+                <th scope="col">Unofficial Regex Checkers</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Setup</td>
+                <td>Paste a draft and open the browser workspace; zero install or login</td>
+                <td>Install Node.js / Claude Code CLI and add the skill</td>
+                <td>Paste into a web checker or install a linter</td>
+              </tr>
+              <tr>
+                <td>Skill source</td>
+                <td>Official MIT-licensed <code>blader/humanizer</code> v5.0.2 fetched from GitHub with review</td>
+                <td>Official <code>blader/humanizer</code> repository via CLI</td>
+                <td>Community regex lists and browser extensions</td>
+              </tr>
+              <tr>
+                <td>Draft handling</td>
+                <td>Stays in this browser tab in temporary session storage; never placed in the URL</td>
+                <td>Processed by the local CLI agent</td>
+                <td>Often runs locally or uploads to a checking service</td>
+              </tr>
+              <tr>
+                <td>Rewriting method</td>
+                <td>Full context-aware skill edits with a list of what changed</td>
+                <td>Full context-aware skill edits with a list of what changed</td>
+                <td>Flags buzzwords or patterns without rewriting the full draft</td>
+              </tr>
+              <tr>
+                <td>Privacy &amp; keys</td>
+                <td>Browser OPFS workspace and private IndexedDB BYOK vault</td>
+                <td>Local files and CLI configuration</td>
+                <td>Depends on checker; often includes tracking or uploads</td>
+              </tr>
+              <tr>
+                <td>Trying it</td>
+                <td>Daily free allowance or BYOK in about 30 seconds</td>
+                <td>Your model provider and CLI setup</td>
+                <td>Free/freemium checker limits</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="block" id="demo" aria-labelledby="demo-title">
+        <h2 id="demo-title">Real run: Before / After with official blader/humanizer v5.0.2</h2>
+        <p class="block-intro">This engineering update was pasted into miuAgent with the official <code>blader/humanizer</code> skill preloaded. The screenshot and output below are from that real browser run.</p>
+        <div class="example-panel">
+          <img src="/skills/humanizer/humanizer-demo.webp" width="1280" height="800" loading="lazy" decoding="async" alt="miuAgent browser workspace rewriting an engineering update with the official blader/humanizer skill" />
+          <div class="example-grid">
+            <div>
+              <h3>Before — pasted draft</h3>
+              <pre class="example-output">This release isn't just a routine maintenance patch—it represents a pivotal shift in how our checkout pipeline handles retries. On March 14, we replaced the polling loop with an idempotent queue, bringing p95 latency down from 420ms to 115ms and cutting timeouts to 1.8%—making the service faster, cleaner, and more resilient. Our payments lead called it "zero double-charges in 72 hours of replay," which serves as a testament to the team's seamless execution, ensuring smoother customer experiences and paving the way for future scalability. Simple. Fast. Reliable.</pre>
+            </div>
+            <div>
+              <h3>After — humanizer-output.txt</h3>
+              <pre class="example-output">On March 14, we replaced the polling loop in our checkout pipeline with an idempotent queue. p95 latency fell from 420ms to 115ms, and timeouts dropped to 1.8%. Our payments lead called it "zero double-charges in 72 hours of replay."
+
+**What changed**
+
+- Cut "isn't just a routine maintenance patch—it represents a pivotal shift" and led with what changed and when.
+- Replaced "bringing... down" and the dash-added "making the service faster, cleaner, and more resilient" with the two measured results. "Cleaner" wasn't supported by a number.
+- Removed "serves as a testament to... seamless execution," "ensuring smoother customer experiences," and "paving the way for future scalability," which repeated the result in promotional language.
+- Dropped "Simple. Fast. Reliable." as a slogan closer that added no information.
+- Kept the payments lead's quotation exactly, along with the date and all three metrics.</pre>
+            </div>
+          </div>
+          <h3>What changed — all 5 edits</h3>
+          <ul class="steps">
+            <li>Cut "isn't just a routine maintenance patch—it represents a pivotal shift" and led with what changed and when.</li>
+            <li>Replaced "bringing... down" and the dash-added "making the service faster, cleaner, and more resilient" with the two measured results. "Cleaner" wasn't supported by a number.</li>
+            <li>Removed "serves as a testament to... seamless execution," "ensuring smoother customer experiences," and "paving the way for future scalability," which repeated the result in promotional language.</li>
+            <li>Dropped "Simple. Fast. Reliable." as a slogan closer that added no information.</li>
+            <li>Kept the payments lead's quotation exactly, along with the date and all three metrics.</li>
+          </ul>
+          <h3>v5.0.2 rules hit</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Rule</th>
+                  <th scope="col">What it changed in this run</th>
+                  <th scope="col">Evidence in output</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>§1</td>
+                  <td>Cut inflated framing and filler openers; lead with the concrete change.</td>
+                  <td>Removed "isn't just a routine maintenance patch—it represents a pivotal shift"; opened with "On March 14, we replaced the polling loop..."</td>
+                </tr>
+                <tr>
+                  <td>§2</td>
+                  <td>Replace vague benefit claims with measured outcomes.</td>
+                  <td>Replaced "bringing... down" and "faster, cleaner, and more resilient" with 420ms → 115ms p95 and 1.8% timeouts.</td>
+                </tr>
+                <tr>
+                  <td>§6</td>
+                  <td>Remove promotional and corporate boilerplate.</td>
+                  <td>Removed "serves as a testament to... seamless execution," "ensuring smoother customer experiences," and "paving the way for future scalability."</td>
+                </tr>
+                <tr>
+                  <td>§8</td>
+                  <td>Drop slogan closers that add no information.</td>
+                  <td>Dropped "Simple. Fast. Reliable." from the end of the update.</td>
+                </tr>
+                <tr>
+                  <td>§12/13/18</td>
+                  <td>Preserve facts, dates, numbers, and direct quotations.</td>
+                  <td>Kept the exact quote "zero double-charges in 72 hours of replay.", March 14, 420ms, 115ms, and 1.8%.</td>
+                </tr>
+                <tr>
+                  <td>§15</td>
+                  <td>Keep the rewritten prose and edit report concise.</td>
+                  <td>Final output is one rewritten paragraph plus five short What changed bullets, with no extra meta-commentary.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>Hard protection checks</h3>
+          <ul class="steps">
+            <li>Direct quotation preserved verbatim: <code>"zero double-charges in 72 hours of replay."</code></li>
+            <li>Date preserved: <code>March 14</code>.</li>
+            <li>Latency metrics preserved: <code>420ms</code> → <code>115ms</code> p95.</li>
+            <li>Timeout metric preserved: <code>1.8%</code>.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="block" id="attribution" aria-labelledby="attribution-title">
+        <h2 id="attribution-title">Upstream attribution</h2>
+        <p>Humanizer is created by Siqi Chen (<a href="https://github.com/blader" target="_blank" rel="noopener noreferrer">@blader</a>). This page references <strong>blader/humanizer v5.0.2</strong> under the <strong>MIT License</strong>, Copyright (c) 2025 Siqi Chen.</p>
+        <ul class="steps">
+          <li><a href="https://github.com/blader/humanizer" target="_blank" rel="noopener noreferrer">github.com/blader/humanizer</a> — upstream repository and skill files.</li>
+          <li><a href="https://github.com/blader/humanizer/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">github.com/blader/humanizer/blob/main/LICENSE</a> — upstream MIT license text.</li>
+        </ul>
+        <p class="affiliation">miuAgent is an independent browser-local runner and is not affiliated with, endorsed by, or sponsored by Siqi Chen, blader/humanizer, or Claude Code.</p>
+      </section>
+
+      <section class="block" id="privacy" aria-labelledby="privacy-title">
+        <h2 id="privacy-title">Privacy &amp; Key Isolation</h2>
+        <p>The draft in the form above never goes into the URL: the textarea intentionally has no name attribute, and the same-origin bridge stores a temporary copy in this tab's sessionStorage for up to five minutes, then removes it on load. Nothing is written to your workspace until you approve the review card. Workspaces persist locally in browser OPFS; BYOK keys and MCP secrets live in a separate private IndexedDB vault with sentinel-only VFS exposure. There are no tracking scripts or beacons on this page.</p>
+      </section>
+
+      <section class="block" id="faq" aria-labelledby="faq-title">
+        <h2 id="faq-title">Frequently Asked Questions</h2>
+        <div class="faq-list">
+          <div class="faq-item">
+            <h3>How do I run Humanizer without installing Claude Code or a CLI?</h3>
+            <p>Paste your draft above and choose Humanize Locally in Browser. Review the official <code>blader/humanizer</code> files, click install, and miuAgent prefills a local prompt containing your draft. You can edit the prompt and send it yourself; nothing is sent automatically.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Where does my draft go before I click install?</h3>
+            <p>Your draft stays in this browser tab. The page writes it briefly to <code>sessionStorage</code> under a one-time key with a five-minute expiry, and <code>/app</code> consumes and removes it before opening the review card. The URL contains only the skill path. With JavaScript disabled, the textarea has no name attribute, so the draft is not submitted in the URL at all.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Do I need a DeepSeek API key? How long does BYOK take?</h3>
+            <p>You can start with miuAgent's built-in daily free allowance. If you want your own quota, open Settings → General, paste your DeepSeek API key into the private vault, and you are done in about 30 seconds. The BYOK key stays isolated from agent-visible files.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Will Humanizer guarantee my text passes AI detectors?</h3>
+            <p>No. AI detectors are probabilistic and unreliable, and no rewriting tool can honestly guarantee a score. The official skill edits prose style and AI writing tells while preserving your facts, quotes, dates, and numbers; review the edited draft before publishing.</p>
+          </div>
+          <div class="faq-item">
+            <h3>What is the difference between Humanizer and pstack <code>/unslop</code>?</h3>
+            <p>Both remove AI-sounding prose, but they are separate open-source skills. <code>blader/humanizer</code> is a focused MIT-licensed rule set with an edit report, while <a href="/skills/pstack" title="Run Cursor pstack Skills Online in Browser">pstack <code>/unslop</code></a> is one of the standalone writing skills in the Cursor pstack collection.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="footer-inner">
+        <div class="footer-links">
+          <a href="/app">Open miuAgent</a>
+          <a href="/">Home</a>
+          <a href="/skills/pstack">pstack Skills</a>
+          <a href="/skills/humanizer">Blader Humanizer</a>
+          <a href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+        <span>MIT License · Browser-local</span>
+      </div>
+    </footer>
+    <script src="/skills/humanizer/draft-bridge.js" defer></script>
+  </body>
+</html>

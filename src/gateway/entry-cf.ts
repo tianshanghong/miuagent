@@ -302,11 +302,17 @@ export async function handleCloudflareRequest(
     if (url.pathname === '/zh/') {
       return Response.redirect(`${url.origin}/zh${url.search}`, 301)
     }
+    if (url.pathname === '/skills/pstack/') {
+      return Response.redirect(`${url.origin}/skills/pstack${url.search}`, 301)
+    }
+    if (url.pathname === '/skills/humanizer/') {
+      return Response.redirect(`${url.origin}/skills/humanizer${url.search}`, 301)
+    }
   }
   if (isGatewayPath(url.pathname)) {
     return await createGatewayAppFor(env, ctx).fetch(request, env as unknown as Record<string, unknown>)
   }
-  const needsTrailingSlash = isGetOrHead && (url.pathname === '/app' || url.pathname === '/zh')
+  const needsTrailingSlash = isGetOrHead && (url.pathname === '/app' || url.pathname === '/zh' || url.pathname === '/skills/pstack' || url.pathname === '/skills/humanizer')
   const assetRequest = needsTrailingSlash
     ? new Request(new URL(`${url.pathname}/${url.search}`, url.origin).href, request)
     : request

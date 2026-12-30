@@ -19,3 +19,7 @@ miuAgent runs the full dsh agent runtime inside a browser Web Worker with local 
 ## Companion Extension
 - [Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea): Optional MV3 bridge for remote or localhost MCP servers without CORS headers.
 - [Offline ZIP Package](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip): Manual unpacked installation fallback for Chromium browsers.
+
+## Popular Community Skills
+- [Cursor pstack Skills (EN)](https://miuagent.com/skills/pstack): Run standalone pstack skills (unslop, reframe, sharpen, technical-writing).
+- [Blader Humanizer (EN)](https://miuagent.com/skills/humanizer): Run official MIT-licensed blader/humanizer v5.0.2 in browser.

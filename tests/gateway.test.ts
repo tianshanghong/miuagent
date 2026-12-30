@@ -1130,6 +1130,54 @@ describe('Cloudflare production entry, config and extension packaging', () => {
     expect(seen.slice(seenBeforeRedirects)).toEqual([])
   })
 
+  it('serves community skill pages through ASSETS and redirects trailing-slash GET/HEAD requests while preserving query', async () => {
+    const seen: Array<{ url: string; method: string }> = []
+    const env = {
+      ...cfBase,
+      ASSETS: {
+        fetch: async (request: Request) => {
+          seen.push({ url: request.url, method: request.method })
+          return new Response('<!doctype html><html><body>Skill page</body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          })
+        },
+      },
+      QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
+    } as unknown as CfEnv
+    for (const path of ['/skills/pstack', '/skills/humanizer']) {
+      for (const method of ['GET', 'HEAD']) {
+        const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`, { method }), env)
+        expect(response.status, `${method} ${path}`).toBe(200)
+        expect(response.headers.get('content-security-policy')).toBe(HTML_CSP)
+        expect(response.headers.get('x-frame-options')).toBe('DENY')
+        expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+      }
+    }
+    expect(seen).toEqual([
+      { url: 'https://miuagent.com/skills/pstack/', method: 'GET' },
+      { url: 'https://miuagent.com/skills/pstack/', method: 'HEAD' },
+      { url: 'https://miuagent.com/skills/humanizer/', method: 'GET' },
+      { url: 'https://miuagent.com/skills/humanizer/', method: 'HEAD' },
+    ])
+    const seenBeforeRedirects = seen.length
+    for (const [method, path, location] of [
+      ['GET', '/skills/pstack/', 'https://miuagent.com/skills/pstack'],
+      ['HEAD', '/skills/pstack/', 'https://miuagent.com/skills/pstack'],
+      ['GET', '/skills/pstack/?utm_source=test', 'https://miuagent.com/skills/pstack?utm_source=test'],
+      ['HEAD', '/skills/pstack/?utm_source=test', 'https://miuagent.com/skills/pstack?utm_source=test'],
+      ['GET', '/skills/humanizer/', 'https://miuagent.com/skills/humanizer'],
+      ['HEAD', '/skills/humanizer/', 'https://miuagent.com/skills/humanizer'],
+      ['GET', '/skills/humanizer/?utm_source=test', 'https://miuagent.com/skills/humanizer?utm_source=test'],
+      ['HEAD', '/skills/humanizer/?utm_source=test', 'https://miuagent.com/skills/humanizer?utm_source=test'],
+    ] as const) {
+      const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`, { method }), env)
+      expect(response.status, `${method} ${path}`).toBe(301)
+      expect(response.headers.get('location'), `${method} ${path}`).toBe(location)
+    }
+    expect(seen.slice(seenBeforeRedirects)).toEqual([])
+  })
+
   it('routes OAuth callback pages through the gateway instead of the ASSETS binding', async () => {
     let assetCalls = 0
     const env = {

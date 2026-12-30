@@ -7,7 +7,7 @@ import { gunzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { chromium, expect, test, type BrowserContext, type Page, type Route } from '@playwright/test'
 import { PDFJS_INTEGRITY, PYODIDE_FONT_FILES, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
-import { buildMcpStarterPrompt, buildSkillCollectionStarterPrompt, buildSkillStarterPrompt } from '../../src/shared/mcp-launch.ts'
+import { buildMcpStarterPrompt, buildSkillCollectionStarterPrompt, buildSkillDraftPrompt, buildSkillStarterPrompt } from '../../src/shared/mcp-launch.ts'
 
 const BASE_URL = process.env.E2E_PORT === undefined
   ? 'http://127.0.0.1:8791'
@@ -1033,6 +1033,14 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
   const zhSlashUtmRedirect = await fetch(`${BASE_URL}/zh/?utm_source=test`, { redirect: 'manual' })
   expect(zhSlashUtmRedirect.status).toBe(301)
   expect(zhSlashUtmRedirect.headers.get('location')).toBe(`${BASE_URL}/zh?utm_source=test`)
+  for (const path of ['/skills/pstack', '/skills/humanizer']) {
+    const slashRedirect = await fetch(`${BASE_URL}${path}/`, { redirect: 'manual' })
+    expect(slashRedirect.status, path).toBe(301)
+    expect(slashRedirect.headers.get('location'), path).toBe(`${BASE_URL}${path}`)
+    const slashUtmRedirect = await fetch(`${BASE_URL}${path}/?utm_source=test`, { redirect: 'manual' })
+    expect(slashUtmRedirect.status, path).toBe(301)
+    expect(slashUtmRedirect.headers.get('location'), path).toBe(`${BASE_URL}${path}?utm_source=test`)
+  }
   const appShellResponse = await fetch(`${BASE_URL}/app`)
   expect(appShellResponse.status).toBe(200)
   const appShellHtml = await appShellResponse.text()
@@ -1052,6 +1060,8 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
     ['/favicon.ico', 'image/'],
     ['/icon-192.png', 'image/png'],
     ['/apple-touch-icon.png', 'image/png'],
+    ['/skills/pstack/sharpen-demo.webp', 'image/webp'],
+    ['/skills/humanizer/humanizer-demo.webp', 'image/webp'],
     ['/downloads/miuagent-companion-v0.1.1.zip', 'zip'],
   ] as const) {
     const res = await fetch(`${BASE_URL}${assetPath}`)
@@ -1088,6 +1098,34 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
     await expect(landingPage).toHaveURL(APP_URL)
   } finally {
     await landingContext.close()
+  }
+
+  // Community pstack page is static (zero executable JS) and loads the real WebP demo at 1280px.
+  const pstackContext = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const pstackPage = await pstackContext.newPage()
+  const pstackErrors: string[] = []
+  const pstackScripts: string[] = []
+  const pstackExternal: string[] = []
+  pstackPage.on('pageerror', error => { pstackErrors.push(error.message) })
+  pstackPage.on('request', request => {
+    const url = request.url()
+    if (request.resourceType() === 'script' || url.includes('/assets/')) pstackScripts.push(url)
+    if (/^https?:/u.test(url) && new URL(url).origin !== BASE_URL) pstackExternal.push(url)
+  })
+  try {
+    const pstackPageResponse = await pstackPage.goto(`${BASE_URL}/skills/pstack`, { waitUntil: 'domcontentloaded' })
+    expect(pstackPageResponse?.status()).toBe(200)
+    await expect(pstackPage.locator('.breadcrumb')).toContainText('pstack Skills')
+    await expect(pstackPage.locator('h1')).toHaveText('Run pstack Skills Online Without Cursor or CLI Setup')
+    const sharpenDemo = pstackPage.locator('img[src="/skills/pstack/sharpen-demo.webp"]')
+    await expect(sharpenDemo).toBeVisible()
+    await expect.poll(async () => await sharpenDemo.evaluate((img: HTMLImageElement) => img.naturalWidth), { timeout: 20_000 })
+      .toBe(1280)
+    expect(pstackScripts).toEqual([])
+    expect(pstackExternal).toEqual([])
+    expect(pstackErrors).toEqual([])
+  } finally {
+    await pstackContext.close()
   }
 
   // Auto-initialized default workspace: no manual prompt, no login wall, no API-key dialog.
@@ -3477,6 +3515,95 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     expect(pageErrorsSkill).toEqual([])
   } finally {
     await skillContext.close()
+  }
+
+  // 8. Humanizer draft bridge: JS-enabled prefills after install without auto-send; no-JS fails closed in URL.
+  const humanizerContext = await browser.newContext()
+  const humanizerPage = await humanizerContext.newPage()
+  const humanizerErrors: string[] = []
+  const humanizerAnthropic: string[] = []
+  humanizerPage.on('pageerror', error => { humanizerErrors.push(error.message) })
+  humanizerPage.on('request', request => {
+    if (request.url().includes('/anthropic/')) humanizerAnthropic.push(request.url())
+  })
+  await humanizerContext.route(/\/_skill\/tree(?:\?|$)/u, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('owner') === 'blader' && url.searchParams.get('repo') === 'humanizer'
+      && url.searchParams.get('path') === 'skills/humanizer') {
+      await jsonFulfill(route, 200, {
+        owner: 'blader', repo: 'humanizer', ref: 'main', dirPath: 'skills/humanizer',
+        files: ['SKILL.md'], skippedFiles: [],
+      })
+      return
+    }
+    await jsonFulfill(route, 404, { error: { type: 'not_found_error', message: 'Not found', code: 'not_found' } })
+  })
+  await humanizerContext.route('https://raw.githubusercontent.com/blader/humanizer/**', async (route) => {
+    await route.fulfill({
+      status: 200,
+      headers: textHeaders,
+      body: '---\nname: humanizer\ndescription: Official Humanizer skill\n---\n# Humanizer\n',
+    })
+  })
+  try {
+    const marker = 'HUMANIZER_DRAFT_MARKER_1500'
+    const longDraft = marker + ' '
+      + 'The checkout pipeline became faster and cleaner after the queue change. '.repeat(25)
+      + ' END_MARKER_1500'
+    expect(longDraft.length).toBeGreaterThan(1_500)
+    await humanizerPage.goto(`${BASE_URL}/skills/humanizer`, { waitUntil: 'domcontentloaded' })
+    await humanizerPage.locator('#humanizer-draft').fill(longDraft)
+    await humanizerPage.getByRole('button', { name: 'Humanize Locally in Browser →' }).click()
+    await expect.poll(() => new URL(humanizerPage.url()).searchParams.get('skill'))
+      .toBe('blader/humanizer/main/skills/humanizer')
+    const humanizerUrl = humanizerPage.url()
+    expect(new URL(humanizerUrl).searchParams.has('draft')).toBe(false)
+    expect(humanizerUrl).not.toContain(marker)
+    const humanizerDialog = humanizerPage.locator('[data-miuagent-skill-launch="dialog"]')
+    await expect(humanizerDialog).toBeVisible({ timeout: 15_000 })
+    await expect.poll(
+      () => humanizerPage.evaluate(() => sessionStorage.getItem('miuagent:pending-skill-draft')),
+      { timeout: 30_000 },
+    ).toBeNull()
+    const humanizerComposer = humanizerPage.locator('[data-composer-input="true"]')
+    await expect(humanizerComposer).toBeVisible({ timeout: 60_000 })
+    await expect(humanizerComposer).not.toContainText(marker)
+    const humanizerInstall = humanizerDialog.locator('[data-miuagent-skill-launch="install"]')
+    await expect(humanizerInstall).toBeEnabled({ timeout: 60_000 })
+    await expect(humanizerComposer).not.toContainText(marker)
+    await humanizerInstall.click()
+    await expect(humanizerDialog).toHaveCount(0, { timeout: 30_000 })
+    const expectedHumanizerPrompt = buildSkillDraftPrompt('humanizer', true, longDraft, 'en')
+    const expectedHeader = expectedHumanizerPrompt.split('\n\n', 1)[0]!
+    await expect.poll(async () => {
+      const text = (await humanizerComposer.innerText()).replace(/\r\n/gu, '\n').trim()
+      return text.startsWith(expectedHeader) && text.includes(longDraft)
+    }, { timeout: 30_000 }).toBe(true)
+    await humanizerPage.waitForTimeout(500)
+    expect(humanizerAnthropic).toEqual([])
+    expect(humanizerErrors).toEqual([])
+  } finally {
+    await humanizerContext.close()
+  }
+
+  const noJsContext = await browser.newContext({ javaScriptEnabled: false })
+  await noJsContext.route(/\/_skill\/tree(?:\?|$)/u, route =>
+    jsonFulfill(route, 404, { error: { type: 'not_found_error', message: 'Not found', code: 'not_found' } }))
+  const noJsPage = await noJsContext.newPage()
+  try {
+    await noJsPage.goto(`${BASE_URL}/skills/humanizer`, { waitUntil: 'domcontentloaded' })
+    const noJsMarker = 'NO_JS_DRAFT_MARKER_777'
+    await noJsPage.locator('#humanizer-draft').click()
+    await noJsPage.keyboard.type(noJsMarker)
+    await noJsPage.getByRole('button', { name: 'Humanize Locally in Browser →' }).click()
+    await expect.poll(() => new URL(noJsPage.url()).pathname).toBe('/app')
+    await expect.poll(() => new URL(noJsPage.url()).searchParams.get('skill'))
+      .toBe('blader/humanizer/main/skills/humanizer')
+    const noJsUrl = noJsPage.url()
+    expect(noJsUrl).not.toContain(noJsMarker)
+    expect(new URL(noJsUrl).searchParams.has('draft')).toBe(false)
+  } finally {
+    await noJsContext.close()
   }
 })
 

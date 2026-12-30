@@ -7,7 +7,7 @@
 import { parse as parseYaml } from 'yaml'
 import type { PageToWorkerFrame } from '../shared/protocol.ts'
 import type { EarlyAccessInterest, EarlyAccessLocale } from '../shared/early-access.ts'
-import { buildSkillCollectionStarterPrompt, buildSkillStarterPrompt } from '../shared/mcp-launch.ts'
+import { buildSkillCollectionStarterPrompt, buildSkillDraftPrompt, buildSkillStarterPrompt } from '../shared/mcp-launch.ts'
 import {
   GITHUB_OWNER_PATTERN,
   GITHUB_REF_PATTERN,
@@ -1621,6 +1621,7 @@ export interface SkillRunnerControllerOptions {
   readonly env: SkillRunnerEnvironment
   readonly fetch?: typeof fetch
   readonly timeoutMs?: number
+  readonly initialDraft?: string
 }
 
 interface PendingWorkerRequest {
@@ -1674,6 +1675,7 @@ export class SkillRunnerController {
   private collectionInstallProgress: { current: number; total: number; name: string } | undefined
   private loadController: AbortController | undefined
   private collectionAbort: AbortController | undefined
+  private pendingDraft: string | undefined
   private loadSeq = 0
   private pendingLaunch = true
   private workerReady = false
@@ -1689,6 +1691,7 @@ export class SkillRunnerController {
     this.env = options.env
     this.fetchImpl = options.fetch ?? options.env.fetch
     this.timeoutMs = options.timeoutMs
+    this.pendingDraft = options.initialDraft
   }
 
   /** Whether the launch card is still covering the workspace (suppresses WelcomeModal). */
@@ -1806,6 +1809,7 @@ export class SkillRunnerController {
     this.openerUnsubscribe?.()
     this.openerUnsubscribe = undefined
     this.env.onPendingChange?.(false)
+    this.pendingDraft = undefined
   }
 
   private cancel(): void {
@@ -2525,7 +2529,11 @@ export class SkillRunnerController {
     if (data.ok === true) {
       const bundle = state.bundle
       if (bundle === undefined) return true
-      const prompt = buildSkillStarterPrompt(bundle.name, bundle.userInvocable, this.env.getLocale())
+      const draft = this.pendingDraft
+      this.pendingDraft = undefined
+      const prompt = draft !== undefined
+        ? buildSkillDraftPrompt(bundle.name, bundle.userInvocable, draft, this.env.getLocale())
+        : buildSkillStarterPrompt(bundle.name, bundle.userInvocable, this.env.getLocale())
       this.postPending(true)
       this.openSessionPrompt(prompt)
       return true

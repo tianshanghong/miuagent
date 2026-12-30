@@ -1323,6 +1323,8 @@ describe('packed miuAgent brand assets', () => {
       expect(html).toContain('/fonts/Newsreader-OFL.txt')
       expect(html).toContain('/fonts/Inter-OFL.txt')
       expect(html).toContain('<link rel="stylesheet" href="/landing.css" />')
+      expect(html).toContain('<a href="/skills/pstack" title="Run Cursor pstack Skills Online in Browser">Cursor pstack Skills</a>')
+      expect(html).toContain('<a href="/skills/humanizer" title="Run Blader Humanizer Skill Online in Browser">Blader Humanizer (Humanizer Skill)</a>')
       expect(html).not.toContain('@font-face')
       for (const text of page.extra) expect(html).toContain(text)
       const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/iu.exec(html)?.[1]?.replace(/<[^>]*>/gu, ' ').trim() ?? ''
@@ -1376,6 +1378,158 @@ describe('packed miuAgent brand assets', () => {
     expect(previewPng.readUInt32BE(20)).toBe(800)
     expect(previewPng.byteLength).toBeLessThanOrEqual(350_000)
 
+    const skillPages = [
+      {
+        path: 'skills/pstack/index.html',
+        url: 'https://miuagent.com/skills/pstack',
+        title: 'Run pstack Skills Online — Try Cursor pstack | miuAgent',
+        description: "Try Lauren Tan's open-source Cursor pstack skills online in your browser with zero install. Run unslop, reframe, sharpen, and technical-writing locally via dsh.",
+        category: 'DeveloperApplication',
+        isBasedOn: 'https://github.com/cursor/plugins/tree/main/pstack',
+        breadcrumb: 'pstack Skills',
+        executableScript: false,
+      },
+      {
+        path: 'skills/humanizer/index.html',
+        url: 'https://miuagent.com/skills/humanizer',
+        title: 'Run Blader Humanizer Online — Humanizer Skill | miuAgent',
+        description: 'Run the official MIT-licensed blader/humanizer skill online in your browser. Zero install, no CLI or login—paste AI prose and strip AI writing tells locally.',
+        category: 'BrowserApplication',
+        isBasedOn: 'https://github.com/blader/humanizer',
+        breadcrumb: 'Blader Humanizer',
+        executableScript: true,
+      },
+    ] as const
+    for (const page of skillPages) {
+      const html = readFileSync(resolve(process.cwd(), 'public', page.path), 'utf8')
+      expect(html).toContain('<html lang="en">')
+      expect(html).toContain(`<title>${page.title}</title>`)
+      expect(html).toContain(`<meta name="description" content="${page.description}" />`)
+      expect(html).toContain(`<link rel="canonical" href="${page.url}" />`)
+      expect(html).toContain(`<link rel="alternate" hreflang="en" href="${page.url}" />`)
+      expect(html).toContain(`<link rel="alternate" hreflang="x-default" href="${page.url}" />`)
+      expect(html).not.toContain('hreflang="zh-Hans"')
+      expect(html).toContain(`property="og:url" content="${page.url}"`)
+      expect(html).toContain(`name="twitter:title" content="${page.title}"`)
+      expect(html).toContain('property="og:image" content="https://miuagent.com/og-card.png"')
+      expect(html).toContain('<link rel="icon" href="/favicon.ico" sizes="48x48" />')
+      expect(html).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg" />')
+      expect(html).toContain('<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />')
+      expect(html).toContain('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />')
+      expect(html).toContain('<link rel="stylesheet" href="/landing.css" />')
+      expect(html).not.toContain('?gh=')
+      expect(html).not.toContain('?draft=')
+      expect(html).not.toContain('name="draft"')
+      expect(html).not.toContain('from=')
+      expect(html).not.toMatch(/\bV2\.\d/u)
+      expect(html).not.toMatch(/\bdogfood\b/iu)
+      const scriptBlocks = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/giu)]
+      const jsonLdScripts = scriptBlocks.filter(match => (match[1] ?? '').trim() === 'type="application/ld+json"')
+      const executableScripts = scriptBlocks.filter(match => (match[1] ?? '').trim() !== 'type="application/ld+json"')
+      if (page.executableScript) {
+        expect(executableScripts).toHaveLength(1)
+        expect((executableScripts[0]![1] ?? '').trim()).toBe('src="/skills/humanizer/draft-bridge.js" defer')
+        expect((executableScripts[0]![2] ?? '').trim()).toBe('')
+      } else {
+        expect(executableScripts).toHaveLength(0)
+      }
+      for (const match of scriptBlocks) {
+        expect(match[1] ?? '', page.path).not.toMatch(/\bon[a-z]+\s*=/iu)
+      }
+      expect(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, ''), page.path).not.toMatch(/<script/iu)
+      expect(jsonLdScripts).toHaveLength(1)
+      const parsed = JSON.parse(jsonLdScripts[0]![2] ?? '') as { '@context'?: unknown; '@graph'?: Array<Record<string, unknown>> }
+      expect(parsed['@context']).toBe('https://schema.org')
+      expect(Array.isArray(parsed['@graph'])).toBe(true)
+      const nodes = parsed['@graph'] as Array<Record<string, unknown>>
+      const app = nodes.find(node => node['@type'] === 'SoftwareApplication')
+      expect(app).toMatchObject({
+        '@id': `${page.url}#app`,
+        applicationCategory: page.category,
+        license: 'https://opensource.org/licenses/MIT',
+        isBasedOn: page.isBasedOn,
+        publisher: { '@id': 'https://miuagent.com/#organization' },
+        offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+      })
+      const breadcrumb = nodes.find(node => node['@type'] === 'BreadcrumbList')
+      expect(breadcrumb).toMatchObject({
+        itemListElement: [
+          { position: 1, name: 'miuAgent', item: 'https://miuagent.com/' },
+          { position: 2, name: page.breadcrumb, item: page.url },
+        ],
+      })
+    }
+
+    const pstackHtml = readFileSync(resolve(process.cwd(), 'public', 'skills', 'pstack', 'index.html'), 'utf8')
+    expect(pstackHtml).toContain('<h1 id="hero-title">Run pstack Skills Online Without Cursor or CLI Setup</h1>')
+    for (const href of [
+      '/app?skill=cursor/plugins/main/pstack/skills/unslop',
+      '/app?skill=cursor/plugins/main/pstack/skills/reframe',
+      '/app?skill=cursor/plugins/main/pstack/skills/sharpen',
+      '/app?skill=cursor/plugins/main/pstack/skills/technical-writing',
+    ]) expect(pstackHtml).toContain(`href="${href}"`)
+    expect(pstackHtml).toContain('disable-model-invocation: true')
+    expect(pstackHtml).toContain('Cursor Plugin (/add-plugin pstack)')
+    expect(pstackHtml).toContain('npx skills add backnotprop/pstack')
+    expect(pstackHtml).toContain('src="/skills/pstack/sharpen-demo.webp"')
+    expect(pstackHtml).toContain('Act as a senior PostgreSQL + Node.js performance engineer.')
+    expect(pstackHtml).toContain('## Rewritten prompt')
+    expect(pstackHtml).toContain('https://github.com/cursor/plugins/blob/main/pstack/LICENSE')
+    expect(pstackHtml).toContain('v0.15.51')
+    expect(pstackHtml).toContain('Copyright (c) 2026 Lauren Tan')
+    expect(pstackHtml).toContain('https://github.com/backnotprop/pstack')
+    expect(pstackHtml).toContain('/poteto-mode')
+    expect(pstackHtml).toContain('/arena')
+    expect(pstackHtml).toContain('/swarm')
+    expect(pstackHtml).toContain('/setup-pstack')
+
+    const humanizerHtml = readFileSync(resolve(process.cwd(), 'public', 'skills', 'humanizer', 'index.html'), 'utf8')
+    expect(humanizerHtml).toContain('data-skill-draft-form="blader/humanizer/main/skills/humanizer"')
+    expect(humanizerHtml).toContain('<input type="hidden" name="skill" value="blader/humanizer/main/skills/humanizer" />')
+    const textareaTag = /<textarea\b[^>]*>/iu.exec(humanizerHtml)?.[0] ?? ''
+    expect(textareaTag).toContain('id="humanizer-draft"')
+    expect(textareaTag).toContain('rows="5"')
+    expect(textareaTag).not.toContain('name=')
+    expect(textareaTag).not.toContain('maxlength')
+    expect(humanizerHtml).toContain('<script src="/skills/humanizer/draft-bridge.js" defer></script>')
+    expect(humanizerHtml).toContain('/app?skill=blader/humanizer/main')
+    expect(humanizerHtml).toContain('11 files')
+    expect(humanizerHtml).toContain('src="/skills/humanizer/humanizer-demo.webp"')
+    expect(humanizerHtml).toContain('miuAgent (Browser-Local Official Skill)')
+    expect(humanizerHtml).toContain('npx skills add / Claude Code CLI')
+    expect(humanizerHtml).toContain('Unofficial Regex Checkers')
+    expect(humanizerHtml).toContain('zero double-charges in 72 hours of replay.')
+    expect(humanizerHtml).toContain('March 14')
+    expect(humanizerHtml).toContain('420ms')
+    expect(humanizerHtml).toContain('115ms')
+    expect(humanizerHtml).toContain('1.8%')
+    for (const rule of ['§1', '§2', '§6', '§8', '§12/13/18', '§15']) {
+      expect(humanizerHtml).toContain(rule)
+    }
+    expect(humanizerHtml).toContain('v5.0.2')
+    expect(humanizerHtml).toContain('Copyright (c) 2025 Siqi Chen')
+    expect(humanizerHtml).toContain('https://github.com/blader/humanizer')
+    expect(humanizerHtml).toContain('https://github.com/blader/humanizer/blob/main/LICENSE')
+    expect(humanizerHtml).toContain('href="/skills/pstack"')
+    const draftBridge = readFileSync(resolve(process.cwd(), 'public', 'skills', 'humanizer', 'draft-bridge.js'), 'utf8')
+    expect(draftBridge).toContain('miuagent:pending-skill-draft')
+    expect(draftBridge).toContain('300_000')
+    expect(draftBridge).not.toContain('preventDefault')
+
+    for (const [file, expectedBytes] of [
+      ['skills/pstack/sharpen-demo.webp', 81_812],
+      ['skills/humanizer/humanizer-demo.webp', 66_220],
+    ] as const) {
+      const webp = readFileSync(resolve(process.cwd(), 'public', file))
+      expect(webp.subarray(0, 4).toString('latin1'), file).toBe('RIFF')
+      expect(webp.subarray(8, 12).toString('latin1'), file).toBe('WEBP')
+      expect(webp.subarray(12, 16).toString('latin1'), file).toBe('VP8 ')
+      expect(webp.byteLength, file).toBe(expectedBytes)
+      expect(webp.byteLength, file).toBeLessThan(150_000)
+      expect(webp.readUInt16LE(26), file).toBe(1280)
+      expect(webp.readUInt16LE(28), file).toBe(800)
+    }
+
     const indexHtml = readFileSync(resolve(process.cwd(), 'src', 'web', 'index.html'), 'utf8')
     expect(indexHtml).toContain('<div id="root"></div>')
     expect(indexHtml).not.toContain('<main')
@@ -1396,12 +1550,15 @@ describe('packed miuAgent brand assets', () => {
     const sitemap = readFileSync(resolve(process.cwd(), 'public', 'sitemap.xml'), 'utf8')
     expect(sitemap).toContain('<loc>https://miuagent.com/</loc>')
     expect(sitemap).toContain('<loc>https://miuagent.com/zh</loc>')
+    expect(sitemap).toContain('<loc>https://miuagent.com/skills/pstack</loc>')
+    expect(sitemap).toContain('<loc>https://miuagent.com/skills/humanizer</loc>')
+    expect(sitemap.match(/<loc>/g)).toHaveLength(4)
     expect(sitemap).not.toContain('/about')
     expect(sitemap).not.toContain('/app')
     expect(sitemap).not.toContain('<lastmod')
-    expect(sitemap.match(/hreflang="en"/g)).toHaveLength(2)
+    expect(sitemap.match(/hreflang="en"/g)).toHaveLength(4)
     expect(sitemap.match(/hreflang="zh-Hans"/g)).toHaveLength(2)
-    expect(sitemap.match(/hreflang="x-default"/g)).toHaveLength(2)
+    expect(sitemap.match(/hreflang="x-default"/g)).toHaveLength(4)
     const indexNowKey = '7c4e9a2b8f1d4063a5c2e8b0d3f7194a'
     const indexNowPath = resolve(process.cwd(), 'public', `${indexNowKey}.txt`)
     expect(existsSync(indexNowPath)).toBe(true)
@@ -1416,6 +1573,9 @@ describe('packed miuAgent brand assets', () => {
     expect(llms).toMatch(/\[[^\]]+\]\(https:\/\//u)
     expect(llms).toContain('/app?skill=')
     expect(llms).not.toContain('/app?gh=')
+    expect(llms).toContain('https://miuagent.com/skills/pstack')
+    expect(llms).toContain('https://miuagent.com/skills/humanizer')
+    expect(llms).toContain('## Popular Community Skills')
     expect(llms.split('\n').filter(line => line.trim() !== '').length).toBeLessThanOrEqual(20)
 
     for (const file of ['public/index.html', 'public/zh/index.html', 'public/llms.txt']) {

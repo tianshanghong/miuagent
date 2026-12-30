@@ -6,7 +6,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { HTML_CSP, WORKER_CSP } from '../src/gateway/app.ts'
 import { buildEarlyAccessUrl, buildFeedbackUrl, EARLY_ACCESS_FORM_BASE_URLS, FEEDBACK_FORM_BASE_URLS, isSafeFeedbackUrl } from '../src/shared/early-access.ts'
-import { buildSkillCollectionStarterPrompt, buildSkillStarterPrompt } from '../src/shared/mcp-launch.ts'
+import {
+  buildSkillCollectionStarterPrompt, buildSkillDraftPrompt, buildSkillStarterPrompt,
+  PENDING_SKILL_DRAFT_KEY, PENDING_SKILL_DRAFT_TTL_MS, consumePendingSkillDraft,
+} from '../src/shared/mcp-launch.ts'
 import {
   GITHUB_OWNER_PATTERN, GITHUB_REF_PATTERN, GITHUB_REPO_PATTERN,
   SKILL_BINARY_EXTS, SKILL_COLLECTION_DEFAULT_SELECT_MAX, SKILL_COLLECTION_MAX_ROOT_DEPTH,
@@ -1384,6 +1387,121 @@ describe('SkillRunnerController', () => {
     })
     harness.registerOpener()
     expect((findOneByLaunch(harness.doc.body, 'install') as unknown as FakeElement).disabled).toBe(false)
+  })
+})
+
+describe('skill draft bridge helpers and controller prefills', () => {
+  const skill = 'blader/humanizer/main/skills/humanizer'
+
+  function storageWith(raw: string | null) {
+    const map = new Map<string, string>()
+    if (raw !== null) map.set(PENDING_SKILL_DRAFT_KEY, raw)
+    return {
+      map,
+      getItem: vi.fn((key: string): string | null => map.get(key) ?? null),
+      removeItem: vi.fn((key: string): void => { map.delete(key) }),
+    }
+  }
+
+  it('consumes one-shot drafts with TTL, skill matching, fail-closed parsing, and full-length preservation', () => {
+    expect(PENDING_SKILL_DRAFT_KEY).toBe('miuagent:pending-skill-draft')
+    expect(PENDING_SKILL_DRAFT_TTL_MS).toBe(300_000)
+    const now = 1_000_000
+    const valid = storageWith(JSON.stringify({
+      text: '  Keep 420ms, 115ms, and "zero double-charges in 72 hours of replay."  ',
+      skill,
+      expiresAt: now + PENDING_SKILL_DRAFT_TTL_MS,
+    }))
+    expect(consumePendingSkillDraft(valid, skill, now))
+      .toBe('Keep 420ms, 115ms, and "zero double-charges in 72 hours of replay."')
+    expect(valid.removeItem).toHaveBeenCalledTimes(1)
+    expect(valid.removeItem).toHaveBeenCalledWith(PENDING_SKILL_DRAFT_KEY)
+    expect(valid.map.has(PENDING_SKILL_DRAFT_KEY)).toBe(false)
+    expect(consumePendingSkillDraft(valid, skill, now)).toBeUndefined()
+
+    const expired = storageWith(JSON.stringify({ text: 'old', skill, expiresAt: now - 1 }))
+    expect(consumePendingSkillDraft(expired, skill, now)).toBeUndefined()
+    expect(expired.map.has(PENDING_SKILL_DRAFT_KEY)).toBe(false)
+    const boundary = storageWith(JSON.stringify({ text: 'edge', skill, expiresAt: now }))
+    expect(consumePendingSkillDraft(boundary, skill, now)).toBe('edge')
+
+    const malformed = storageWith('{not valid json')
+    expect(consumePendingSkillDraft(malformed, skill, now)).toBeUndefined()
+    expect(malformed.map.has(PENDING_SKILL_DRAFT_KEY)).toBe(false)
+    const mismatch = storageWith(JSON.stringify({ text: 'draft', skill: 'other/skill', expiresAt: now + 10 }))
+    expect(consumePendingSkillDraft(mismatch, skill, now)).toBeUndefined()
+    expect(mismatch.map.has(PENDING_SKILL_DRAFT_KEY)).toBe(false)
+    const blankText = storageWith(JSON.stringify({ text: '   ', skill, expiresAt: now + 10 }))
+    expect(consumePendingSkillDraft(blankText, skill, now)).toBeUndefined()
+    const blankExpected = storageWith(JSON.stringify({ text: 'draft', skill, expiresAt: now + 10 }))
+    expect(consumePendingSkillDraft(blankExpected, '   ', now)).toBeUndefined()
+    expect(blankExpected.map.has(PENDING_SKILL_DRAFT_KEY)).toBe(false)
+    expect(consumePendingSkillDraft(undefined, skill, now)).toBeUndefined()
+
+    const longText = `START-${'长文与事实 420ms '.repeat(250)}-END`
+    expect(longText.length).toBeGreaterThan(2_000)
+    const longStorage = storageWith(JSON.stringify({ text: longText, skill, expiresAt: now + 10 }))
+    expect(consumePendingSkillDraft(longStorage, skill, now)).toBe(longText)
+    expect(consumePendingSkillDraft(longStorage, skill, now)).toBeUndefined()
+
+    const throwingStorage = {
+      getItem: vi.fn(() => { throw new Error('blocked') }),
+      removeItem: vi.fn(() => { throw new Error('blocked') }),
+    }
+    expect(consumePendingSkillDraft(throwingStorage, skill, now)).toBeUndefined()
+    expect(throwingStorage.removeItem).toHaveBeenCalledWith(PENDING_SKILL_DRAFT_KEY)
+  })
+
+  it('builds localized draft prompts with sanitized skill names and does not truncate long text', () => {
+    const longDraft = `Draft start ${'fact 420ms '.repeat(240)} Draft end`
+    expect(longDraft.length).toBeGreaterThan(2_000)
+    expect(buildSkillDraftPrompt('Invoice-Demo', true, longDraft, 'en'))
+      .toBe(`/invoice-demo Please apply the invoice-demo skill to the following text (keep all facts intact):\n\n${longDraft}`)
+    expect(buildSkillDraftPrompt('Invoice-Demo', false, 'Short text', 'en'))
+      .toBe('Please use the invoice-demo skill on the following text (keep all facts intact):\n\nShort text')
+    expect(buildSkillDraftPrompt('../', true, 'Short text', 'zh'))
+      .toBe('/skill 请使用 skill Skill 处理以下文本（完整保留所有事实、引语与数字）：\n\nShort text')
+    expect(buildSkillDraftPrompt('Invoice-Demo', false, 'Short text', 'zh'))
+      .toBe('请使用 invoice-demo Skill 处理以下文本（完整保留所有事实、引语与数字）：\n\nShort text')
+  })
+
+  it('prefills the installed skill prompt with initialDraft and discards it when the card is cancelled', async () => {
+    const draft = 'Keep 420ms->115ms, 1.8%, and "zero double-charges in 72 hours of replay."'
+    const harness = createControllerHarness()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills/invoice-demo',
+      env: harness.env,
+      fetch: mockFetch(demoFetchHandler()).fetch,
+      initialDraft: draft,
+    })
+    controller.mount()
+    await flush()
+    controller.markWorkerReady()
+    const exists = harness.frames.find(frame => frame.t === 'dsh-web:skill-exists')!
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-exists-result', reqId: exists.reqId, exists: false, existingFiles: [],
+    })
+    harness.registerOpener()
+    ;(findOneByLaunch(harness.doc.body, 'install') as unknown as FakeElement).click()
+    const install = harness.frames.find(frame => frame.t === 'dsh-web:skill-install')!
+    controller.handleWorkerFrame({ t: 'dsh-web:skill-install-result', reqId: install.reqId, ok: true })
+    expect(harness.opened).toEqual([buildSkillDraftPrompt('invoice-demo', true, draft, 'en')])
+    expect(harness.opened[0]).toContain(draft)
+
+    const cancelHarness = createControllerHarness()
+    const cancelController = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills/invoice-demo',
+      env: cancelHarness.env,
+      fetch: mockFetch(demoFetchHandler()).fetch,
+      initialDraft: draft,
+    })
+    cancelController.mount()
+    await flush()
+    expect((cancelController as unknown as { pendingDraft?: string }).pendingDraft).toBe(draft)
+    findOneByLaunch(cancelHarness.doc.body, 'cancel').click()
+    expect(cancelController.hasPendingLaunch()).toBe(false)
+    expect(cancelHarness.opened).toEqual([])
+    expect((cancelController as unknown as { pendingDraft?: string }).pendingDraft).toBeUndefined()
   })
 })
 

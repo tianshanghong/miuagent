@@ -191,6 +191,12 @@ th:nth-child(2), td:nth-child(2) { background: color-mix(in srgb, var(--primary-
   border: 1px solid var(--border); background: var(--elevated); color: var(--text); font: inherit; font-size: 14px;
 }
 .skill-form input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.skill-form textarea {
+  width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--elevated); color: var(--text); font: inherit; font-size: 14px; line-height: 1.55;
+  resize: vertical; margin-bottom: 12px;
+}
+.skill-form textarea:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .skill-form button { border: 1px solid transparent; cursor: pointer; }
 .skill-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .skill-card { display: flex; flex-direction: column; gap: 10px; }
@@ -199,6 +205,31 @@ th:nth-child(2), td:nth-child(2) { background: color-mix(in srgb, var(--primary-
 .badge-template { margin-top: 16px; font-size: 13px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .badge-template img { vertical-align: middle; }
 .badge-template code { white-space: normal; word-break: break-word; }
+.breadcrumb {
+  max-width: 1120px; margin: 0 auto; padding: 14px 24px 0; display: flex; flex-wrap: wrap; gap: 8px;
+  font-size: 12px; color: var(--text-muted);
+}
+.breadcrumb a { color: var(--text-secondary); text-decoration: none; }
+.breadcrumb a:hover { color: var(--text); }
+.example-panel {
+  padding: 18px; border: 1px solid var(--border); border-radius: 14px; background: var(--elevated);
+  box-shadow: 0 8px 24px rgba(28, 25, 23, 0.03);
+}
+.example-panel img { display: block; width: 100%; height: auto; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px; }
+.example-panel h3 { font-size: 16px; line-height: 1.35; margin: 14px 0 6px; }
+.example-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.example-output {
+  margin: 0 0 12px; padding: 14px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); color: var(--text); font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+  font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+}
+.example-panel blockquote {
+  margin: 0 0 14px; padding: 12px 14px; border-left: 3px solid var(--primary);
+  background: var(--surface); border-radius: 0 10px 10px 0; color: var(--text);
+}
+.example-details { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--sidebar); }
+.example-details summary { cursor: pointer; font-weight: 600; color: var(--text); }
+.example-details .example-output { margin-top: 12px; background: var(--elevated); }
 
 footer { border-top: 1px solid var(--border); margin-top: 18px; }
 .footer-inner {
@@ -220,6 +251,8 @@ footer { border-top: 1px solid var(--border); margin-top: 18px; }
   .grid { grid-template-columns: 1fr; }
   .skill-cards { grid-template-columns: 1fr; }
   .extension-box { padding: 18px; }
+  .breadcrumb { padding-left: 16px; padding-right: 16px; }
+  .example-grid { grid-template-columns: 1fr; }
   .footer-inner { padding: 22px 16px 30px; }
 }
 

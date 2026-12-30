@@ -45,6 +45,10 @@ if (existsSync(publicDir)) {
   registerRoute('/zh/', redirectTo('/zh'))
   registerRoute('/app', serveHtmlFile('app/index.html'))
   registerRoute('/app/', serveHtmlFile('app/index.html'))
+  registerRoute('/skills/pstack', serveHtmlFile('skills/pstack/index.html'))
+  registerRoute('/skills/pstack/', redirectTo('/skills/pstack'))
+  registerRoute('/skills/humanizer', serveHtmlFile('skills/humanizer/index.html'))
+  registerRoute('/skills/humanizer/', redirectTo('/skills/humanizer'))
   const root = relative(process.cwd(), publicDir) || '.'
   app.get('*', serveStatic({ root, index: 'index.html' }))
   app.on('HEAD', '*', serveStatic({ root, index: 'index.html' }))
