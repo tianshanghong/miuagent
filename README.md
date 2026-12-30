@@ -2,14 +2,14 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-miuAgent is a **zero-install**, **browser-local** workspace that runs the full DeepSeek Harness (`dsh`) agent runtime **online** inside a dedicated Web Worker. No account, no Node.js install, and no remote workspace server are required. Start immediately with the built-in daily free allowance, then switch to your own DeepSeek API key (BYOK) whenever you need more capacity.
+[miuAgent](https://miuagent.com/) is a **zero-install**, **browser-local** workspace that runs the full DeepSeek Harness (`dsh`) agent runtime **online** inside a dedicated Web Worker. No account, no Node.js install, and no remote workspace server are required. Start immediately with the built-in daily free allowance, then switch to your own DeepSeek API key (BYOK) whenever you need more capacity.
 
 https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 
-- **Live Workspace:** [Launch DeepSeek Harness Online (`miuagent.com/app`) →](https://miuagent.com/app)
+- **Overview & Guide:** [miuAgent — Run DeepSeek Harness Online](https://miuagent.com/) · [DeepSeek Harness 网页版（中文）](https://miuagent.com/zh)
+- **Direct Workspace:** [Launch DeepSeek Harness Online (`miuagent.com/app`) →](https://miuagent.com/app)
 - **Run a GitHub Skill:** [How GitHub Skills work](#run-any-github-skill-in-one-click) · [Try invoice-pdf-extractor →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **26s Live Demo (YouTube mirror):** [Watch on YouTube (`youtu.be/i_ubWpl35JY`) →](https://youtu.be/i_ubWpl35JY)
-- **Overview:** [miuAgent — Run DeepSeek Harness Online](https://miuagent.com/) · [DeepSeek Harness 网页版（中文）](https://miuagent.com/zh)
 - **Companion Extension:** [Install from Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [Manual .zip](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip)
 - **Source & License:** [GitHub (`tianshanghong/miuagent`)](https://github.com/tianshanghong/miuagent) · MIT
 

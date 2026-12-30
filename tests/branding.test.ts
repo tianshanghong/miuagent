@@ -1223,9 +1223,50 @@ describe('packed miuAgent brand assets', () => {
         ],
       },
     ] as const
+    const jsonLdOrganizations = new Map<string, Record<string, unknown>>()
     for (const page of landingPages) {
       const html = readFileSync(resolve(process.cwd(), 'public', page.path), 'utf8')
-      expect(html, page.path).not.toMatch(/<script/iu)
+      const scriptBlocks = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/giu)]
+      expect(scriptBlocks.length, page.path).toBeGreaterThan(0)
+      for (const match of scriptBlocks) {
+        const attrs = match[1] ?? ''
+        expect(attrs.trim(), page.path).toBe('type="application/ld+json"')
+        expect(attrs, page.path).not.toMatch(/\bsrc\s*=/iu)
+        expect(attrs, page.path).not.toMatch(/\bon[a-z]+\s*=/iu)
+      }
+      expect(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, ''), page.path).not.toMatch(/<script/iu)
+      const nodes: Array<Record<string, unknown>> = []
+      for (const match of scriptBlocks) {
+        const parsed = JSON.parse(match[2] ?? '') as { '@context'?: unknown; '@graph'?: unknown }
+        expect(parsed['@context'], page.path).toBe('https://schema.org')
+        expect(Array.isArray(parsed['@graph']), page.path).toBe(true)
+        for (const node of parsed['@graph'] as Array<Record<string, unknown>>) nodes.push(node)
+      }
+      const websites = nodes.filter(node => node['@type'] === 'WebSite')
+      if (page.path === 'index.html') {
+        expect(websites, page.path).toHaveLength(1)
+        expect(websites[0], page.path).toMatchObject({ name: 'miuAgent', url: 'https://miuagent.com/' })
+      } else {
+        expect(websites, page.path).toHaveLength(0)
+      }
+      const organizations = nodes.filter(node => node['@type'] === 'Organization')
+      expect(organizations, page.path).toHaveLength(1)
+      const organization = organizations[0]!
+      expect(organization).toMatchObject({
+        '@id': 'https://miuagent.com/#organization',
+        name: 'miuAgent',
+        url: 'https://miuagent.com/',
+        logo: 'https://miuagent.com/icon-192.png',
+      })
+      expect(organization['sameAs'], page.path).toEqual([
+        'https://github.com/tianshanghong/miuagent',
+        'https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea',
+        'https://www.youtube.com/@wwangtech',
+      ])
+      const applications = nodes.filter(node => node['@type'] === 'SoftwareApplication')
+      expect(applications, page.path).toHaveLength(1)
+      expect(applications[0], page.path).toMatchObject({ applicationCategory: 'DeveloperApplication' })
+      jsonLdOrganizations.set(page.path, organization)
       expect(html).toContain(`<html lang="${page.lang}">`)
       const comparisonIndex = html.indexOf('id="comparison"')
       const skillsIndex = html.indexOf('id="skills"')
@@ -1248,6 +1289,10 @@ describe('packed miuAgent brand assets', () => {
         previousAnchorIndex = anchorIndex
       }
       expect(html).toContain(`<link rel="canonical" href="${page.canonical}" />`)
+      expect(html).toContain('<link rel="icon" href="/favicon.ico" sizes="48x48" />')
+      expect(html).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg" />')
+      expect(html).toContain('<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />')
+      expect(html).toContain('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />')
       expect(html).toContain('<link rel="alternate" hreflang="en" href="https://miuagent.com/" />')
       expect(html).toContain('<link rel="alternate" hreflang="zh-Hans" href="https://miuagent.com/zh" />')
       expect(html).toContain('<link rel="alternate" hreflang="x-default" href="https://miuagent.com/" />')
@@ -1300,6 +1345,31 @@ describe('packed miuAgent brand assets', () => {
       const downloadAnchor = /<a\b[^>]*href="\/downloads\/miuagent-companion-v0\.1\.1\.zip"[^>]*>/iu.exec(html)?.[0] ?? ''
       expect(downloadAnchor).toMatch(/\bdownload\b/iu)
     }
+    const enOrganization = jsonLdOrganizations.get('index.html')
+    const zhOrganization = jsonLdOrganizations.get('zh/index.html')
+    expect(enOrganization).toBeDefined()
+    expect(zhOrganization).toEqual(enOrganization)
+    expect(JSON.stringify(zhOrganization)).toBe(JSON.stringify(enOrganization))
+
+    const ico = readFileSync(resolve(process.cwd(), 'public', 'favicon.ico'))
+    expect([...ico.subarray(0, 4)]).toEqual([0x00, 0x00, 0x01, 0x00])
+    expect(ico.readUInt16LE(4)).toBe(3)
+    const icoSizes: number[] = []
+    for (let index = 0; index < 3; index += 1) {
+      const offset = 6 + index * 16
+      const width = ico[offset] === 0 ? 256 : ico[offset]!
+      const height = ico[offset + 1] === 0 ? 256 : ico[offset + 1]!
+      expect(width).toBe(height)
+      icoSizes.push(width)
+    }
+    expect(icoSizes.sort((a, b) => a - b)).toEqual([16, 32, 48])
+    for (const [file, size] of [['icon-192.png', 192], ['apple-touch-icon.png', 180]] as const) {
+      const png = readFileSync(resolve(process.cwd(), 'public', file))
+      expect([...png.subarray(0, 8)], file).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+      expect(png.readUInt32BE(16), file).toBe(size)
+      expect(png.readUInt32BE(20), file).toBe(size)
+    }
+
     const previewPng = readFileSync(resolve(process.cwd(), 'public', 'workspace-preview.png'))
     expect([...previewPng.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     expect(previewPng.readUInt32BE(16)).toBe(1280)
@@ -1372,6 +1442,18 @@ describe('packed miuAgent brand assets', () => {
     }
     const readmeEn = readFileSync(resolve(process.cwd(), 'README.md'), 'utf8')
     const readmeZh = readFileSync(resolve(process.cwd(), 'README.zh-CN.md'), 'utf8')
+    for (const [readme, label, homeLink] of [
+      [readmeEn, 'README.md', '[miuAgent](https://miuagent.com/)'],
+      [readmeZh, 'README.zh-CN.md', '[miuAgent](https://miuagent.com/zh)'],
+    ] as const) {
+      const homeIndex = readme.indexOf(homeLink)
+      expect(homeIndex, label).toBeGreaterThanOrEqual(0)
+      expect(homeIndex, label).toBeLessThan(readme.indexOf('https://miuagent.com/app'))
+    }
+    expect(readmeEn).toContain('- **Overview & Guide:** [miuAgent — Run DeepSeek Harness Online](https://miuagent.com/)')
+    expect(readmeEn).toContain('- **Direct Workspace:** [Launch DeepSeek Harness Online (`miuagent.com/app`) →](https://miuagent.com/app)')
+    expect(readmeZh).toContain('- **产品主页：** [DeepSeek Harness 网页版主页](https://miuagent.com/zh) · [English Overview](https://miuagent.com/)')
+    expect(readmeZh).toContain('- **直接打开工作台：** [立即在线打开工作台（miuagent.com/app）→](https://miuagent.com/app)')
     expect(readmeEn).toContain('# miuAgent — Run DeepSeek Harness Online in Your Browser')
     expect(readmeEn).toMatch(/\bonline\b/iu)
     expect(readmeEn).toContain('zero-install')

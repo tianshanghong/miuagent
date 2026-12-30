@@ -299,6 +299,9 @@ export async function handleCloudflareRequest(
     if (url.pathname === '/about/zh' || url.pathname === '/about/zh/') {
       return Response.redirect(`${url.origin}/zh${url.search}`, 301)
     }
+    if (url.pathname === '/zh/') {
+      return Response.redirect(`${url.origin}/zh${url.search}`, 301)
+    }
   }
   if (isGatewayPath(url.pathname)) {
     return await createGatewayAppFor(env, ctx).fetch(request, env as unknown as Record<string, unknown>)

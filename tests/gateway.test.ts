@@ -1099,7 +1099,7 @@ describe('Cloudflare production entry, config and extension packaging', () => {
       },
       QUOTA_DO: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({ result: 0 }) }) },
     } as unknown as CfEnv
-    for (const path of ['/app', '/app/', '/zh', '/zh/']) {
+    for (const path of ['/app', '/app/', '/zh']) {
       for (const method of ['GET', 'HEAD']) {
         const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`, { method }), env)
         expect(response.status, `${method} ${path}`).toBe(200)
@@ -1115,9 +1115,19 @@ describe('Cloudflare production entry, config and extension packaging', () => {
       { url: 'https://miuagent.com/app/', method: 'HEAD' },
       { url: 'https://miuagent.com/zh/', method: 'GET' },
       { url: 'https://miuagent.com/zh/', method: 'HEAD' },
-      { url: 'https://miuagent.com/zh/', method: 'GET' },
-      { url: 'https://miuagent.com/zh/', method: 'HEAD' },
     ])
+    const seenBeforeRedirects = seen.length
+    for (const [method, path, location] of [
+      ['GET', '/zh/', 'https://miuagent.com/zh'],
+      ['HEAD', '/zh/', 'https://miuagent.com/zh'],
+      ['GET', '/zh/?utm_source=test', 'https://miuagent.com/zh?utm_source=test'],
+      ['HEAD', '/zh/?utm_source=test', 'https://miuagent.com/zh?utm_source=test'],
+    ] as const) {
+      const response = await handleCloudflareRequest(new Request(`https://miuagent.com${path}`, { method }), env)
+      expect(response.status, `${method} ${path}`).toBe(301)
+      expect(response.headers.get('location'), `${method} ${path}`).toBe(location)
+    }
+    expect(seen.slice(seenBeforeRedirects)).toEqual([])
   })
 
   it('routes OAuth callback pages through the gateway instead of the ASSETS binding', async () => {

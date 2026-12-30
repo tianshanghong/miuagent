@@ -981,7 +981,18 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
   const landingHtml = await landingResponse.text()
   expect(landingHtml).toContain('id="extension"')
   expect(landingHtml).toContain('Not affiliated with DeepSeek')
-  expect(landingHtml).not.toMatch(/<script/iu)
+  for (const [label, html] of [['en', landingHtml]] as const) {
+    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/giu)]
+    expect(scripts.length, label).toBeGreaterThan(0)
+    for (const match of scripts) {
+      const attrs = match[1] ?? ''
+      expect(attrs.trim(), label).toBe('type="application/ld+json"')
+      expect(attrs, label).not.toMatch(/\bsrc\s*=/iu)
+      expect(attrs, label).not.toMatch(/\bon[a-z]+\s*=/iu)
+      expect(() => JSON.parse(match[2] ?? ''), label).not.toThrow()
+    }
+    expect(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, ''), label).not.toMatch(/<script/iu)
+  }
   const landingZhResponse = await fetch(`${BASE_URL}/zh`)
   expect(landingZhResponse.status).toBe(200)
   expect(landingZhResponse.headers.get('content-type')).toContain('text/html')
@@ -989,7 +1000,18 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
   const landingZhHtml = await landingZhResponse.text()
   expect(landingZhHtml).toContain('id="extension"')
   expect(landingZhHtml).toContain('DeepSeek Harness 网页版：免安装，直接在浏览器本地运行')
-  expect(landingZhHtml).not.toMatch(/<script/iu)
+  {
+    const scripts = [...landingZhHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/giu)]
+    expect(scripts.length, 'zh').toBeGreaterThan(0)
+    for (const match of scripts) {
+      const attrs = match[1] ?? ''
+      expect(attrs.trim(), 'zh').toBe('type="application/ld+json"')
+      expect(attrs, 'zh').not.toMatch(/\bsrc\s*=/iu)
+      expect(attrs, 'zh').not.toMatch(/\bon[a-z]+\s*=/iu)
+      expect(() => JSON.parse(match[2] ?? ''), 'zh').not.toThrow()
+    }
+    expect(landingZhHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, ''), 'zh').not.toMatch(/<script/iu)
+  }
   const aboutRedirect = await fetch(`${BASE_URL}/about`, { redirect: 'manual' })
   expect(aboutRedirect.status).toBe(301)
   expect(new URL(aboutRedirect.headers.get('location') as string).pathname).toBe('/')
@@ -1005,6 +1027,12 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
   expect(legacyZhUtmLocation.pathname).toBe('/zh')
   expect(legacyZhUtmLocation.searchParams.get('utm_source')).toBe('v2ex')
   expect(legacyZhUtmLocation.searchParams.has('lang')).toBe(false)
+  const zhSlashRedirect = await fetch(`${BASE_URL}/zh/`, { redirect: 'manual' })
+  expect(zhSlashRedirect.status).toBe(301)
+  expect(zhSlashRedirect.headers.get('location')).toBe(`${BASE_URL}/zh`)
+  const zhSlashUtmRedirect = await fetch(`${BASE_URL}/zh/?utm_source=test`, { redirect: 'manual' })
+  expect(zhSlashUtmRedirect.status).toBe(301)
+  expect(zhSlashUtmRedirect.headers.get('location')).toBe(`${BASE_URL}/zh?utm_source=test`)
   const appShellResponse = await fetch(`${BASE_URL}/app`)
   expect(appShellResponse.status).toBe(200)
   const appShellHtml = await appShellResponse.text()
@@ -1021,6 +1049,9 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
     ['/llms.txt', 'text/plain'],
     ['/og-card.png', 'image/png'],
     ['/workspace-preview.png', 'image/png'],
+    ['/favicon.ico', 'image/'],
+    ['/icon-192.png', 'image/png'],
+    ['/apple-touch-icon.png', 'image/png'],
     ['/downloads/miuagent-companion-v0.1.1.zip', 'zip'],
   ] as const) {
     const res = await fetch(`${BASE_URL}${assetPath}`)

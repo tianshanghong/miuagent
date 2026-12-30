@@ -5,7 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Run DeepSeek Harness Online in Your Browser — miuAgent</title>
     <meta name="description" content="Run DeepSeek Harness (dsh) online in your browser with zero install or login. Local OPFS workspace, Bash, offline Python, PDF, BYOK vault, and GitHub Skills." />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="canonical" href="https://miuagent.com/" />
     <link rel="alternate" hreflang="en" href="https://miuagent.com/" />
     <link rel="alternate" hreflang="zh-Hans" href="https://miuagent.com/zh" />
@@ -27,6 +30,55 @@
     <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/landing.css" />
+
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "WebSite",
+          "@id": "https://miuagent.com/#website",
+          "name": "miuAgent",
+          "alternateName": ["miuagent", "miuagent.com"],
+          "url": "https://miuagent.com/",
+          "inLanguage": "en"
+        },
+        {
+          "@type": "Organization",
+          "@id": "https://miuagent.com/#organization",
+          "name": "miuAgent",
+          "url": "https://miuagent.com/",
+          "logo": "https://miuagent.com/icon-192.png",
+          "sameAs": [
+            "https://github.com/tianshanghong/miuagent",
+            "https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea",
+            "https://www.youtube.com/@wwangtech"
+          ]
+        },
+        {
+          "@type": "SoftwareApplication",
+          "@id": "https://miuagent.com/#app",
+          "name": "miuAgent",
+          "url": "https://miuagent.com/",
+          "applicationCategory": "DeveloperApplication",
+          "operatingSystem": "Web Browser",
+          "inLanguage": "en",
+          "description": "Zero-install, browser-local runtime for DeepSeek Harness (dsh) with local OPFS persistence, Bash shell, offline Python, PDF rendering, BYOK key vault, and one-click GitHub Skills.",
+          "isAccessibleForFree": true,
+          "license": "https://opensource.org/licenses/MIT",
+          "codeRepository": "https://github.com/tianshanghong/miuagent",
+          "publisher": {
+            "@id": "https://miuagent.com/#organization"
+          },
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD"
+          }
+        }
+      ]
+    }
+    </script>
   </head>
   <body>
     <header class="topbar">
@@ -53,7 +105,7 @@
       <section class="hero" aria-labelledby="hero-title">
         <p class="eyebrow">Zero-install · Local-first · Open Source (MIT)</p>
         <h1 id="hero-title">Run DeepSeek Harness Online Directly in Your Browser</h1>
-        <p class="lede">The full DeepSeek Harness agent runtime runs in a dedicated browser Web Worker with local OPFS persistence.<br />No Node.js install, no account login, and no remote workspace server.</p>
+        <p class="lede">miuAgent runs the full DeepSeek Harness agent runtime in a dedicated browser Web Worker with local OPFS persistence.<br />No Node.js install, no account login, and no remote workspace server.</p>
         <div class="cta-row">
           <a class="button button-primary" href="/app" data-miuagent-cta="open-app" title="Launch DeepSeek Harness Online Workspace">Open Workspace →</a>
           <a class="button button-secondary" href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">View Source on GitHub</a>
@@ -78,7 +130,7 @@
 
       <section class="block" id="comparison" aria-labelledby="comparison-title">
         <h2 id="comparison-title">Three ways to run DeepSeek Harness</h2>
-        <p class="block-intro">miuAgent keeps the complete dsh agent runtime in your browser while preserving the isolation and privacy boundaries that matter for everyday work.</p>
+        <p class="block-intro">miuAgent is a browser-local DeepSeek Harness WebUI alternative to running <code>npx @deepseek-ai/dsh web</code> locally, keeping the complete dsh agent runtime in your browser while preserving the isolation and privacy boundaries that matter for everyday work.</p>
         <div class="table-wrap">
           <table>
             <thead>

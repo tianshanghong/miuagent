@@ -5,7 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DeepSeek Harness 网页版 — 免安装浏览器本地运行 | miuAgent</title>
     <meta name="description" content="DeepSeek Harness 网页版：免安装免登录，浏览器本地运行。支持 OPFS、Bash、离线 Python、BYOK 密钥隔离与一键运行 GitHub Skill。" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="canonical" href="https://miuagent.com/zh" />
     <link rel="alternate" hreflang="en" href="https://miuagent.com/" />
     <link rel="alternate" hreflang="zh-Hans" href="https://miuagent.com/zh" />
@@ -27,6 +30,47 @@
     <link rel="preload" href="/fonts/newsreader-latin-500-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/inter-latin-wght-v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/landing.css" />
+
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Organization",
+          "@id": "https://miuagent.com/#organization",
+          "name": "miuAgent",
+          "url": "https://miuagent.com/",
+          "logo": "https://miuagent.com/icon-192.png",
+          "sameAs": [
+            "https://github.com/tianshanghong/miuagent",
+            "https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea",
+            "https://www.youtube.com/@wwangtech"
+          ]
+        },
+        {
+          "@type": "SoftwareApplication",
+          "@id": "https://miuagent.com/zh#app",
+          "name": "miuAgent",
+          "url": "https://miuagent.com/zh",
+          "applicationCategory": "DeveloperApplication",
+          "operatingSystem": "Web Browser",
+          "inLanguage": "zh-Hans",
+          "description": "DeepSeek Harness（dsh）免安装浏览器本地网页版：支持桌面与手机端直接打开运行，内置 OPFS 工作区、Bash 终端、离线 Python、PDF 渲染、BYOK 密钥隔离与一键运行 GitHub Skill。",
+          "isAccessibleForFree": true,
+          "license": "https://opensource.org/licenses/MIT",
+          "codeRepository": "https://github.com/tianshanghong/miuagent",
+          "publisher": {
+            "@id": "https://miuagent.com/#organization"
+          },
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD"
+          }
+        }
+      ]
+    }
+    </script>
   </head>
   <body>
     <header class="topbar">
@@ -53,7 +97,7 @@
       <section class="hero" aria-labelledby="hero-title">
         <p class="eyebrow">免安装 · 浏览器本地运行 · 开源（MIT）</p>
         <h1 id="hero-title">DeepSeek Harness 网页版：免安装，直接在浏览器本地运行</h1>
-        <p class="lede">无需安装 Node.js、无需注册登录、无需远程服务器，打开网址即可在线运行完整的 DeepSeek Harness Agent 运行时，数据持久化在本机 OPFS。</p>
+        <p class="lede">miuAgent 是免安装、免登录的 DeepSeek Harness 网页版：无需安装 Node.js 或部署远程服务器，在桌面或手机浏览器打开网址即可本地运行完整 Agent 运行时，数据持久化在本机 OPFS。</p>
         <div class="cta-row">
           <a class="button button-primary" href="/app" data-miuagent-cta="open-app" title="打开 DeepSeek Harness 网页版在线工作台">立即打开工作台 →</a>
           <a class="button button-secondary" href="https://github.com/tianshanghong/miuagent" target="_blank" rel="noopener noreferrer">查看 GitHub 源码</a>
@@ -155,17 +199,17 @@
         </form>
         <div class="skill-cards">
           <article class="card skill-card">
-            <h3>Invoice PDF Extractor</h3>
+            <h3>发票 PDF 提取（Invoice PDF Extractor）</h3>
             <p>离线用 <code>fpdf2</code> + PyMuPDF 生成示例发票 PDF，并提取发票号、开票方、日期与总额。</p>
             <a class="button button-secondary" href="/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor">试跑 invoice-pdf-extractor →</a>
           </article>
           <article class="card skill-card">
-            <h3>CSV Reconcile</h3>
+            <h3>CSV 对账核验（CSV Reconcile）</h3>
             <p>用标准库 Python 对比银行流水与账本 CSV，输出匹配、金额差异与未匹配条目。</p>
             <a class="button button-secondary" href="/app?skill=tianshanghong/miuagent/main/skills/csv-reconcile">试跑 csv-reconcile →</a>
           </article>
           <article class="card skill-card">
-            <h3>Workspace Organizer</h3>
+            <h3>工作区整理规划（Workspace Organizer）</h3>
             <p>只读扫描目录，按文件类型输出可审查的整理计划，不移动也不删除任何文件。</p>
             <a class="button button-secondary" href="/app?skill=tianshanghong/miuagent/main/skills/workspace-organizer">试跑 workspace-organizer →</a>
           </article>
@@ -236,7 +280,7 @@
           </div>
           <div class="faq-item">
             <h3>支持哪些浏览器和设备？</h3>
-            <p>桌面端 Chromium、Safari / iOS / iPadOS（WebKit）以及 Firefox 均可运行会话、OPFS 工作区、Bash Shell 与交互终端、59 包 Python 3.13 沙盒与浏览器原生 PDF 渲染。直接挂载宿主机目录（<code>/dsh/local</code>）依赖 <code>showDirectoryPicker()</code>，目前仅桌面 Chrome/Edge 支持；移动端可使用 OPFS 工作区、上传附件与 <code>.tar.gz</code> 备份导入导出。</p>
+            <p>DeepSeek Harness 手机端可直接在 iPhone / Safari / iPadOS 与手机浏览器中免安装使用 OPFS 工作台、Bash 终端、59 包离线 Python 3.13 与浏览器原生 PDF 渲染；桌面端 Chromium、Safari 与 Firefox 同样支持。移动端可通过附件与 <code>.tar.gz</code> 备份迁移文件；直接挂载宿主机目录（<code>/dsh/local</code>）依赖 <code>showDirectoryPicker()</code>，仅桌面 Chromium（Chrome/Edge）支持。</p>
           </div>
           <div class="faq-item">
             <h3>什么时候需要伴生扩展？</h3>

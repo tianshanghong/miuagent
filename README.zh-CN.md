@@ -2,14 +2,14 @@
 
 [English](./README.md) | 简体中文
 
-miuAgent 是一个免安装、浏览器本地运行、可在线直接体验的 DeepSeek Harness **网页版**工作台：完整的 DeepSeek Harness（`dsh`）Agent 运行时运行在独立的浏览器 Web Worker 中，无需账号、无需安装 Node.js，也无需远程工作区服务器。打开网址即可使用内置每日免费体验额度，重度使用时也可随时填入自有 DeepSeek API Key（BYOK）。
+[miuAgent](https://miuagent.com/zh) 是一个免安装、浏览器本地运行、可在线直接体验的 DeepSeek Harness **网页版**工作台：完整的 DeepSeek Harness（`dsh`）Agent 运行时运行在独立的浏览器 Web Worker 中，无需账号、无需安装 Node.js，也无需远程工作区服务器。打开网址即可使用内置每日免费体验额度，重度使用时也可随时填入自有 DeepSeek API Key（BYOK）。
 
 https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 
-- **立即体验：** [立即在线打开工作台（miuagent.com/app）→](https://miuagent.com/app)
+- **产品主页：** [DeepSeek Harness 网页版主页](https://miuagent.com/zh) · [English Overview](https://miuagent.com/)
+- **直接打开工作台：** [立即在线打开工作台（miuagent.com/app）→](https://miuagent.com/app)
 - **一键运行 GitHub Skill：** [了解 GitHub Skill 工作流](#一键运行-github-skill) · [试跑 invoice-pdf-extractor →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **25 秒中文演示（YouTube 镜像）：** [观看实机演示（youtu.be/LfG_lfEl8xc）→](https://youtu.be/LfG_lfEl8xc)
-- **产品主页：** [DeepSeek Harness 网页版主页](https://miuagent.com/zh) · [English Overview](https://miuagent.com/)
 - **伴生扩展：** [Chrome 应用商店一键安装](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [离线包（.zip）](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip)
 - **源码与协议：** [GitHub（tianshanghong/miuagent）](https://github.com/tianshanghong/miuagent) · MIT
 

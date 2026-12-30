@@ -42,7 +42,7 @@ if (existsSync(publicDir)) {
   }
   registerRoute('/', serveHome)
   registerRoute('/zh', serveHtmlFile('zh/index.html'))
-  registerRoute('/zh/', serveHtmlFile('zh/index.html'))
+  registerRoute('/zh/', redirectTo('/zh'))
   registerRoute('/app', serveHtmlFile('app/index.html'))
   registerRoute('/app/', serveHtmlFile('app/index.html'))
   const root = relative(process.cwd(), publicDir) || '.'

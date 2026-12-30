@@ -2614,7 +2614,15 @@ describe('V2.9 dogfood skills and landing distribution', () => {
 
     for (const [locale, page] of [['en', 'index.html'], ['zh', join('zh', 'index.html')]] as const) {
       const html = readFileSync(resolve(root, 'public', page), 'utf8')
-      expect(html.match(/<script/giu) ?? [], locale).toHaveLength(0)
+      const scripts = [...html.matchAll(/<script\b([^>]*)>[\s\S]*?<\/script>/giu)]
+      expect(scripts.length, locale).toBeGreaterThan(0)
+      for (const match of scripts) {
+        const attrs = match[1] ?? ''
+        expect(attrs.trim(), locale).toBe('type="application/ld+json"')
+        expect(attrs, locale).not.toMatch(/\bsrc\s*=/iu)
+        expect(attrs, locale).not.toMatch(/\bon[a-z]+\s*=/iu)
+      }
+      expect(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, ''), locale).not.toMatch(/<script/iu)
       expect(html, locale).toContain('<form class="skill-form" action="/app" method="get">')
       expect(html, locale).toContain('id="skill-url-input" name="skill"')
       expect(html, locale).toContain('?skill=')
