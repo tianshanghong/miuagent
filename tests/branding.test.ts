@@ -1514,7 +1514,7 @@ describe('packed miuAgent brand assets', () => {
     expect(humanizerHtml).toContain('<h3>After — rewritten draft</h3>')
     expect(humanizerHtml).toContain('<h3>What to protect — hard protection checks</h3>')
     for (const ruleName of [
-      'Not X but Y', 'One-line closers & dramatic fragments', 'Forced triads',
+      'Not X but Y', 'One-line closers &amp; dramatic fragments', 'Forced triads',
       'Dashes as the universal connector', 'Overused AI words / Inflated significance / Avoiding is, are, has',
       'Shallow -ing phrases',
     ]) expect(humanizerHtml).toContain(ruleName)
