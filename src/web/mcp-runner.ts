@@ -347,8 +347,8 @@ const COPY: Record<string, CopyEntry> = {
     zh: '检测到另一个标签页正在运行 miuAgent，请关闭旧标签页后重试，或复制下方 URL 到已打开标签页的 Plugins → Connectors 添加',
   },
   lockedButton: { en: 'Locked by another tab', zh: '已被其他标签页锁定' },
-  copyUrl: { en: 'Copy URL', zh: '复制 URL' },
-  copiedUrl: { en: 'URL copied', zh: '已复制 URL' },
+  copyUrl: { en: 'Copy MCP URL', zh: '复制 MCP URL' },
+  copiedUrl: { en: 'MCP URL copied', zh: '已复制 MCP URL' },
   corsTitle: { en: 'Browser connection blocked by CORS', zh: '浏览器连接被 CORS 阻止' },
   corsBody: {
     en: 'This browser blocked the direct cross-origin request to {origin}. miuAgent is local-first and never proxies your MCP traffic through a server, so the server needs to allow browser origins, or you can use the optional desktop Chrome/Edge companion extension.',
@@ -437,47 +437,51 @@ export interface McpLaunchModalHandle {
 const MCP_LAUNCH_STYLE_ID = 'dsh-web-mcp-launch-style'
 const MCP_LAUNCH_STYLE = [
   '.dsh-mcp-launch-backdrop{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:flex-start;justify-content:center;padding:24px 16px;background:rgba(28,25,23,.45);overflow-y:auto;min-height:100dvh;box-sizing:border-box;}',
-  '.dsh-mcp-launch-card{width:min(680px,100%);max-height:calc(100dvh - 48px);display:flex;flex-direction:column;background:var(--miu-elevated,#FFFFFF);color:var(--miu-text,#1C1917);border:1px solid var(--miu-border,#E4DDD3);border-radius:18px;box-shadow:0 24px 64px rgba(28,25,23,.24);overflow:hidden;font-family:"Inter",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;}',
-  '.dsh-mcp-launch-header{padding:22px 24px 12px;border-bottom:1px solid var(--miu-border,#E4DDD3);flex:none;}',
-  '.dsh-mcp-launch-kicker{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--miu-primary,#C4532A);font-weight:700;margin-bottom:6px;}',
-  '.dsh-mcp-launch-title{margin:0 0 6px;font-family:"Newsreader","Noto Serif CJK SC","Songti SC",Georgia,serif;font-size:24px;font-weight:500;line-height:1.25;color:var(--miu-text,#1C1917);}',
+  '.dsh-mcp-launch-card{width:min(680px,100%);max-height:calc(100dvh - 48px);margin:auto 0;display:flex;flex-direction:column;background:var(--miu-elevated, var(--dsh-launch-elevated, #FFFFFF));color:var(--miu-text, var(--dsh-launch-text, #1C1917));border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));border-radius:18px;box-shadow:0 24px 64px rgba(28,25,23,.24);overflow:hidden;font-family:"Inter",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;}',
+  '.dsh-mcp-launch-backdrop{--dsh-launch-background:#FAF8F4;--dsh-launch-border:#E4DDD3;--dsh-launch-elevated:#FFFFFF;--dsh-launch-error:#B4322B;--dsh-launch-error-bg:#FDECEB;--dsh-launch-on-primary:#FFFFFF;--dsh-launch-primary:#C4532A;--dsh-launch-primary-tint:#F9EAE3;--dsh-launch-sidebar:#F2EFE9;--dsh-launch-success:#266844;--dsh-launch-success-bg:#E8F3EC;--dsh-launch-surface:#ECE7DF;--dsh-launch-text:#1C1917;--dsh-launch-text-muted:#8A8075;--dsh-launch-text-secondary:#5E564E;--dsh-launch-warning:#8E5312;--dsh-launch-warning-bg:#FDF2DC;}',
+  '.dsh-mcp-launch-notices{display:flex;flex-direction:column;gap:10px;}',
+  '.dsh-mcp-launch-form{display:flex;flex-direction:column;gap:12px;}',
+  'body.dsh-has-banner .dsh-mcp-launch-backdrop{padding-top:56px;}',
+  '.dsh-mcp-launch-header{padding:22px 24px 12px;border-bottom:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));flex:none;}',
+  '.dsh-mcp-launch-kicker{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));font-weight:700;margin-bottom:6px;}',
+  '.dsh-mcp-launch-title{margin:0 0 6px;font-family:"Newsreader","Noto Serif CJK SC","Songti SC",Georgia,serif;font-size:24px;font-weight:500;line-height:1.25;color:var(--miu-text, var(--dsh-launch-text, #1C1917));}',
   '.dsh-mcp-launch-source-row{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;}',
-  '.dsh-mcp-launch-source{font-size:12px;color:var(--miu-primary,#C4532A);word-break:break-all;flex:1 1 auto;min-width:0;}',
-  '.dsh-mcp-launch-badge-action{appearance:none;border:0;background:transparent;padding:0;margin:0;font:inherit;font-size:12px;font-weight:500;color:var(--miu-text-muted,#8A8075);cursor:pointer;text-decoration:underline;text-underline-offset:2px;white-space:nowrap;}',
-  '.dsh-mcp-launch-badge-action:hover,.dsh-mcp-launch-badge-action[data-copied="true"]{color:var(--miu-primary,#C4532A);}',
-  '.dsh-mcp-launch-badge-action:focus-visible{outline:2px solid var(--miu-primary,#C4532A);outline-offset:2px;}',
+  '.dsh-mcp-launch-source{font-size:12px;color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));word-break:break-all;flex:1 1 auto;min-width:0;}',
+  '.dsh-mcp-launch-badge-action{appearance:none;border:0;background:transparent;padding:0;margin:0;font:inherit;font-size:12px;font-weight:500;color:var(--miu-text-muted, var(--dsh-launch-text-muted, #8A8075));cursor:pointer;text-decoration:underline;text-underline-offset:2px;white-space:nowrap;}',
+  '.dsh-mcp-launch-badge-action:hover,.dsh-mcp-launch-badge-action[data-copied="true"]{color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));}',
+  '.dsh-mcp-launch-badge-action:focus-visible{outline:2px solid var(--miu-primary, var(--dsh-launch-primary, #C4532A));outline-offset:2px;}',
   '.dsh-mcp-launch-body{padding:14px 24px 18px;overflow-y:auto;flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:12px;}',
-  '.dsh-mcp-launch-notice{margin:0;padding:9px 12px;border-radius:10px;border:1px solid var(--miu-border,#E4DDD3);background:var(--miu-surface,#ECE7DF);color:var(--miu-text-secondary,#5E564E);font-size:12px;line-height:1.55;}',
-  '.dsh-mcp-launch-notice[data-kind="warning"]{background:var(--miu-warning-bg,#FDF2DC);color:var(--miu-warning,#8E5312);}',
-  '.dsh-mcp-launch-notice[data-kind="success"]{background:var(--miu-success-bg,#E8F3EC);color:var(--miu-success,#266844);font-weight:600;}',
-  '.dsh-mcp-launch-error{padding:12px;border-radius:10px;border:1px solid var(--miu-error,#B4322B);background:var(--miu-error-bg,#FDECEB);color:var(--miu-error,#B4322B);font-size:13px;line-height:1.55;}',
-  '.dsh-mcp-launch-highlight{padding:10px 12px;border-radius:10px;border:1px solid var(--miu-warning,#8E5312);background:var(--miu-warning-bg,#FDF2DC);color:var(--miu-warning,#8E5312);font-size:12px;line-height:1.55;}',
+  '.dsh-mcp-launch-notice{margin:0;padding:9px 12px;border-radius:10px;border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));background:var(--miu-surface, var(--dsh-launch-surface, #ECE7DF));color:var(--miu-text-secondary, var(--dsh-launch-text-secondary, #5E564E));font-size:12px;line-height:1.55;}',
+  '.dsh-mcp-launch-notice[data-kind="warning"]{background:var(--miu-warning-bg, var(--dsh-launch-warning-bg, #FDF2DC));color:var(--miu-warning, var(--dsh-launch-warning, #8E5312));}',
+  '.dsh-mcp-launch-notice[data-kind="success"]{background:var(--miu-success-bg, var(--dsh-launch-success-bg, #E8F3EC));color:var(--miu-success, var(--dsh-launch-success, #266844));font-weight:600;}',
+  '.dsh-mcp-launch-error{padding:12px;border-radius:10px;border:1px solid var(--miu-error, var(--dsh-launch-error, #B4322B));background:var(--miu-error-bg, var(--dsh-launch-error-bg, #FDECEB));color:var(--miu-error, var(--dsh-launch-error, #B4322B));font-size:13px;line-height:1.55;}',
+  '.dsh-mcp-launch-highlight{padding:10px 12px;border-radius:10px;border:1px solid var(--miu-warning, var(--dsh-launch-warning, #8E5312));background:var(--miu-warning-bg, var(--dsh-launch-warning-bg, #FDF2DC));color:var(--miu-warning, var(--dsh-launch-warning, #8E5312));font-size:12px;line-height:1.55;}',
   '.dsh-mcp-launch-field{display:flex;flex-direction:column;gap:5px;}',
-  '.dsh-mcp-launch-label{font-size:12px;font-weight:600;color:var(--miu-text,#1C1917);}',
-  '.dsh-mcp-launch-input{box-sizing:border-box;width:100%;padding:9px 11px;border:1px solid var(--miu-border,#E4DDD3);border-radius:10px;background:var(--miu-background,#FAF8F4);color:var(--miu-text,#1C1917);font:inherit;font-size:14px;}',
-  '.dsh-mcp-launch-input:focus-visible{outline:2px solid var(--miu-primary,#C4532A);outline-offset:1px;}',
+  '.dsh-mcp-launch-label{font-size:12px;font-weight:600;color:var(--miu-text, var(--dsh-launch-text, #1C1917));}',
+  '.dsh-mcp-launch-input{box-sizing:border-box;width:100%;padding:9px 11px;border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));border-radius:10px;background:var(--miu-background, var(--dsh-launch-background, #FAF8F4));color:var(--miu-text, var(--dsh-launch-text, #1C1917));font:inherit;font-size:14px;}',
+  '.dsh-mcp-launch-input:focus-visible{outline:2px solid var(--miu-primary, var(--dsh-launch-primary, #C4532A));outline-offset:1px;}',
   '.dsh-mcp-launch-tabs{display:flex;flex-wrap:wrap;gap:6px;}',
-  '.dsh-mcp-launch-tab{appearance:none;border:1px solid var(--miu-border,#E4DDD3);border-radius:999px;background:var(--miu-elevated,#FFFFFF);color:var(--miu-text-secondary,#5E564E);font:inherit;font-size:13px;font-weight:600;padding:7px 14px;cursor:pointer;}',
-  '.dsh-mcp-launch-tab[data-active="true"]{border-color:var(--miu-primary,#C4532A);background:var(--miu-primary-tint,#F9EAE3);color:var(--miu-primary,#C4532A);}',
-  '.dsh-mcp-launch-tab:focus-visible{outline:2px solid var(--miu-primary,#C4532A);outline-offset:2px;}',
-  '.dsh-mcp-launch-hint{margin:0;font-size:12px;line-height:1.5;color:var(--miu-text-muted,#8A8075);}',
-  '.dsh-mcp-launch-details summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--miu-text-secondary,#5E564E);}',
+  '.dsh-mcp-launch-tab{appearance:none;border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));border-radius:999px;background:var(--miu-elevated, var(--dsh-launch-elevated, #FFFFFF));color:var(--miu-text-secondary, var(--dsh-launch-text-secondary, #5E564E));font:inherit;font-size:13px;font-weight:600;padding:7px 14px;cursor:pointer;}',
+  '.dsh-mcp-launch-tab[data-active="true"]{border-color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));background:var(--miu-primary-tint, var(--dsh-launch-primary-tint, #F9EAE3));color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));}',
+  '.dsh-mcp-launch-tab:focus-visible{outline:2px solid var(--miu-primary, var(--dsh-launch-primary, #C4532A));outline-offset:2px;}',
+  '.dsh-mcp-launch-hint{margin:0;font-size:12px;line-height:1.5;color:var(--miu-text-muted, var(--dsh-launch-text-muted, #8A8075));}',
+  '.dsh-mcp-launch-details summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--miu-text-secondary, var(--dsh-launch-text-secondary, #5E564E));}',
   '.dsh-mcp-launch-details[open]{display:flex;flex-direction:column;gap:8px;}',
-  '.dsh-mcp-launch-conflict{padding:11px 12px;border-radius:10px;border:1px solid var(--miu-warning,#8E5312);background:var(--miu-warning-bg,#FDF2DC);color:var(--miu-warning,#8E5312);font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
+  '.dsh-mcp-launch-conflict{padding:11px 12px;border-radius:10px;border:1px solid var(--miu-warning, var(--dsh-launch-warning, #8E5312));background:var(--miu-warning-bg, var(--dsh-launch-warning-bg, #FDF2DC));color:var(--miu-warning, var(--dsh-launch-warning, #8E5312));font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
   '.dsh-mcp-launch-conflict label{display:flex;align-items:flex-start;gap:8px;font-weight:600;cursor:pointer;}',
-  '.dsh-mcp-launch-existing{padding:11px 12px;border-radius:10px;border:1px solid var(--miu-border,#E4DDD3);background:var(--miu-surface,#ECE7DF);color:var(--miu-text,#1C1917);font-size:13px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
-  '.dsh-mcp-launch-cors{padding:12px;border-radius:10px;border:1px solid var(--miu-border,#E4DDD3);background:var(--miu-surface,#ECE7DF);color:var(--miu-text-secondary,#5E564E);font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
-  '.dsh-mcp-launch-cors a,.dsh-mcp-launch-existing a{color:var(--miu-primary,#C4532A);font-weight:600;text-decoration:underline;text-underline-offset:2px;}',
-  '.dsh-mcp-launch-footer{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:12px 24px;border-top:1px solid var(--miu-border,#E4DDD3);background:var(--miu-sidebar,#F2EFE9);}',
-  '.dsh-mcp-launch-footer a{color:var(--miu-primary,#C4532A);font-weight:600;font-size:12px;text-decoration:underline;text-underline-offset:2px;}',
-  '.dsh-mcp-launch-footer-guide{margin:0;font-size:12px;color:var(--miu-text-muted,#8A8075);}',
-  '.dsh-mcp-launch-actions{flex:none;display:flex;justify-content:flex-end;flex-wrap:wrap;gap:10px;padding:14px 24px 18px;border-top:1px solid var(--miu-border,#E4DDD3);}',
-  '.dsh-mcp-launch-button{appearance:none;border-radius:10px;border:1px solid var(--miu-border,#E4DDD3);background:var(--miu-elevated,#FFFFFF);color:var(--miu-text,#1C1917);font:inherit;font-size:14px;font-weight:600;padding:9px 16px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;}',
-  '.dsh-mcp-launch-button:focus-visible{outline:2px solid var(--miu-primary,#C4532A);outline-offset:2px;}',
-  '.dsh-mcp-launch-button-primary{background:var(--miu-primary,#C4532A);border-color:var(--miu-primary,#C4532A);color:var(--miu-on-primary,#FFFFFF);}',
+  '.dsh-mcp-launch-existing{padding:11px 12px;border-radius:10px;border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));background:var(--miu-surface, var(--dsh-launch-surface, #ECE7DF));color:var(--miu-text, var(--dsh-launch-text, #1C1917));font-size:13px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
+  '.dsh-mcp-launch-cors{padding:12px;border-radius:10px;border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));background:var(--miu-surface, var(--dsh-launch-surface, #ECE7DF));color:var(--miu-text-secondary, var(--dsh-launch-text-secondary, #5E564E));font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
+  '.dsh-mcp-launch-cors a,.dsh-mcp-launch-existing a{color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));font-weight:600;text-decoration:underline;text-underline-offset:2px;}',
+  '.dsh-mcp-launch-footer{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:12px 24px;border-top:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));background:var(--miu-sidebar, var(--dsh-launch-sidebar, #F2EFE9));}',
+  '.dsh-mcp-launch-footer a{color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));font-weight:600;font-size:12px;text-decoration:underline;text-underline-offset:2px;}',
+  '.dsh-mcp-launch-footer-guide{margin:0;font-size:12px;color:var(--miu-text-muted, var(--dsh-launch-text-muted, #8A8075));}',
+  '.dsh-mcp-launch-actions{flex:none;display:flex;justify-content:flex-end;flex-wrap:wrap;gap:10px;padding:14px 24px 18px;border-top:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));}',
+  '.dsh-mcp-launch-button{appearance:none;border-radius:10px;border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));background:var(--miu-elevated, var(--dsh-launch-elevated, #FFFFFF));color:var(--miu-text, var(--dsh-launch-text, #1C1917));font:inherit;font-size:14px;font-weight:600;padding:9px 16px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;}',
+  '.dsh-mcp-launch-button:focus-visible{outline:2px solid var(--miu-primary, var(--dsh-launch-primary, #C4532A));outline-offset:2px;}',
+  '.dsh-mcp-launch-button-primary{background:var(--miu-primary, var(--dsh-launch-primary, #C4532A));border-color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));color:var(--miu-on-primary, var(--dsh-launch-on-primary, #FFFFFF));}',
   '.dsh-mcp-launch-button:disabled{opacity:.5;cursor:not-allowed;}',
-  '.dsh-mcp-launch-progress{padding:12px;border-radius:10px;border:1px solid var(--miu-border,#E4DDD3);background:var(--miu-surface,#ECE7DF);color:var(--miu-text,#1C1917);font-size:13px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
-  '@media (prefers-color-scheme:dark){.dsh-mcp-launch-card{box-shadow:0 24px 64px rgba(0,0,0,.45);}}',
+  '.dsh-mcp-launch-progress{padding:12px;border-radius:10px;border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));background:var(--miu-surface, var(--dsh-launch-surface, #ECE7DF));color:var(--miu-text, var(--dsh-launch-text, #1C1917));font-size:13px;line-height:1.55;display:flex;flex-direction:column;gap:8px;}',
+  '@media (prefers-color-scheme:dark){.dsh-mcp-launch-backdrop{--dsh-launch-background:#151311;--dsh-launch-border:#332D28;--dsh-launch-elevated:#231F1C;--dsh-launch-error:#F49B94;--dsh-launch-error-bg:#37211F;--dsh-launch-on-primary:#151311;--dsh-launch-primary:#E89B73;--dsh-launch-primary-tint:#33231B;--dsh-launch-sidebar:#1C1917;--dsh-launch-success:#8ED0A5;--dsh-launch-success-bg:#1C2E23;--dsh-launch-surface:#26221E;--dsh-launch-text:#F5F2EC;--dsh-launch-text-muted:#8C8278;--dsh-launch-text-secondary:#BDB4AA;--dsh-launch-warning:#F0C274;--dsh-launch-warning-bg:#342A1B;}.dsh-mcp-launch-card{box-shadow:0 24px 64px rgba(0,0,0,.45);}}',
   '@media (max-width:560px){.dsh-mcp-launch-backdrop{padding:12px 10px;}.dsh-mcp-launch-card{max-height:none;}.dsh-mcp-launch-header,.dsh-mcp-launch-body,.dsh-mcp-launch-actions,.dsh-mcp-launch-footer{padding-left:16px;padding-right:16px;}}',
 ].join('')
 
@@ -578,7 +582,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
   ])
 
   const body = createEl(doc, 'div', { class: 'dsh-mcp-launch-body', 'data-miuagent-mcp-launch': 'body' })
-  const notices = createEl(doc, 'div', { 'data-miuagent-mcp-launch': 'notices' })
+  const notices = createEl(doc, 'div', { class: 'dsh-mcp-launch-notices', 'data-miuagent-mcp-launch': 'notices' })
   {
     notices.appendChild(createEl(doc, 'p', {
       class: 'dsh-mcp-launch-notice', 'data-miuagent-mcp-launch': 'third-party-notice',
@@ -644,7 +648,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
   if (state.phase === 'cors' && state.cors !== undefined) {
     const corsBox = createEl(doc, 'div', { class: 'dsh-mcp-launch-cors', 'data-miuagent-mcp-launch': 'cors' })
     corsBox.appendChild(createEl(doc, 'div', {
-      style: 'font-weight:600;color:var(--miu-text,#1C1917);', 'data-miuagent-mcp-launch': 'cors-title',
+      style: 'font-weight:600;color:var(--miu-text, var(--dsh-launch-text, #1C1917));', 'data-miuagent-mcp-launch': 'cors-title',
     }, tr(locale, 'corsTitle')))
     corsBox.appendChild(createEl(doc, 'p', {
       style: 'margin:0;', 'data-miuagent-mcp-launch': 'cors-body',
@@ -696,7 +700,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
   let tokenInput: HTMLInputElement | undefined
   let clientIdInput: HTMLInputElement | undefined
   if (showForm) {
-    const formBox = createEl(doc, 'div', { 'data-miuagent-mcp-launch': 'form' })
+    const formBox = createEl(doc, 'div', { class: 'dsh-mcp-launch-form', 'data-miuagent-mcp-launch': 'form' })
     const nameField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
     nameField.appendChild(createEl(doc, 'span', { class: 'dsh-mcp-launch-label' }, tr(locale, 'nameLabel')))
     nameInput = createEl(doc, 'input', {
@@ -713,7 +717,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
     formBox.appendChild(nameField)
     if (state.nameError !== undefined) {
       formBox.appendChild(createEl(doc, 'p', {
-        class: 'dsh-mcp-launch-hint', role: 'alert', style: 'color:var(--miu-error,#B4322B);',
+        class: 'dsh-mcp-launch-hint', role: 'alert', style: 'color:var(--miu-error, var(--dsh-launch-error, #B4322B));',
         'data-miuagent-mcp-launch': 'name-error',
       }, state.nameError))
     }
@@ -894,11 +898,6 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
     })
     actions.appendChild(primary)
   } else if (state.phase === 'locked') {
-    const lockedButton = createEl(doc, 'button', {
-      type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'connect',
-    }, tr(locale, 'lockedButton')) as HTMLButtonElement
-    setDisabled(lockedButton, true)
-    actions.appendChild(lockedButton)
     const copyUrl = createEl(doc, 'button', {
       type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'copy-url',
     }, tr(locale, options.isUrlCopied?.() === true ? 'copiedUrl' : 'copyUrl')) as HTMLButtonElement
@@ -1019,7 +1018,9 @@ export function mountMcpLaunchModal(options: McpLaunchModalOptions): McpLaunchMo
     corsTimer = setTimeout(() => { corsTimer = undefined; resetCopy('cors') }, 2_000)
   }
   async function copyUrl(): Promise<void> {
-    if (!await copyWithClipboard(options.getState().currentUrl)) return
+    const spec = options.getState().spec
+    if (spec === undefined) return
+    if (!await copyWithClipboard(spec.url)) return
     if (closed) return
     urlCopied = true
     urlTimer = clearTimer(urlTimer)

@@ -3052,4 +3052,46 @@ describe('V2.10a MCP launch runner', () => {
     expect(renamed.envHarness.state.prompts).toEqual([buildMcpStarterPrompt('renamed-demo', 1, 'en')])
   })
 
+
+  it('copies the MCP endpoint URL from the locked card without a redundant disabled button and ships spacing/banner/dark-safe styles', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller } = await mountReadyController({
+      envOptions: { document: doc.asDocument() },
+    })
+    controller.handleWorkerFrame({ t: 'dsh-web:lock-conflict' })
+    expect(controller.getViewState().phase).toBe('locked')
+    const actionBar = findOneMcpDom(doc.body, 'actions')
+    const actionButtons = actionBar.children.filter(child => child.tagName === 'BUTTON')
+    expect(actionButtons.map(button => button.textContent)).toEqual(['Close', 'Copy MCP URL'])
+    expect(actionButtons.some(button => button.textContent.includes('Locked by another tab'))).toBe(false)
+
+    const writes: string[] = []
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText: async (text: string) => { writes.push(text) } },
+    })
+    try {
+      findOneMcpDom(doc.body, 'copy-url').click()
+      await tick(2)
+      expect(writes).toEqual(['https://mcp-demo.example/mcp'])
+      expect(writes[0]).not.toContain('miuagent.com/app')
+      expect(findOneMcpDom(doc.body, 'copy-url').textContent).toBe('MCP URL copied')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    await controller.cancel()
+
+    const mcpStyle = doc.getElementById('dsh-web-mcp-launch-style')?.textContent ?? ''
+    expect(mcpStyle).toContain('.dsh-mcp-launch-form{display:flex;flex-direction:column;gap:12px;}')
+    expect(mcpStyle).toContain('.dsh-mcp-launch-notices{display:flex;flex-direction:column;gap:10px;}')
+    expect(mcpStyle).toContain('margin:auto 0;')
+    expect(mcpStyle).toContain('body.dsh-has-banner .dsh-mcp-launch-backdrop{padding-top:56px;}')
+    expect(mcpStyle).toContain('@media (prefers-color-scheme:dark)')
+    expect(mcpStyle).toContain('--dsh-launch-elevated:#231F1C')
+    const skillSource = readFileSync(resolve(process.cwd(), 'src', 'web', 'skill-runner.ts'), 'utf8')
+    expect(skillSource).toContain('.dsh-skill-launch-notices{display:flex;flex-direction:column;gap:10px;}')
+    expect(skillSource).toContain('body.dsh-has-banner .dsh-skill-launch-backdrop{padding-top:56px;}')
+    expect(skillSource).toContain('--dsh-launch-elevated:#231F1C')
+    expect(skillSource).toContain('margin:auto 0;')
+  })
+
 })
