@@ -254,6 +254,11 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   try { return JSON.parse(new TextDecoder().decode(bytes)) as unknown } catch { return undefined }
 }
 
+/** Paths used for OAuth/OIDC discovery probes; their responses must not overwrite MCP endpoint status. */
+export function isOAuthDiscoveryPath(pathname: string): boolean {
+  return pathname.includes('/.well-known/oauth-') || pathname.includes('/.well-known/openid-configuration')
+}
+
 /** Install the Host Worker fetch interceptor (call once, before createWorkerHost). */
 export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterceptorHandle {
   const { origin } = deps
@@ -313,8 +318,7 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
       if (requestMethod !== 'GET' || !response.ok) return
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
       if (!contentType.includes('application/json')) return
-      const wellKnown = requestUrl.pathname.includes('/.well-known/oauth-')
-        || requestUrl.pathname.includes('/.well-known/openid-configuration')
+      const wellKnown = isOAuthDiscoveryPath(requestUrl.pathname)
       let harvestedHit = false
       if (!wellKnown) {
         for (const owner of activeOAuthOwners) {
@@ -670,7 +674,8 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
         nextHeaders.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
       }
       const notifyMcpHttpStatus = (response: Response): void => {
-        if (response.status !== 401 && response.status !== 404) return
+        if (!isDirectMcpOrigin || isOAuthDiscoveryPath(nextUrl.pathname)) return
+        if (response.status !== 401 && response.status !== 403 && response.status !== 404) return
         const wwwAuth = response.headers.get('www-authenticate') ?? ''
         const oauthChallenge = response.status === 401 && extractResourceMetadataUrl(wwwAuth) !== undefined
         deps.notify({ t: 'dsh-web:mcp-http-status', origin: nextUrl.origin, status: response.status, oauthChallenge })

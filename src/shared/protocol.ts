@@ -207,7 +207,7 @@ export type WorkerToPageFrame =
   | {
     readonly t: 'dsh-web:mcp-http-status'
     readonly origin: string
-    readonly status: 401 | 404
+    readonly status: 401 | 403 | 404
     readonly oauthChallenge: boolean
   }
   | { readonly t: 'dsh-web:mcp-cors-blocked'; readonly origin: string }

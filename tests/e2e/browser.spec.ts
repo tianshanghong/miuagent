@@ -3695,13 +3695,42 @@ test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses ex
     expect(initialOpfs.some(file => file.path === 'home/profiles/web/cordis.patch.yml'
       && file.text.includes('mcp-server-mcp-demo'))).toBe(false)
 
+    // P0: typing must not replace inputs, blur focus, or lose characters while background pushes render.
+    const nameInput = launchPage.locator('[data-miuagent-mcp-launch="name-input"]')
+    await expect(nameInput).toBeVisible()
+    await nameInput.fill('')
+    await nameInput.focus()
+    await launchPage.evaluate(() => {
+      const element = document.querySelector('[data-miuagent-mcp-launch="name-input"]')
+      ;(window as unknown as { __mcpNameInput?: Element | null }).__mcpNameInput = element
+    })
+    for (const character of 'mcp-demo') {
+      await launchPage.keyboard.type(character)
+      expect(await launchPage.evaluate(() =>
+        document.activeElement === (window as unknown as { __mcpNameInput?: Element | null }).__mcpNameInput,
+      )).toBe(true)
+    }
+    await expect(nameInput).toHaveValue('mcp-demo')
+
     // Default No Login hits 401 without an OAuth challenge -> automatically switch to API Key.
     await launchPage.locator('[data-miuagent-mcp-launch="connect"]').click()
     await expect(launchPage.locator('[data-miuagent-mcp-launch="tab-bearer"]')).toHaveAttribute('data-active', 'true', { timeout: 30_000 })
     await expect(launchPage.locator('[data-miuagent-mcp-launch="error"]')).toContainText('needs an API key')
     const tokenInput = launchPage.locator('[data-miuagent-mcp-launch="token-input"]')
     await expect(tokenInput).toBeVisible()
-    await tokenInput.fill('launch-secret-123')
+    await tokenInput.fill('')
+    await tokenInput.focus()
+    await launchPage.evaluate(() => {
+      const element = document.querySelector('[data-miuagent-mcp-launch="token-input"]')
+      ;(window as unknown as { __mcpTokenInput?: Element | null }).__mcpTokenInput = element
+    })
+    for (const character of 'launch-secret-123') {
+      await launchPage.keyboard.type(character)
+      expect(await launchPage.evaluate(() =>
+        document.activeElement === (window as unknown as { __mcpTokenInput?: Element | null }).__mcpTokenInput,
+      )).toBe(true)
+    }
+    await expect(tokenInput).toHaveValue('launch-secret-123')
     await launchPage.locator('[data-miuagent-mcp-launch="connect"]').click()
     await expect(launchPage.locator('[data-miuagent-mcp-launch="connected-notice"]'))
       .toContainText('✓ Connected · 1 tools ready', { timeout: 45_000 })

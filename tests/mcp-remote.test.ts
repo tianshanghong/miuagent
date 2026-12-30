@@ -2470,6 +2470,123 @@ describe('V2.10a MCP launch runner', () => {
     }])
   })
 
+  it('reports 403 Forbidden on direct and bridged MCP paths while ignoring OAuth discovery probes', async () => {
+    const notifications: Array<Record<string, unknown>> = []
+    let responseFactory: () => Response = () => new Response('forbidden', {
+      status: 403,
+      headers: { 'www-authenticate': 'Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource"' },
+    })
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async () => responseFactory(),
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.example'],
+        refsByOrigin: { 'https://mcp.example': ['MCP_TOKEN'] },
+      }),
+      getNamedRefEntry,
+    })
+    const forbidden = await globalThis.fetch('https://mcp.example/mcp/private?token=secret-token-value', {
+      headers: { authorization: 'Bearer secret-token-value' },
+    })
+    expect(forbidden.status).toBe(403)
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 403, oauthChallenge: false,
+    }])
+    expect(JSON.stringify(notifications)).not.toContain('secret')
+    expect(JSON.stringify(notifications)).not.toContain('/private')
+
+    notifications.length = 0
+    responseFactory = () => new Response('unauthorized', { status: 401 })
+    await globalThis.fetch('https://mcp.example/mcp')
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 401, oauthChallenge: false,
+    }])
+    responseFactory = () => new Response('forbidden discovery', { status: 403 })
+    expect((await globalThis.fetch('https://mcp.example/.well-known/oauth-protected-resource')).status).toBe(403)
+    responseFactory = () => new Response('missing discovery', { status: 404 })
+    expect((await globalThis.fetch('https://mcp.example/.well-known/oauth-authorization-server')).status).toBe(404)
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 401, oauthChallenge: false,
+    }])
+
+    const bridgeNotifications: Array<Record<string, unknown>> = []
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async () => { throw new Error('direct fetch should not run') },
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { bridgeNotifications.push(frame as unknown as Record<string, unknown>) },
+      postToPage: frame => {
+        if (frame.t !== 'dsh-web:mcp-fetch-start') return
+        const id = frame.id
+        const status = frame.url.includes('/.well-known/') ? 404 : 403
+        queueMicrotask(() => {
+          handleMcpBridgeFrame({
+            t: 'dsh-web:mcp-fetch-head', id, status, statusText: 'Forbidden', headers: [],
+          })
+          handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-end', id })
+        })
+      },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.example'],
+        refsByOrigin: { 'https://mcp.example': ['MCP_TOKEN'] },
+      }),
+      getNamedRefEntry,
+      isMcpBridgeAvailable: () => true,
+    })
+    const bridgedForbidden = await globalThis.fetch('https://mcp.example/mcp')
+    expect(bridgedForbidden.status).toBe(403)
+    expect(bridgeNotifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.example', status: 403, oauthChallenge: false,
+    }])
+    bridgeNotifications.length = 0
+    const bridgedDiscovery = await globalThis.fetch('https://mcp.example/.well-known/oauth-protected-resource')
+    expect(bridgedDiscovery.status).toBe(404)
+    expect(bridgeNotifications).toEqual([])
+  })
+
+  it('shows bilingual forbidden guidance on 403 Forbidden and rolls back a newly saved server row without switching auth tabs', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller, bridge, envHarness } = await mountReadyController({
+      envOptions: { document: doc.asDocument() },
+      controllerOptions: { connectTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 5 },
+    })
+    expect(controller.getViewState().phase).toBe('form')
+    expect(controller.getViewState().form.auth).toBe('none')
+    const connecting = controller.connect()
+    await tick()
+    expect(bridge.calls.save).toHaveLength(1)
+    bridge.emitServers({
+      available: true,
+      revision: 'rev-2',
+      servers: [{ id: 'row-forbidden', name: 'mcp-demo', state: 'on', raw: { url: 'https://mcp-demo.example/mcp' } }],
+    })
+    controller.handleWorkerFrame({
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp-demo.example', status: 403, oauthChallenge: false,
+    })
+    bridge.emitStatus([{ name: 'mcp-demo', status: { state: 'failed', reason: 'gave-up', lastError: 'HTTP 403' } }])
+    await connecting
+    await tick(5)
+    const view = controller.getViewState()
+    expect(view.phase).toBe('form')
+    expect(view.error?.kind).toBe('forbidden')
+    expect(view.form.auth).toBe('none')
+    expect(view.focusTarget).not.toBe('token')
+    expect(bridge.calls.remove).toEqual([{ id: 'row-forbidden', revision: 'rev-2' }])
+    expect(findOneMcpDom(doc.body, 'error').textContent).toBe(
+      'Access denied by the server (403 Forbidden). This MCP endpoint may restrict access by client/IP allowlist or require additional permissions.',
+    )
+    expect(findOneMcpDom(doc.body, 'tab-none').getAttribute('data-active')).toBe('true')
+    envHarness.setLocale('zh')
+    expect(findOneMcpDom(doc.body, 'error').textContent).toBe(
+      '服务端拒绝访问（403 Forbidden）。该 MCP 端点可能限制了客户端/IP 白名单，或当前凭据缺少访问权限。',
+    )
+    await controller.cancel()
+  })
+
   it('gates cold start on both watch streams, fails closed after timeout/unavailable, and short-circuits on lock conflict', async () => {
     const bridge = createBridgeHarness()
     const envHarness = createEnvHarness('?mcp=https://mcp-demo.example/mcp', { bridge: bridge.bridge })
@@ -3002,6 +3119,121 @@ describe('V2.10a MCP launch runner', () => {
     const zhText = findOneMcpDom(doc.body, 'error').textContent
     expect(zhText).toBe('OAuth 授权未能完成（服务可能拒绝了公开客户端或需要客户端密钥），请重试或改用 API Key 连接。')
     expect(zhText).not.toContain('无法启动 OAuth 登录')
+    await controller.cancel()
+  })
+
+  it('keeps name, bearer token, and OAuth client/scope inputs plus unexpanded details as the same DOM nodes across typing, locale switches, copy-badge, and bridge updates', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller, bridge, envHarness } = await mountReadyController({
+      extra: { auth: 'oauth', name: 'stable-mcp' },
+      envOptions: { document: doc.asDocument() },
+      controllerOptions: { initTimeoutMs: 500, connectTimeoutMs: 80, oauthEntryTimeoutMs: 30, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    expect(controller.getViewState().phase).toBe('form')
+    const nameInput = findOneMcpDom(doc.body, 'name-input')
+    const oauthDetails = findOneMcpDom(doc.body, 'oauth-advanced')
+    const clientInput = findOneMcpDom(doc.body, 'client-id-input')
+    const scopeInput = findOneMcpDom(doc.body, 'scope-input')
+    expect(oauthDetails.tagName).toBe('DETAILS')
+    const detailsState = oauthDetails as unknown as { open: boolean }
+    detailsState.open = true
+
+    const typeInto = (input: FakeMcpElement, value: string): void => {
+      input.value = value
+      input.dispatchEvent({ type: 'input', target: input })
+      expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+      expect(findOneMcpDom(doc.body, 'oauth-advanced')).toBe(oauthDetails)
+      expect(findOneMcpDom(doc.body, 'client-id-input')).toBe(clientInput)
+      expect(findOneMcpDom(doc.body, 'scope-input')).toBe(scopeInput)
+    }
+    for (const value of ['s', 'st', 'sta', 'stab', 'stable-mcp-ui']) {
+      typeInto(nameInput, value)
+      expect(nameInput.value).toBe(value)
+      expect(findOneMcpDom(doc.body, 'title').textContent).toBe(value)
+    }
+    for (const value of ['c', 'cl', 'cli']) typeInto(clientInput, value)
+    for (const value of ['r', 're', 'rea']) typeInto(scopeInput, value)
+    expect(detailsState.open).toBe(true)
+
+    envHarness.setLocale('zh')
+    expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+    expect(findOneMcpDom(doc.body, 'oauth-advanced')).toBe(oauthDetails)
+    expect(findOneMcpDom(doc.body, 'client-id-input')).toBe(clientInput)
+    expect(findOneMcpDom(doc.body, 'scope-input')).toBe(scopeInput)
+    expect(findOneMcpDom(doc.body, 'kicker').textContent).toContain('第三方远端 MCP')
+    expect(findOneMcpDom(doc.body, 'tab-none').textContent).toBe('免登录')
+    expect(findOneMcpDom(doc.body, 'tab-oauth').textContent).toBe('账号登录')
+    expect(findOneMcpDom(doc.body, 'connect').textContent).toBe('登录并连接')
+    expect(detailsState.open).toBe(true)
+    envHarness.setLocale('en')
+    expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+    expect(findOneMcpDom(doc.body, 'oauth-advanced')).toBe(oauthDetails)
+    expect(findOneMcpDom(doc.body, 'client-id-input')).toBe(clientInput)
+    expect(findOneMcpDom(doc.body, 'scope-input')).toBe(scopeInput)
+    expect(findOneMcpDom(doc.body, 'kicker').textContent).toContain('Third-party Remote MCP')
+    expect(findOneMcpDom(doc.body, 'tab-none').textContent).toBe('No Login')
+    expect(findOneMcpDom(doc.body, 'connect').textContent).toBe('Sign in & Connect')
+
+    bridge.emitStatus([{ name: 'stable-mcp-ui', status: { state: 'connecting', attempt: 1 } }])
+    bridge.emitStatus([])
+    bridge.emitServers({
+      available: true,
+      revision: 'rev-2',
+      servers: [{
+        id: 'row-conflict', name: 'stable-mcp-ui', state: 'on',
+        raw: { transport: 'streamable-http', url: 'https://other.example/mcp' },
+      }],
+    })
+    expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+    expect(findOneMcpDom(doc.body, 'oauth-advanced')).toBe(oauthDetails)
+    expect(findOneMcpDom(doc.body, 'client-id-input')).toBe(clientInput)
+    expect(findOneMcpDom(doc.body, 'scope-input')).toBe(scopeInput)
+    expect(findOneMcpDom(doc.body, 'title').textContent).toBe('stable-mcp-ui')
+    expect(findOneMcpDom(doc.body, 'conflict').textContent).toContain('Another server already uses this name')
+    const checkbox = findOneMcpDom(doc.body, 'overwrite-checkbox')
+    expect(findOneMcpDom(doc.body, 'connect').disabled).toBe(true)
+    checkbox.checked = true
+    checkbox.dispatchEvent({ type: 'change', target: checkbox })
+    expect(findOneMcpDom(doc.body, 'overwrite-checkbox')).toBe(checkbox)
+    expect(findOneMcpDom(doc.body, 'connect').disabled).toBe(false)
+    envHarness.setLocale('zh')
+    expect(findOneMcpDom(doc.body, 'conflict').textContent).toContain('已有其他服务使用相同名称')
+    expect(findOneMcpDom(doc.body, 'overwrite-checkbox')).toBe(checkbox)
+    expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+    expect(findOneMcpDom(doc.body, 'oauth-advanced')).toBe(oauthDetails)
+    expect(findOneMcpDom(doc.body, 'client-id-input')).toBe(clientInput)
+    expect(findOneMcpDom(doc.body, 'scope-input')).toBe(scopeInput)
+    envHarness.setLocale('en')
+
+    findOneMcpDom(doc.body, 'tab-bearer').click()
+    expect(controller.getViewState().form.auth).toBe('bearer')
+    const tokenInput = findOneMcpDom(doc.body, 'token-input')
+    for (const value of ['t', 'to', 'tok', 'token-value']) {
+      tokenInput.value = value
+      tokenInput.dispatchEvent({ type: 'input', target: tokenInput })
+      expect(findOneMcpDom(doc.body, 'token-input')).toBe(tokenInput)
+      expect(tokenInput.value).toBe(value)
+    }
+    envHarness.setLocale('zh')
+    expect(findOneMcpDom(doc.body, 'token-input')).toBe(tokenInput)
+    expect(findOneMcpDom(doc.body, 'token-hint').textContent).toContain('需要自定义 Header')
+    expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+    envHarness.setLocale('en')
+    expect(findOneMcpDom(doc.body, 'token-input')).toBe(tokenInput)
+    expect(findOneMcpDom(doc.body, 'token-hint').textContent).toContain('Using a custom header')
+
+    const writes: string[] = []
+    vi.stubGlobal('navigator', { clipboard: { writeText: async (text: string) => { writes.push(text) } } })
+    try {
+      findOneMcpDom(doc.body, 'copy-badge').click()
+      await tick(2)
+      expect(writes).toHaveLength(1)
+      expect(findOneMcpDom(doc.body, 'token-input')).toBe(tokenInput)
+      expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+      expect(findOneMcpDom(doc.body, 'copy-badge').textContent).toBe('Copied Markdown')
+    } finally {
+      vi.unstubAllGlobals()
+    }
     await controller.cancel()
   })
 

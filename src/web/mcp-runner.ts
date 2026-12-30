@@ -158,6 +158,7 @@ export type McpErrorKind =
   | 'oauth-failed'
   | 'oauth-discovery'
   | 'oauth-exchange'
+  | 'forbidden'
 
 export interface McpExistingView {
   readonly server: ConnectorServerRow
@@ -321,6 +322,10 @@ const COPY: Record<string, CopyEntry> = {
     en: 'Could not connect (network timeout or server error). Retry or check the URL.',
     zh: '连接失败（网络超时或服务端错误），请重试或检查 URL。',
   },
+  forbidden: {
+    en: 'Access denied by the server (403 Forbidden). This MCP endpoint may restrict access by client/IP allowlist or require additional permissions.',
+    zh: '服务端拒绝访问（403 Forbidden）。该 MCP 端点可能限制了客户端/IP 白名单，或当前凭据缺少访问权限。',
+  },
   invalidName: { en: 'Invalid server name.', zh: '服务名称无效。' },
   tokenMissing: { en: 'Enter an API key before connecting.', zh: '请先填写 API Key。' },
   saveFailed: { en: 'Could not save the server configuration: {detail}', zh: '保存服务配置失败：{detail}' },
@@ -450,6 +455,7 @@ const MCP_LAUNCH_STYLE = [
   '.dsh-mcp-launch-card{width:min(680px,100%);max-height:calc(100dvh - 48px);margin:auto 0;display:flex;flex-direction:column;background:var(--miu-elevated, var(--dsh-launch-elevated, #FFFFFF));color:var(--miu-text, var(--dsh-launch-text, #1C1917));border:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));border-radius:18px;box-shadow:0 24px 64px rgba(28,25,23,.24);overflow:hidden;font-family:"Inter",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;}',
   '.dsh-mcp-launch-backdrop{--dsh-launch-background:#FAF8F4;--dsh-launch-border:#E4DDD3;--dsh-launch-elevated:#FFFFFF;--dsh-launch-error:#B4322B;--dsh-launch-error-bg:#FDECEB;--dsh-launch-on-primary:#FFFFFF;--dsh-launch-primary:#C4532A;--dsh-launch-primary-tint:#F9EAE3;--dsh-launch-sidebar:#F2EFE9;--dsh-launch-success:#266844;--dsh-launch-success-bg:#E8F3EC;--dsh-launch-surface:#ECE7DF;--dsh-launch-text:#1C1917;--dsh-launch-text-muted:#8A8075;--dsh-launch-text-secondary:#5E564E;--dsh-launch-warning:#8E5312;--dsh-launch-warning-bg:#FDF2DC;}',
   '.dsh-mcp-launch-notices{display:flex;flex-direction:column;gap:10px;}',
+  '.dsh-mcp-launch-slot{display:flex;flex-direction:column;gap:12px;}.dsh-mcp-launch-slot:empty{display:none;}',
   '.dsh-mcp-launch-form{display:flex;flex-direction:column;gap:12px;}',
   'body.dsh-has-banner .dsh-mcp-launch-backdrop{padding-top:56px;}',
   '.dsh-mcp-launch-header{padding:22px 24px 12px;border-bottom:1px solid var(--miu-border, var(--dsh-launch-border, #E4DDD3));flex:none;}',
@@ -544,117 +550,380 @@ function findFocusTarget(root: HTMLElement, value: string): HTMLElement | null {
   return visit(root)
 }
 
-function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
+interface BearerPanelView {
+  readonly kind: 'bearer'
+  readonly field: HTMLElement
+  readonly label: HTMLElement
+  readonly input: HTMLInputElement
+  readonly tokenHint: HTMLElement
+  readonly vaultHint: HTMLElement
+}
+
+interface OAuthPanelView {
+  readonly kind: 'oauth'
+  readonly expanded: boolean
+  readonly container: HTMLElement
+  readonly summary?: HTMLElement
+  readonly clientLabel: HTMLElement
+  readonly clientInput: HTMLInputElement
+  readonly scopeLabel: HTMLElement
+  readonly scopeInput: HTMLInputElement
+  readonly vaultHint: HTMLElement
+}
+
+type AuthPanelView = BearerPanelView | OAuthPanelView
+
+interface ConflictView {
+  readonly key: string
+  readonly box: HTMLElement
+  readonly message: HTMLElement
+  readonly checkbox: HTMLInputElement
+  readonly labelText: HTMLElement
+}
+
+interface FormView {
+  readonly formBox: HTMLElement
+  readonly nameLabel: HTMLElement
+  readonly nameInput: HTMLInputElement
+  readonly nameErrorSlot: HTMLElement
+  nameErrorNode?: HTMLElement
+  readonly conflictSlot: HTMLElement
+  conflict?: ConflictView
+  readonly tabsBox: HTMLElement
+  readonly tabs: Record<McpLaunchAuth, { readonly button: HTMLButtonElement; readonly key: string }>
+  readonly authPanelSlot: HTMLElement
+  authPanel?: AuthPanelView
+}
+
+interface ShellView {
+  readonly card: HTMLElement
+  readonly kicker: HTMLElement
+  readonly title: HTMLElement
+  readonly sourceUrl: HTMLElement
+  readonly copyBadge: HTMLButtonElement
+  readonly noticesSlot: HTMLElement
+  readonly contentSlot: HTMLElement
+  readonly footerGuide: HTMLElement
+  readonly cloudLink: HTMLAnchorElement
+  readonly actionsSlot: HTMLElement
+  formView?: FormView
+}
+
+function buildInvalidCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
   const locale = options.getLocale()
-  const state = options.getState()
   const card = createEl(doc, 'div', { class: 'dsh-mcp-launch-card', 'data-miuagent-mcp-launch': 'card' })
-
   const header = createEl(doc, 'div', { class: 'dsh-mcp-launch-header' })
-  const spec = state.spec
-  if (state.phase === 'invalid' || spec === undefined) {
-    appendAll(header, [
-      createEl(doc, 'div', { class: 'dsh-mcp-launch-kicker', 'data-miuagent-mcp-launch': 'kicker' }, 'Remote MCP'),
-      createEl(doc, 'h2', { class: 'dsh-mcp-launch-title', 'data-miuagent-mcp-launch': 'invalid-title' }, tr(locale, 'invalidTitle')),
-    ])
-    const body = createEl(doc, 'div', { class: 'dsh-mcp-launch-body' })
-    body.appendChild(createEl(doc, 'div', {
-      class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'invalid-notice',
-    }, tr(locale, 'invalidBody')))
-    const actions = createEl(doc, 'div', { class: 'dsh-mcp-launch-actions' })
-    const close = createEl(doc, 'button', {
-      type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'close',
-    }, tr(locale, 'close')) as HTMLButtonElement
-    close.addEventListener('click', () => { options.onCancel() })
-    actions.appendChild(close)
-    appendAll(card, [header, body, actions])
-    return card
-  }
-
-  const badgeCopied = options.isBadgeCopied?.() === true
-  const sourceRow = createEl(doc, 'div', { class: 'dsh-mcp-launch-source-row', 'data-miuagent-mcp-launch': 'source-row' })
-  sourceRow.appendChild(createEl(doc, 'div', {
-    class: 'dsh-mcp-launch-source', 'data-miuagent-mcp-launch': 'source-url',
-  }, spec.url))
-  const copyBadge = createEl(doc, 'button', {
-    type: 'button',
-    class: 'dsh-mcp-launch-badge-action',
-    'data-miuagent-mcp-launch': 'copy-badge',
-    title: tr(locale, 'copyBadgeTitle'),
-    ...(badgeCopied ? { 'data-copied': 'true' } : {}),
-  }, tr(locale, badgeCopied ? 'copiedBadge' : 'copyBadge')) as HTMLButtonElement
-  copyBadge.addEventListener('click', () => { options.onCopyBadge?.() })
-  sourceRow.appendChild(copyBadge)
   appendAll(header, [
-    createEl(doc, 'div', { class: 'dsh-mcp-launch-kicker', 'data-miuagent-mcp-launch': 'kicker' },
-      tr(locale, 'kicker', { host: spec.host })),
-    createEl(doc, 'h2', { class: 'dsh-mcp-launch-title', 'data-miuagent-mcp-launch': 'title' }, state.form.name || spec.name),
-    sourceRow,
+    createEl(doc, 'div', { class: 'dsh-mcp-launch-kicker', 'data-miuagent-mcp-launch': 'kicker' }, 'Remote MCP'),
+    createEl(doc, 'h2', { class: 'dsh-mcp-launch-title', 'data-miuagent-mcp-launch': 'invalid-title' }, tr(locale, 'invalidTitle')),
   ])
+  const body = createEl(doc, 'div', { class: 'dsh-mcp-launch-body' })
+  body.appendChild(createEl(doc, 'div', {
+    class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'invalid-notice',
+  }, tr(locale, 'invalidBody')))
+  const actions = createEl(doc, 'div', { class: 'dsh-mcp-launch-actions' })
+  const close = createEl(doc, 'button', {
+    type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'close',
+  }, tr(locale, 'close')) as HTMLButtonElement
+  close.addEventListener('click', () => { options.onCancel() })
+  actions.appendChild(close)
+  appendAll(card, [header, body, actions])
+  return card
+}
 
-  const body = createEl(doc, 'div', { class: 'dsh-mcp-launch-body', 'data-miuagent-mcp-launch': 'body' })
-  const notices = createEl(doc, 'div', { class: 'dsh-mcp-launch-notices', 'data-miuagent-mcp-launch': 'notices' })
-  {
-    notices.appendChild(createEl(doc, 'p', {
-      class: 'dsh-mcp-launch-notice', 'data-miuagent-mcp-launch': 'third-party-notice',
-    }, tr(locale, 'thirdParty')))
-    if (state.hasMountedFolders) {
-      notices.appendChild(createEl(doc, 'p', {
-        class: 'dsh-mcp-launch-notice', 'data-miuagent-mcp-launch': 'local-mount-notice', 'data-kind': 'warning',
-      }, tr(locale, 'localMount')))
+function buildBearerPanel(doc: Document, options: McpLaunchModalOptions): BearerPanelView {
+  const field = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
+  const label = createEl(doc, 'span', { class: 'dsh-mcp-launch-label' })
+  const input = createEl(doc, 'input', {
+    class: 'dsh-mcp-launch-input',
+    type: 'password',
+    'data-miuagent-mcp-launch': 'token-input',
+    autocomplete: 'off',
+  }) as HTMLInputElement
+  input.addEventListener('input', () => { options.onTokenChange(input.value) })
+  field.appendChild(label)
+  field.appendChild(input)
+  const tokenHint = createEl(doc, 'p', { class: 'dsh-mcp-launch-hint', 'data-miuagent-mcp-launch': 'token-hint' })
+  const vaultHint = createEl(doc, 'p', { class: 'dsh-mcp-launch-hint' })
+  return { kind: 'bearer', field, label, input, tokenHint, vaultHint }
+}
+
+function buildOAuthPanel(doc: Document, expanded: boolean, options: McpLaunchModalOptions): OAuthPanelView {
+  const container = expanded
+    ? createEl(doc, 'div', {
+      style: 'display:flex;flex-direction:column;gap:8px;',
+      'data-miuagent-mcp-launch': 'oauth-advanced-fields',
+    })
+    : createEl(doc, 'details', { class: 'dsh-mcp-launch-details', 'data-miuagent-mcp-launch': 'oauth-advanced' })
+  let summary: HTMLElement | undefined
+  if (!expanded) {
+    summary = createEl(doc, 'summary')
+    container.appendChild(summary)
+  }
+  const clientField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
+  const clientLabel = createEl(doc, 'span', { class: 'dsh-mcp-launch-label' })
+  const clientInput = createEl(doc, 'input', {
+    class: 'dsh-mcp-launch-input',
+    type: 'text',
+    'data-miuagent-mcp-launch': 'client-id-input',
+    autocomplete: 'off',
+  }) as HTMLInputElement
+  clientInput.addEventListener('input', () => { options.onClientIdChange(clientInput.value) })
+  clientField.appendChild(clientLabel)
+  clientField.appendChild(clientInput)
+  const scopeField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
+  const scopeLabel = createEl(doc, 'span', { class: 'dsh-mcp-launch-label' })
+  const scopeInput = createEl(doc, 'input', {
+    class: 'dsh-mcp-launch-input',
+    type: 'text',
+    'data-miuagent-mcp-launch': 'scope-input',
+    autocomplete: 'off',
+  }) as HTMLInputElement
+  scopeInput.addEventListener('input', () => { options.onScopeChange(scopeInput.value) })
+  scopeField.appendChild(scopeLabel)
+  scopeField.appendChild(scopeInput)
+  appendAll(container, [clientField, scopeField])
+  const vaultHint = createEl(doc, 'p', { class: 'dsh-mcp-launch-hint' })
+  return {
+    kind: 'oauth', expanded, container,
+    ...(summary === undefined ? {} : { summary }),
+    clientLabel, clientInput, scopeLabel, scopeInput, vaultHint,
+  }
+}
+
+function buildFormView(doc: Document, options: McpLaunchModalOptions): FormView {
+  const formBox = createEl(doc, 'div', { class: 'dsh-mcp-launch-form', 'data-miuagent-mcp-launch': 'form' })
+  const nameField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
+  const nameLabel = createEl(doc, 'span', { class: 'dsh-mcp-launch-label' })
+  const nameInput = createEl(doc, 'input', {
+    class: 'dsh-mcp-launch-input',
+    type: 'text',
+    'data-miuagent-mcp-launch': 'name-input',
+    autocomplete: 'off',
+    spellcheck: 'false',
+  }) as HTMLInputElement
+  nameInput.addEventListener('input', () => { options.onNameChange(nameInput.value) })
+  nameField.appendChild(nameLabel)
+  nameField.appendChild(nameInput)
+  const nameErrorSlot = createEl(doc, 'div', { class: 'dsh-mcp-launch-slot' })
+  const conflictSlot = createEl(doc, 'div', { class: 'dsh-mcp-launch-slot' })
+  const tabsBox = createEl(doc, 'div', { class: 'dsh-mcp-launch-tabs', role: 'tablist', 'aria-label': 'Authentication' })
+  const tabs = {} as Record<McpLaunchAuth, { readonly button: HTMLButtonElement; readonly key: string }>
+  const authOptions: Array<{ readonly value: McpLaunchAuth; readonly key: string }> = [
+    { value: 'none', key: 'authNone' },
+    { value: 'bearer', key: 'authToken' },
+    { value: 'oauth', key: 'authOAuth' },
+  ]
+  for (const option of authOptions) {
+    const button = createEl(doc, 'button', {
+      type: 'button',
+      class: 'dsh-mcp-launch-tab',
+      role: 'tab',
+      'data-miuagent-mcp-launch': `tab-${option.value}`,
+    }) as HTMLButtonElement
+    button.addEventListener('click', () => { options.onSelectAuth(option.value) })
+    tabs[option.value] = { button, key: option.key }
+    tabsBox.appendChild(button)
+  }
+  const authPanelSlot = createEl(doc, 'div', { class: 'dsh-mcp-launch-slot' })
+  appendAll(formBox, [nameField, nameErrorSlot, conflictSlot, tabsBox, authPanelSlot])
+  return { formBox, nameLabel, nameInput, nameErrorSlot, conflictSlot, tabsBox, tabs, authPanelSlot }
+}
+
+function ensureConflictView(
+  form: FormView,
+  doc: Document,
+  state: McpLaunchViewState,
+  options: McpLaunchModalOptions,
+): ConflictView | undefined {
+  const conflict = state.conflict
+  if (conflict === undefined) {
+    if (form.conflict !== undefined) {
+      form.conflictSlot.replaceChildren()
+      form.conflict = undefined
     }
-    if (state.ephemeral) {
-      notices.appendChild(createEl(doc, 'p', {
-        class: 'dsh-mcp-launch-notice', 'data-miuagent-mcp-launch': 'ephemeral-notice', 'data-kind': 'warning',
-      }, tr(locale, 'ephemeral')))
+    return undefined
+  }
+  if (form.conflict?.key === conflict.key) return form.conflict
+  form.conflictSlot.replaceChildren()
+  const box = createEl(doc, 'div', {
+    class: 'dsh-mcp-launch-conflict', role: 'alert', 'data-miuagent-mcp-launch': 'conflict',
+  })
+  const message = createEl(doc, 'div', { 'data-miuagent-mcp-launch': 'conflict-message' })
+  const label = createEl(doc, 'label')
+  const checkbox = createEl(doc, 'input', {
+    type: 'checkbox', 'data-miuagent-mcp-launch': 'overwrite-checkbox',
+  }) as HTMLInputElement
+  checkbox.addEventListener('change', () => { options.onOverwriteChange(checkbox.checked) })
+  const labelText = createEl(doc, 'span')
+  label.appendChild(checkbox)
+  label.appendChild(labelText)
+  box.appendChild(message)
+  box.appendChild(label)
+  form.conflictSlot.replaceChildren(box)
+  const view: ConflictView = { key: conflict.key, box, message, checkbox, labelText }
+  form.conflict = view
+  return view
+}
+
+function syncFormView(
+  form: FormView,
+  doc: Document,
+  locale: EarlyAccessLocale,
+  state: McpLaunchViewState,
+  options: McpLaunchModalOptions,
+): void {
+  const nameLabelText = tr(locale, 'nameLabel')
+  form.nameLabel.textContent = nameLabelText
+  form.nameInput.setAttribute('aria-label', nameLabelText)
+  if (form.nameInput.value !== state.form.name) form.nameInput.value = state.form.name
+  if (state.nameError !== undefined) {
+    if (form.nameErrorNode === undefined) {
+      form.nameErrorNode = createEl(doc, 'p', {
+        class: 'dsh-mcp-launch-hint',
+        role: 'alert',
+        style: 'color:var(--miu-error, var(--dsh-launch-error, #B4322B));',
+        'data-miuagent-mcp-launch': 'name-error',
+      })
     }
+    form.nameErrorNode.textContent = state.nameError
+    form.nameErrorSlot.replaceChildren(form.nameErrorNode)
+  } else {
+    form.nameErrorSlot.replaceChildren()
+  }
+  const conflictView = ensureConflictView(form, doc, state, options)
+  if (conflictView !== undefined) {
+    conflictView.message.textContent = tr(locale, 'nameConflict')
+    conflictView.labelText.textContent = tr(locale, 'overwrite')
+    if (conflictView.checkbox.checked !== state.form.overwriteChecked) {
+      conflictView.checkbox.checked = state.form.overwriteChecked
+    }
+  }
+  for (const auth of ['none', 'bearer', 'oauth'] as const) {
+    const tab = form.tabs[auth]
+    tab.button.textContent = tr(locale, tab.key)
+    const active = state.form.auth === auth ? 'true' : 'false'
+    tab.button.setAttribute('aria-selected', active)
+    tab.button.setAttribute('data-active', active)
+  }
+  const auth = state.form.auth
+  if (auth === 'none') {
+    if (form.authPanel !== undefined) {
+      form.authPanelSlot.replaceChildren()
+      form.authPanel = undefined
+    }
+    return
+  }
+  if (auth === 'bearer') {
+    if (form.authPanel?.kind !== 'bearer') {
+      form.authPanelSlot.replaceChildren()
+      const panel = buildBearerPanel(doc, options)
+      form.authPanel = panel
+      form.authPanelSlot.replaceChildren(panel.field, panel.tokenHint, panel.vaultHint)
+    }
+    const panel = form.authPanel as BearerPanelView
+    const tokenLabelText = tr(locale, 'tokenLabel')
+    panel.label.textContent = tokenLabelText
+    panel.input.setAttribute('aria-label', tokenLabelText)
+    panel.input.setAttribute('placeholder', tr(locale, 'tokenPlaceholder'))
+    if (panel.input.value !== state.form.token) panel.input.value = state.form.token
+    panel.tokenHint.textContent = tr(locale, 'tokenHint')
+    panel.vaultHint.textContent = tr(locale, 'credentialsVault')
+    return
+  }
+  const expanded = state.form.showOAuthAdvanced || state.spec?.hasUrlOAuthParams === true
+  if (form.authPanel?.kind !== 'oauth' || form.authPanel.expanded !== expanded) {
+    form.authPanelSlot.replaceChildren()
+    const panel = buildOAuthPanel(doc, expanded, options)
+    form.authPanel = panel
+    form.authPanelSlot.replaceChildren(panel.container, panel.vaultHint)
+  }
+  const panel = form.authPanel as OAuthPanelView
+  const clientLabelText = tr(locale, 'clientIdLabel')
+  const scopeLabelText = tr(locale, 'scopeLabel')
+  if (panel.summary !== undefined) panel.summary.textContent = tr(locale, 'oauthOptional')
+  panel.clientLabel.textContent = clientLabelText
+  panel.clientInput.setAttribute('aria-label', clientLabelText)
+  panel.clientInput.setAttribute('placeholder', tr(locale, 'clientIdPlaceholder'))
+  if (panel.clientInput.value !== state.form.clientId) panel.clientInput.value = state.form.clientId
+  panel.scopeLabel.textContent = scopeLabelText
+  panel.scopeInput.setAttribute('aria-label', scopeLabelText)
+  panel.scopeInput.setAttribute('placeholder', tr(locale, 'scopePlaceholder'))
+  if (panel.scopeInput.value !== state.form.scope) panel.scopeInput.value = state.form.scope
+  panel.vaultHint.textContent = tr(locale, 'credentialsVault')
+}
+
+function buildNoticeNodes(
+  doc: Document,
+  locale: EarlyAccessLocale,
+  state: McpLaunchViewState,
+): HTMLElement[] {
+  const nodes: HTMLElement[] = []
+  nodes.push(createEl(doc, 'p', {
+    class: 'dsh-mcp-launch-notice', 'data-miuagent-mcp-launch': 'third-party-notice',
+  }, tr(locale, 'thirdParty')))
+  if (state.hasMountedFolders) {
+    nodes.push(createEl(doc, 'p', {
+      class: 'dsh-mcp-launch-notice', 'data-miuagent-mcp-launch': 'local-mount-notice', 'data-kind': 'warning',
+    }, tr(locale, 'localMount')))
+  }
+  if (state.ephemeral) {
+    nodes.push(createEl(doc, 'p', {
+      class: 'dsh-mcp-launch-notice', 'data-miuagent-mcp-launch': 'ephemeral-notice', 'data-kind': 'warning',
+    }, tr(locale, 'ephemeral')))
   }
   if (state.phase === 'locked') {
-    notices.appendChild(createEl(doc, 'div', {
+    nodes.push(createEl(doc, 'div', {
       class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'locked-notice',
     }, tr(locale, 'lockedNotice')))
   }
   if (state.phase === 'unavailable') {
-    notices.appendChild(createEl(doc, 'div', {
+    nodes.push(createEl(doc, 'div', {
       class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'unavailable-notice',
     }, tr(locale, 'unavailableNotice')))
   }
   if (state.error !== undefined && state.error.kind !== 'oauth-required' && state.error.kind !== 'dcr') {
-    const errorText = formatError(locale, state.error.kind, state.error.detail)
-    notices.appendChild(createEl(doc, 'div', {
+    nodes.push(createEl(doc, 'div', {
       class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'error',
-    }, errorText))
+    }, formatError(locale, state.error.kind, state.error.detail)))
   }
   if (state.error?.kind === 'oauth-required') {
-    notices.appendChild(createEl(doc, 'div', {
+    nodes.push(createEl(doc, 'div', {
       class: 'dsh-mcp-launch-highlight', role: 'status', 'data-miuagent-mcp-launch': 'oauth-highlight',
     }, tr(locale, 'oauthRequired')))
   }
   if (state.oauthHighlight || state.error?.kind === 'dcr') {
-    notices.appendChild(createEl(doc, 'div', {
+    nodes.push(createEl(doc, 'div', {
       class: 'dsh-mcp-launch-highlight', role: 'alert', 'data-miuagent-mcp-launch': 'dcr-highlight',
     }, tr(locale, 'dcrFailed')))
   }
-  body.appendChild(notices)
+  return nodes
+}
 
+function buildDynamicContentNodes(
+  doc: Document,
+  locale: EarlyAccessLocale,
+  state: McpLaunchViewState,
+  options: McpLaunchModalOptions,
+): HTMLElement[] {
+  const nodes: HTMLElement[] = []
   const existing = state.existing
   if (state.phase === 'existing-connected' && existing !== undefined) {
     const panel = createEl(doc, 'div', { class: 'dsh-mcp-launch-existing', 'data-miuagent-mcp-launch': 'existing' })
     panel.appendChild(createEl(doc, 'div', { 'data-miuagent-mcp-launch': 'existing-message' },
       tr(locale, 'alreadyConnected', { name: existing.server.name, count: String(existing.toolCount ?? 0) })))
-    body.appendChild(panel)
+    nodes.push(panel)
   } else if (state.phase === 'existing-issues' && existing !== undefined) {
     const panel = createEl(doc, 'div', { class: 'dsh-mcp-launch-existing', 'data-miuagent-mcp-launch': 'existing' })
     panel.appendChild(createEl(doc, 'div', { 'data-miuagent-mcp-launch': 'existing-message' },
       tr(locale, existing.server.state === 'off' ? 'existingOff' : 'existingIssues')))
-    body.appendChild(panel)
+    nodes.push(panel)
   }
-
   if (state.phase === 'connected' && state.connected !== undefined) {
-    body.appendChild(createEl(doc, 'p', {
+    nodes.push(createEl(doc, 'p', {
       class: 'dsh-mcp-launch-notice', 'data-kind': 'success', 'data-miuagent-mcp-launch': 'connected-notice',
     }, tr(locale, 'connected', { count: String(state.connected.toolCount) })))
   }
-
   if (state.phase === 'cors' && state.cors !== undefined) {
     const corsBox = createEl(doc, 'div', { class: 'dsh-mcp-launch-cors', 'data-miuagent-mcp-launch': 'cors' })
     corsBox.appendChild(createEl(doc, 'div', {
@@ -684,9 +953,8 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
         style: 'margin:0;', 'data-miuagent-mcp-launch': 'cors-other-browser',
       }, tr(locale, 'corsOtherBrowser')))
     }
-    body.appendChild(corsBox)
+    nodes.push(corsBox)
   }
-
   if (state.phase === 'connecting') {
     const progress = createEl(doc, 'div', { class: 'dsh-mcp-launch-progress', 'data-miuagent-mcp-launch': 'progress' })
     progress.appendChild(createEl(doc, 'div', {
@@ -694,162 +962,33 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
     }, tr(locale, state.form.auth === 'oauth' ? 'oauthWaiting' : 'connecting')))
     const safeAuthUrl = safeAuthorizationUrl(state.authUrl)
     if (safeAuthUrl !== undefined) {
-      const authLink = createEl(doc, 'a', {
+      progress.appendChild(createEl(doc, 'a', {
         href: safeAuthUrl,
         target: '_blank',
         rel: 'noopener noreferrer',
         'data-miuagent-mcp-launch': 'auth-link',
-      }, tr(locale, 'openAuth'))
-      progress.appendChild(authLink)
+      }, tr(locale, 'openAuth')))
     }
-    body.appendChild(progress)
+    nodes.push(progress)
   }
+  return nodes
+}
 
-  const showForm = state.phase === 'preparing' || state.phase === 'form'
-  let nameInput: HTMLInputElement | undefined
-  let tokenInput: HTMLInputElement | undefined
-  let clientIdInput: HTMLInputElement | undefined
-  if (showForm) {
-    const formBox = createEl(doc, 'div', { class: 'dsh-mcp-launch-form', 'data-miuagent-mcp-launch': 'form' })
-    const nameField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
-    nameField.appendChild(createEl(doc, 'span', { class: 'dsh-mcp-launch-label' }, tr(locale, 'nameLabel')))
-    nameInput = createEl(doc, 'input', {
-      class: 'dsh-mcp-launch-input',
-      type: 'text',
-      'data-miuagent-mcp-launch': 'name-input',
-      'aria-label': tr(locale, 'nameLabel'),
-      value: state.form.name,
-      autocomplete: 'off',
-      spellcheck: 'false',
-    }) as HTMLInputElement
-    nameInput.addEventListener('input', () => { options.onNameChange(nameInput?.value ?? '') })
-    nameField.appendChild(nameInput)
-    formBox.appendChild(nameField)
-    if (state.nameError !== undefined) {
-      formBox.appendChild(createEl(doc, 'p', {
-        class: 'dsh-mcp-launch-hint', role: 'alert', style: 'color:var(--miu-error, var(--dsh-launch-error, #B4322B));',
-        'data-miuagent-mcp-launch': 'name-error',
-      }, state.nameError))
-    }
-    if (state.conflict !== undefined) {
-      const conflictBox = createEl(doc, 'div', {
-        class: 'dsh-mcp-launch-conflict', role: 'alert', 'data-miuagent-mcp-launch': 'conflict',
-      })
-      conflictBox.appendChild(createEl(doc, 'div', { 'data-miuagent-mcp-launch': 'conflict-message' }, tr(locale, 'nameConflict')))
-      const label = createEl(doc, 'label')
-      const checkbox = createEl(doc, 'input', {
-        type: 'checkbox', 'data-miuagent-mcp-launch': 'overwrite-checkbox',
-      }) as HTMLInputElement
-      checkbox.checked = state.form.overwriteChecked
-      checkbox.addEventListener('change', () => { options.onOverwriteChange(checkbox.checked) })
-      label.appendChild(checkbox)
-      label.appendChild(createEl(doc, 'span', undefined, tr(locale, 'overwrite')))
-      conflictBox.appendChild(label)
-      formBox.appendChild(conflictBox)
-    }
-
-    const tabs = createEl(doc, 'div', { class: 'dsh-mcp-launch-tabs', role: 'tablist', 'aria-label': 'Authentication' })
-    const authOptions: Array<{ readonly value: McpLaunchAuth; readonly key: string }> = [
-      { value: 'none', key: 'authNone' },
-      { value: 'bearer', key: 'authToken' },
-      { value: 'oauth', key: 'authOAuth' },
-    ]
-    for (const option of authOptions) {
-      const tab = createEl(doc, 'button', {
-        type: 'button',
-        class: 'dsh-mcp-launch-tab',
-        role: 'tab',
-        'aria-selected': state.form.auth === option.value ? 'true' : 'false',
-        'data-active': state.form.auth === option.value ? 'true' : 'false',
-        'data-miuagent-mcp-launch': `tab-${option.value}`,
-      }, tr(locale, option.key)) as HTMLButtonElement
-      tab.addEventListener('click', () => { options.onSelectAuth(option.value) })
-      tabs.appendChild(tab)
-    }
-    formBox.appendChild(tabs)
-
-    if (state.form.auth === 'bearer') {
-      const tokenField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
-      tokenField.appendChild(createEl(doc, 'span', { class: 'dsh-mcp-launch-label' }, tr(locale, 'tokenLabel')))
-      tokenInput = createEl(doc, 'input', {
-        class: 'dsh-mcp-launch-input',
-        type: 'password',
-        'data-miuagent-mcp-launch': 'token-input',
-        'aria-label': tr(locale, 'tokenLabel'),
-        placeholder: tr(locale, 'tokenPlaceholder'),
-        autocomplete: 'off',
-        value: state.form.token,
-      }) as HTMLInputElement
-      tokenInput.addEventListener('input', () => { options.onTokenChange(tokenInput?.value ?? '') })
-      tokenField.appendChild(tokenInput)
-      formBox.appendChild(tokenField)
-      formBox.appendChild(createEl(doc, 'p', { class: 'dsh-mcp-launch-hint', 'data-miuagent-mcp-launch': 'token-hint' },
-        tr(locale, 'tokenHint')))
-      formBox.appendChild(createEl(doc, 'p', { class: 'dsh-mcp-launch-hint' }, tr(locale, 'credentialsVault')))
-    }
-    if (state.form.auth === 'oauth') {
-      const expanded = state.form.showOAuthAdvanced || spec.hasUrlOAuthParams
-      const container = expanded
-        ? createEl(doc, 'div', {
-          style: 'display:flex;flex-direction:column;gap:8px;',
-          'data-miuagent-mcp-launch': 'oauth-advanced-fields',
-        })
-        : createEl(doc, 'details', { class: 'dsh-mcp-launch-details', 'data-miuagent-mcp-launch': 'oauth-advanced' })
-      if (!expanded) container.appendChild(createEl(doc, 'summary', undefined, tr(locale, 'oauthOptional')))
-      const clientField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
-      clientField.appendChild(createEl(doc, 'span', { class: 'dsh-mcp-launch-label' }, tr(locale, 'clientIdLabel')))
-      clientIdInput = createEl(doc, 'input', {
-        class: 'dsh-mcp-launch-input',
-        type: 'text',
-        'data-miuagent-mcp-launch': 'client-id-input',
-        'aria-label': tr(locale, 'clientIdLabel'),
-        placeholder: tr(locale, 'clientIdPlaceholder'),
-        autocomplete: 'off',
-        value: state.form.clientId,
-      }) as HTMLInputElement
-      clientIdInput.addEventListener('input', () => { options.onClientIdChange(clientIdInput?.value ?? '') })
-      clientField.appendChild(clientIdInput)
-      const scopeField = createEl(doc, 'label', { class: 'dsh-mcp-launch-field' })
-      scopeField.appendChild(createEl(doc, 'span', { class: 'dsh-mcp-launch-label' }, tr(locale, 'scopeLabel')))
-      const scopeInput = createEl(doc, 'input', {
-        class: 'dsh-mcp-launch-input',
-        type: 'text',
-        'data-miuagent-mcp-launch': 'scope-input',
-        'aria-label': tr(locale, 'scopeLabel'),
-        placeholder: tr(locale, 'scopePlaceholder'),
-        autocomplete: 'off',
-        value: state.form.scope,
-      }) as HTMLInputElement
-      scopeInput.addEventListener('input', () => { options.onScopeChange(scopeInput?.value ?? '') })
-      scopeField.appendChild(scopeInput)
-      appendAll(container, [clientField, scopeField])
-      formBox.appendChild(container)
-      formBox.appendChild(createEl(doc, 'p', { class: 'dsh-mcp-launch-hint' }, tr(locale, 'credentialsVault')))
-    }
-    body.appendChild(formBox)
-  }
-
-  const footer = createEl(doc, 'div', { class: 'dsh-mcp-launch-footer', 'data-miuagent-mcp-launch': 'footer' })
-  footer.appendChild(createEl(doc, 'p', {
-    class: 'dsh-mcp-launch-footer-guide', 'data-miuagent-mcp-launch': 'footer-guide',
-  }, tr(locale, 'footerGuide')))
-  const cloudLink = createEl(doc, 'a', {
-    'data-miuagent-mcp-launch': 'cloud-sandbox-link',
-    href: options.earlyAccessUrl('cloud_sandbox', locale),
-    target: '_blank',
-    rel: 'noopener noreferrer',
-  }, tr(locale, 'cloudSandbox'))
-  footer.appendChild(cloudLink)
-
-  const actions = createEl(doc, 'div', { class: 'dsh-mcp-launch-actions', 'data-miuagent-mcp-launch': 'actions' })
+function buildActionNodes(
+  doc: Document,
+  locale: EarlyAccessLocale,
+  state: McpLaunchViewState,
+  options: McpLaunchModalOptions,
+): HTMLElement[] {
+  const nodes: HTMLElement[] = []
+  const closePhase = state.phase === 'locked' || state.phase === 'unavailable' || state.phase === 'cors'
   const cancelButton = createEl(doc, 'button', {
     type: 'button',
     class: 'dsh-mcp-launch-button',
-    'data-miuagent-mcp-launch': state.phase === 'locked' || state.phase === 'unavailable' || state.phase === 'cors' ? 'close' : 'cancel',
-  }, tr(locale, state.phase === 'locked' || state.phase === 'unavailable' || state.phase === 'cors' ? 'close' : 'cancel')) as HTMLButtonElement
+    'data-miuagent-mcp-launch': closePhase ? 'close' : 'cancel',
+  }, tr(locale, closePhase ? 'close' : 'cancel')) as HTMLButtonElement
   cancelButton.addEventListener('click', () => { options.onCancel() })
-  actions.appendChild(cancelButton)
-
+  nodes.push(cancelButton)
   if (state.phase === 'form' || state.phase === 'preparing') {
     const connectButton = createEl(doc, 'button', {
       type: 'button',
@@ -864,16 +1003,15 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
       || conflictBlocked
     setDisabled(connectButton, disabled)
     connectButton.addEventListener('click', () => { options.onConnect() })
-    actions.appendChild(connectButton)
+    nodes.push(connectButton)
   } else if (state.phase === 'connecting') {
     const connectButton = createEl(doc, 'button', {
       type: 'button',
       class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary',
       'data-miuagent-mcp-launch': 'connect',
-      disabled: '',
     }, tr(locale, 'connecting')) as HTMLButtonElement
     setDisabled(connectButton, true)
-    actions.appendChild(connectButton)
+    nodes.push(connectButton)
   } else if (state.phase === 'connected') {
     const openButton = createEl(doc, 'button', {
       type: 'button',
@@ -881,7 +1019,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
       'data-miuagent-mcp-launch': 'open-workspace',
     }, tr(locale, 'openWorkspace')) as HTMLButtonElement
     openButton.addEventListener('click', () => { options.onConnect() })
-    actions.appendChild(openButton)
+    nodes.push(openButton)
   } else if (state.phase === 'existing-connected') {
     const reconfigure = createEl(doc, 'button', {
       type: 'button', class: 'dsh-mcp-launch-button', 'data-miuagent-mcp-launch': 'reconfigure',
@@ -891,13 +1029,14 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
       type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'open-workspace',
     }, tr(locale, 'openWorkspace')) as HTMLButtonElement
     openButton.addEventListener('click', () => { options.onConnect() })
-    appendAll(actions, [reconfigure, openButton])
-  } else if (state.phase === 'existing-issues' && existing !== undefined) {
+    nodes.push(reconfigure, openButton)
+  } else if (state.phase === 'existing-issues' && state.existing !== undefined) {
+    const existing = state.existing
     const reconfigure = createEl(doc, 'button', {
       type: 'button', class: 'dsh-mcp-launch-button', 'data-miuagent-mcp-launch': 'reconfigure',
     }, tr(locale, 'reconfigure')) as HTMLButtonElement
     reconfigure.addEventListener('click', () => { options.onReconfigure() })
-    actions.appendChild(reconfigure)
+    nodes.push(reconfigure)
     const primary = createEl(doc, 'button', {
       type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'existing-primary',
     }, tr(locale, existing.canEnable ? 'enableConnect' : existing.isOAuth ? 'signInConnect' : 'retry')) as HTMLButtonElement
@@ -906,32 +1045,104 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
       else if (existing.isOAuth) options.onExistingReauth()
       else options.onExistingRetry()
     })
-    actions.appendChild(primary)
+    nodes.push(primary)
   } else if (state.phase === 'locked') {
     const copyUrl = createEl(doc, 'button', {
       type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'copy-url',
     }, tr(locale, options.isUrlCopied?.() === true ? 'copiedUrl' : 'copyUrl')) as HTMLButtonElement
     copyUrl.addEventListener('click', () => { options.onCopyUrl?.() })
-    actions.appendChild(copyUrl)
+    nodes.push(copyUrl)
   } else if (state.phase === 'unavailable') {
     const disabledButton = createEl(doc, 'button', {
       type: 'button', class: 'dsh-mcp-launch-button dsh-mcp-launch-button-primary', 'data-miuagent-mcp-launch': 'connect',
     }, tr(locale, 'unavailableButton')) as HTMLButtonElement
     setDisabled(disabledButton, true)
-    actions.appendChild(disabledButton)
+    nodes.push(disabledButton)
   } else if (state.phase === 'cors') {
     const copyCors = createEl(doc, 'button', {
       type: 'button', class: 'dsh-mcp-launch-button', 'data-miuagent-mcp-launch': 'copy-cors',
     }, tr(locale, options.isCorsCopied?.() === true ? 'copiedCors' : 'copyCors')) as HTMLButtonElement
     copyCors.addEventListener('click', () => { options.onCopyCors?.() })
-    actions.appendChild(copyCors)
+    nodes.push(copyCors)
   }
+  return nodes
+}
 
-  appendAll(card, [header, body, footer, actions])
-  void nameInput
-  void tokenInput
-  void clientIdInput
-  return card
+function buildShell(doc: Document, options: McpLaunchModalOptions, state: McpLaunchViewState): ShellView {
+  const locale = options.getLocale()
+  const spec = state.spec
+  const card = createEl(doc, 'div', { class: 'dsh-mcp-launch-card', 'data-miuagent-mcp-launch': 'card' })
+  const header = createEl(doc, 'div', { class: 'dsh-mcp-launch-header' })
+  const kicker = createEl(doc, 'div', { class: 'dsh-mcp-launch-kicker', 'data-miuagent-mcp-launch': 'kicker' })
+  const title = createEl(doc, 'h2', { class: 'dsh-mcp-launch-title', 'data-miuagent-mcp-launch': 'title' })
+  const sourceRow = createEl(doc, 'div', { class: 'dsh-mcp-launch-source-row', 'data-miuagent-mcp-launch': 'source-row' })
+  const sourceUrl = createEl(doc, 'div', {
+    class: 'dsh-mcp-launch-source', 'data-miuagent-mcp-launch': 'source-url',
+  }, spec?.url ?? '')
+  const copyBadge = createEl(doc, 'button', {
+    type: 'button',
+    class: 'dsh-mcp-launch-badge-action',
+    'data-miuagent-mcp-launch': 'copy-badge',
+  }) as HTMLButtonElement
+  copyBadge.addEventListener('click', () => { options.onCopyBadge?.() })
+  sourceRow.appendChild(sourceUrl)
+  sourceRow.appendChild(copyBadge)
+  appendAll(header, [kicker, title, sourceRow])
+  const body = createEl(doc, 'div', { class: 'dsh-mcp-launch-body', 'data-miuagent-mcp-launch': 'body' })
+  const noticesSlot = createEl(doc, 'div', { class: 'dsh-mcp-launch-notices', 'data-miuagent-mcp-launch': 'notices' })
+  const contentSlot = createEl(doc, 'div', { class: 'dsh-mcp-launch-slot', 'data-miuagent-mcp-launch': 'content' })
+  appendAll(body, [noticesSlot, contentSlot])
+  const footer = createEl(doc, 'div', { class: 'dsh-mcp-launch-footer', 'data-miuagent-mcp-launch': 'footer' })
+  const footerGuide = createEl(doc, 'p', {
+    class: 'dsh-mcp-launch-footer-guide', 'data-miuagent-mcp-launch': 'footer-guide',
+  }, tr(locale, 'footerGuide'))
+  const cloudLink = createEl(doc, 'a', {
+    'data-miuagent-mcp-launch': 'cloud-sandbox-link',
+    target: '_blank',
+    rel: 'noopener noreferrer',
+  }, tr(locale, 'cloudSandbox')) as HTMLAnchorElement
+  appendAll(footer, [footerGuide, cloudLink])
+  const actionsSlot = createEl(doc, 'div', { class: 'dsh-mcp-launch-actions', 'data-miuagent-mcp-launch': 'actions' })
+  appendAll(card, [header, body, footer, actionsSlot])
+  return { card, kicker, title, sourceUrl, copyBadge, noticesSlot, contentSlot, footerGuide, cloudLink, actionsSlot }
+}
+
+function syncShell(
+  shell: ShellView,
+  doc: Document,
+  options: McpLaunchModalOptions,
+  state: McpLaunchViewState,
+): void {
+  const locale = options.getLocale()
+  const spec = state.spec
+  if (spec === undefined) return
+  shell.kicker.textContent = tr(locale, 'kicker', { host: spec.host })
+  shell.title.textContent = state.form.name || spec.name
+  shell.sourceUrl.textContent = spec.url
+  const badgeCopied = options.isBadgeCopied?.() === true
+  shell.copyBadge.textContent = tr(locale, badgeCopied ? 'copiedBadge' : 'copyBadge')
+  shell.copyBadge.setAttribute('title', tr(locale, 'copyBadgeTitle'))
+  if (badgeCopied) shell.copyBadge.setAttribute('data-copied', 'true')
+  else shell.copyBadge.removeAttribute('data-copied')
+  shell.noticesSlot.replaceChildren(...buildNoticeNodes(doc, locale, state))
+  shell.footerGuide.textContent = tr(locale, 'footerGuide')
+  shell.cloudLink.setAttribute('href', options.earlyAccessUrl('cloud_sandbox', locale))
+  shell.cloudLink.textContent = tr(locale, 'cloudSandbox')
+  const showForm = state.phase === 'preparing' || state.phase === 'form'
+  if (showForm) {
+    if (shell.formView === undefined) {
+      shell.formView = buildFormView(doc, options)
+      shell.contentSlot.replaceChildren(shell.formView.formBox)
+    }
+    syncFormView(shell.formView, doc, locale, state, options)
+  } else {
+    if (shell.formView !== undefined) {
+      shell.formView = undefined
+      shell.contentSlot.replaceChildren()
+    }
+    shell.contentSlot.replaceChildren(...buildDynamicContentNodes(doc, locale, state, options))
+  }
+  shell.actionsSlot.replaceChildren(...buildActionNodes(doc, locale, state, options))
 }
 
 function formatError(locale: EarlyAccessLocale, kind: McpErrorKind, detail?: string): string {
@@ -950,6 +1161,7 @@ function formatError(locale: EarlyAccessLocale, kind: McpErrorKind, detail?: str
     case 'oauth-discovery': return tr(locale, 'oauthDiscoveryFailed')
     case 'oauth-exchange': return tr(locale, 'oauthExchangeFailed')
     case 'generic': return tr(locale, 'genericError')
+    case 'forbidden': return tr(locale, 'forbidden')
   }
 }
 
@@ -1062,11 +1274,20 @@ export function mountMcpLaunchModal(options: McpLaunchModalOptions): McpLaunchMo
   doc.addEventListener?.('keydown', onKeyDown)
   const unsubscribeLocale = options.subscribeLocale(() => { render() })
 
+  let shell: ShellView | undefined
   function render(): void {
     if (closed) return
     const state = options.getState()
-    const card = buildCard(doc, viewOptions)
-    backdrop.replaceChildren(card)
+    if (state.phase === 'invalid' || state.spec === undefined) {
+      shell = undefined
+      backdrop.replaceChildren(buildInvalidCard(doc, viewOptions))
+    } else {
+      if (shell === undefined) {
+        shell = buildShell(doc, viewOptions, state)
+        backdrop.replaceChildren(shell.card)
+      }
+      syncShell(shell, doc, viewOptions, state)
+    }
     if (state.focusTarget !== undefined && state.focusNonce !== lastFocusNonce) {
       lastFocusNonce = state.focusNonce
       const targetName = state.focusTarget === 'connect'
@@ -1076,7 +1297,7 @@ export function mountMcpLaunchModal(options: McpLaunchModalOptions): McpLaunchMo
           : state.focusTarget === 'client-id'
             ? 'client-id-input'
             : 'name-input'
-      const target = findFocusTarget(card, targetName)
+      const target = findFocusTarget(shell?.card ?? backdrop, targetName)
       if (target !== null && typeof (target as HTMLButtonElement).focus === 'function') {
         ;(target as HTMLButtonElement).focus()
       }
@@ -1137,7 +1358,7 @@ interface ActiveOperation {
 
 interface HttpStatusSignal {
   readonly origin: string
-  readonly status: 401 | 404
+  readonly status: 401 | 403 | 404
   readonly oauthChallenge: boolean
 }
 
@@ -1899,13 +2120,14 @@ export class McpRunnerController {
     await this.failConnect(op)
   }
 
-  private classifyProbeFailure(): 'cors' | 'oauth-required' | 'auth-401' | 'not-mcp' | 'generic' {
+  private classifyProbeFailure(): 'cors' | 'oauth-required' | 'auth-401' | 'not-mcp' | 'forbidden' | 'generic' {
     const origin = this.specOrigin()
     if (origin !== undefined && this.corsBlockedOrigins.has(origin)) return 'cors'
     const signal = origin === undefined ? undefined : this.lastHttpStatusByOrigin.get(origin)
     if (signal !== undefined) {
       if (signal.status === 404) return 'not-mcp'
       if (signal.status === 401) return signal.oauthChallenge ? 'oauth-required' : 'auth-401'
+      if (signal.status === 403) return 'forbidden'
     }
     return 'generic'
   }
@@ -1962,6 +2184,9 @@ export class McpRunnerController {
     this.phase = 'form'
     if (classification === 'not-mcp') {
       this.errorKind = 'not-mcp'
+      this.errorDetail = undefined
+    } else if (classification === 'forbidden') {
+      this.errorKind = 'forbidden'
       this.errorDetail = undefined
     } else {
       this.errorKind = 'generic'
@@ -2380,7 +2605,7 @@ export class McpRunnerController {
       const origin = typeof data.origin === 'string' ? data.origin : ''
       const status = data.status
       const oauthChallenge = data.oauthChallenge === true
-      if (origin !== this.specOrigin() || (status !== 401 && status !== 404)) return false
+      if (origin !== this.specOrigin() || (status !== 401 && status !== 403 && status !== 404)) return false
       this.lastHttpStatusByOrigin.set(origin, { origin, status, oauthChallenge })
       return true
     }
