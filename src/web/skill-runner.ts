@@ -7,28 +7,56 @@
 import { parse as parseYaml } from 'yaml'
 import type { PageToWorkerFrame } from '../shared/protocol.ts'
 import type { EarlyAccessInterest, EarlyAccessLocale } from '../shared/early-access.ts'
-import { buildSkillStarterPrompt } from '../shared/mcp-launch.ts'
+import { buildSkillCollectionStarterPrompt, buildSkillStarterPrompt } from '../shared/mcp-launch.ts'
 import {
   GITHUB_OWNER_PATTERN,
   GITHUB_REF_PATTERN,
   GITHUB_REPO_PATTERN,
+  SKILL_COLLECTION_DEFAULT_SELECT_MAX,
+  SKILL_COLLECTION_MAX_SKILLS,
+  SKILL_COLLECTION_MAX_TOTAL_BYTES,
   SKILL_MAX_FILES,
   SKILL_MAX_TOTAL_BYTES,
   SKILL_MD_MAX_BYTES,
+  SKILL_RAW_FETCH_CONCURRENCY,
   SKILL_TREE_PATH,
   decodeUtf8TextStrict,
   encodeGitHubRepoPath,
   isValidSkillName,
   validateSkillInstallPayload,
   validateSkillRelativePath,
+  type SkillCollectionTreeEntry,
   type SkillFilePayload,
 } from '../shared/skill-validation.ts'
+import {
+  mountSkillCollectionModal,
+  type SkillCollectionAvailableSkill,
+  type SkillCollectionBundle,
+  type SkillCollectionFile,
+  type SkillCollectionModalHandle,
+  type SkillCollectionRowView,
+  type SkillCollectionUnavailableReason,
+  type SkillCollectionUnavailableSkill,
+  type SkillCollectionViewState,
+} from './skill-collection-ui.ts'
+
+export { mountSkillCollectionModal } from './skill-collection-ui.ts'
+export type {
+  SkillCollectionAvailableSkill,
+  SkillCollectionBundle,
+  SkillCollectionFile,
+  SkillCollectionRowView,
+  SkillCollectionUnavailableReason,
+  SkillCollectionUnavailableSkill,
+  SkillCollectionViewState,
+} from './skill-collection-ui.ts'
 
 // ── Errors & public types ───────────────────────────────────────────────────
 
 export type SkillRunnerErrorCode =
   | 'invalid_url'
   | 'not_found'
+  | 'missing_skill_md'
   | 'invalid_skill'
   | 'limit_exceeded'
   | 'rate_limit'
@@ -359,6 +387,167 @@ async function readTreeErrorCode(response: Response): Promise<string | undefined
   }
 }
 
+export type SkillRequestFn = (url: string, signal?: AbortSignal) => Promise<Response>
+
+function createSkillRequest(fetchImpl: typeof fetch, cacheMode: RequestCache, timeoutMs: number): SkillRequestFn {
+  return async (url: string, signal?: AbortSignal): Promise<Response> => {
+    if (signal?.aborted === true) throw new SkillRunnerError('network_error', 'Skill fetch aborted')
+    const controller = new AbortController()
+    let timedOut = false
+    const onOuterAbort = (): void => { controller.abort() }
+    signal?.addEventListener('abort', onOuterAbort, { once: true })
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    try {
+      return await fetchImpl(url, {
+        method: 'GET',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        redirect: 'error',
+        cache: cacheMode,
+        signal: controller.signal,
+      })
+    } catch (error) {
+      if (error instanceof SkillRunnerError) throw error
+      const message = timedOut
+        ? `Skill request timed out after ${String(timeoutMs)}ms`
+        : error instanceof Error ? error.message : String(error)
+      throw new SkillRunnerError('network_error', message, { cause: error })
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onOuterAbort)
+    }
+  }
+}
+
+/** Run async work with a fixed concurrency bound while preserving result order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  if (items.length === 0) return results
+  const workerCount = Math.max(1, Math.min(Math.floor(concurrency), items.length))
+  let next = 0
+  const workers = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      if (signal?.aborted === true) throw new SkillRunnerError('network_error', 'Skill fetch aborted')
+      const index = next
+      next += 1
+      if (index >= items.length) return
+      results[index] = await fn(items[index] as T, index)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+export interface FetchSkillFilesOptions {
+  readonly owner: string
+  readonly repo: string
+  readonly ref: string
+  readonly basePath: string
+  readonly files: readonly string[]
+  readonly skippedFiles?: readonly string[]
+  readonly signal?: AbortSignal
+  readonly request?: SkillRequestFn
+  readonly fetch?: typeof fetch
+  readonly reload?: boolean
+  readonly timeoutMs?: number
+}
+
+export interface FetchSkillFilesResult {
+  readonly files: readonly SkillBundleFile[]
+  readonly skippedFiles: readonly string[]
+  readonly totalBytes: number
+}
+
+type SingleFileFetchResult =
+  | { readonly kind: 'file'; readonly path: string; readonly content: string; readonly bytes: number }
+  | { readonly kind: 'skipped'; readonly path: string }
+
+/** Single source of raw file fetching: bounded concurrency, Content-Length precheck, deterministic order. */
+export async function fetchSkillFiles(options: FetchSkillFilesOptions): Promise<FetchSkillFilesResult> {
+  const encoder = new TextEncoder()
+  const requestImpl: SkillRequestFn = options.request ?? createSkillRequest(
+    options.fetch ?? globalThis.fetch.bind(globalThis),
+    options.reload === true ? 'reload' : 'default',
+    options.timeoutMs ?? TIMEOUT_MS,
+  )
+  const fetched = await mapWithConcurrency(
+    options.files,
+    SKILL_RAW_FETCH_CONCURRENCY,
+    async (relPath): Promise<SingleFileFetchResult> => {
+      const repoPath = options.basePath === ''
+        ? relPath
+        : `${options.basePath}/${relPath}`
+      const rawUrl = `https://raw.githubusercontent.com/${options.owner}/${options.repo}/${encodeURIComponent(options.ref)}/${encodeGitHubRepoPath(repoPath)}`
+      let response: Response
+      try {
+        response = await requestImpl(rawUrl, options.signal)
+      } catch (error) {
+        if (error instanceof SkillRunnerError) throw error
+        throw new SkillRunnerError('network_error', error instanceof Error ? error.message : String(error), { cause: error })
+      }
+      if (options.signal?.aborted === true) throw new SkillRunnerError('network_error', 'Skill fetch aborted')
+      if (!response.ok) {
+        if (relPath === 'SKILL.md') {
+          throw new SkillRunnerError(
+            response.status === 404 ? 'not_found' : 'http_error',
+            `Could not fetch SKILL.md (${String(response.status)})`,
+          )
+        }
+        return { kind: 'skipped', path: relPath }
+      }
+      const contentLengthHeader = response.headers.get('content-length')
+      const declaredLength = contentLengthHeader === null ? undefined : Number(contentLengthHeader)
+      if (declaredLength !== undefined && Number.isFinite(declaredLength) && declaredLength >= 0) {
+        if (relPath === 'SKILL.md' && declaredLength > SKILL_MD_MAX_BYTES) {
+          try { await response.body?.cancel() } catch { /* ignore */ }
+          throw new SkillRunnerError('limit_exceeded', 'SKILL.md exceeds the size limit')
+        }
+        if (relPath !== 'SKILL.md' && declaredLength > SKILL_MAX_TOTAL_BYTES) {
+          try { await response.body?.cancel() } catch { /* ignore */ }
+          return { kind: 'skipped', path: relPath }
+        }
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      if (relPath === 'SKILL.md' && bytes.byteLength > SKILL_MD_MAX_BYTES) {
+        throw new SkillRunnerError('limit_exceeded', 'SKILL.md exceeds the size limit')
+      }
+      if (relPath !== 'SKILL.md' && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
+        return { kind: 'skipped', path: relPath }
+      }
+      const content = decodeUtf8TextStrict(bytes)
+      if (content === null) {
+        if (relPath === 'SKILL.md') invalidSkill('SKILL.md is not valid UTF-8 text')
+        return { kind: 'skipped', path: relPath }
+      }
+      return { kind: 'file', path: relPath, content, bytes: bytes.byteLength }
+    },
+    options.signal,
+  )
+  const accepted: SkillBundleFile[] = []
+  const skipped: string[] = options.skippedFiles === undefined ? [] : [...options.skippedFiles]
+  let totalBytes = 0
+  for (const result of fetched) {
+    if (result.kind === 'skipped') {
+      skipped.push(result.path)
+      continue
+    }
+    totalBytes += encoder.encode(result.content).byteLength
+    if (totalBytes > SKILL_MAX_TOTAL_BYTES) {
+      throw new SkillRunnerError('limit_exceeded', `Skill exceeds ${String(SKILL_MAX_TOTAL_BYTES)} bytes`)
+    }
+    accepted.push({ path: result.path, content: result.content, bytes: result.bytes })
+  }
+  return { files: accepted, skippedFiles: [...new Set(skipped)], totalBytes }
+}
+
 interface ValidatedSkillTree {
   readonly ref: string
   readonly files: readonly string[]
@@ -407,57 +596,166 @@ function validateSkillTreePayload(raw: unknown): ValidatedSkillTree {
   return { ref, files, skippedFiles }
 }
 
-/** Fetch a skill bundle via same-origin /_skill/tree discovery plus direct raw data. */
-export async function fetchGitHubSkillBundle(
+interface ValidatedSkillCollectionTree {
+  readonly owner: string
+  readonly repo: string
+  readonly ref: string
+  readonly dirPath: string
+  readonly skills: readonly SkillCollectionTreeEntry[]
+  readonly totalFound: number
+  readonly truncated: boolean
+}
+
+function validateCollectionTreePayload(raw: unknown): ValidatedSkillCollectionTree {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    invalidSkill('Skill collection tree response must be a JSON object')
+  }
+  const payload = raw as Record<string, unknown>
+  if (payload.kind !== 'collection') invalidSkill('Skill collection tree response has an invalid kind')
+  const owner = payload.owner
+  const repo = payload.repo
+  const ref = payload.ref
+  const dirPath = payload.dirPath
+  if (typeof owner !== 'string' || typeof repo !== 'string' || typeof ref !== 'string' || typeof dirPath !== 'string') {
+    invalidSkill('Skill collection tree response has invalid coordinates')
+  }
+  if (!GITHUB_OWNER_PATTERN.test(owner) || !GITHUB_REPO_PATTERN.test(repo)) {
+    invalidSkill('Skill collection tree response has invalid repository coordinates')
+  }
+  if (dirPath !== '' && (dirPath.length > 1024 || dirPath.includes('\\') || /[\u0000-\u001f\u007f]/u.test(dirPath)
+    || dirPath.split('/').some(segment => segment === '' || segment === '.' || segment === '..' || segment.startsWith('.')))) {
+    invalidSkill('Skill collection tree response has an invalid dirPath')
+  }
+  if (ref.length === 0 || ref.length > 128 || !GITHUB_REF_PATTERN.test(ref)) invalidSkill('Skill collection tree response has an invalid ref')
+  if (typeof payload.totalFound !== 'number' || !Number.isInteger(payload.totalFound) || payload.totalFound < 0) {
+    invalidSkill('Skill collection tree response has an invalid totalFound')
+  }
+  if (typeof payload.truncated !== 'boolean') invalidSkill('Skill collection tree response has an invalid truncated flag')
+  if (!Array.isArray(payload.skills)) invalidSkill('Skill collection tree response must list skills')
+  if (payload.skills.length > SKILL_COLLECTION_MAX_SKILLS) invalidSkill('Skill collection tree response has too many skills')
+  if (payload.totalFound < payload.skills.length) invalidSkill('Skill collection tree response has an invalid totalFound')
+  const seenRelDirs = new Set<string>()
+  const skills: SkillCollectionTreeEntry[] = []
+  for (const rawSkill of payload.skills) {
+    if (rawSkill === null || typeof rawSkill !== 'object' || Array.isArray(rawSkill)) {
+      invalidSkill('Skill collection tree response has an invalid skill')
+    }
+    const skill = rawSkill as Record<string, unknown>
+    if (typeof skill.relDir !== 'string' || validateSkillRelativePath(skill.relDir) !== skill.relDir) {
+      invalidSkill('Skill collection tree response has an invalid relDir')
+    }
+    if (skill.relDir.split('/').length > 3 || seenRelDirs.has(skill.relDir)) {
+      invalidSkill('Skill collection tree response has duplicate or deep relDir')
+    }
+    seenRelDirs.add(skill.relDir)
+    if (skill.eligible === true) {
+      if (!Array.isArray(skill.files) || skill.files.length === 0 || skill.files.length > SKILL_MAX_FILES
+        || !skill.files.every(item => typeof item === 'string' && validateSkillRelativePath(item) === item)
+        || new Set(skill.files).size !== skill.files.length
+        || !skill.files.includes('SKILL.md')) {
+        invalidSkill('Skill collection tree response has invalid files')
+      }
+      if (!Array.isArray(skill.skippedFiles)
+        || !skill.skippedFiles.every(item => typeof item === 'string' && validateSkillRelativePath(item) === item)
+        || new Set(skill.skippedFiles).size !== skill.skippedFiles.length) {
+        invalidSkill('Skill collection tree response has invalid skippedFiles')
+      }
+      if (typeof skill.knownBytes !== 'number' || !Number.isFinite(skill.knownBytes) || skill.knownBytes < 0
+        || skill.knownBytes > SKILL_MAX_TOTAL_BYTES) {
+        invalidSkill('Skill collection tree response has invalid knownBytes')
+      }
+      skills.push({
+        relDir: skill.relDir,
+        eligible: true,
+        files: skill.files as string[],
+        skippedFiles: skill.skippedFiles as string[],
+        knownBytes: skill.knownBytes,
+      })
+    } else if (skill.eligible === false) {
+      const reason = skill.reason
+      if (reason !== 'skill_md_too_large' && reason !== 'too_many_files' && reason !== 'too_large') {
+        invalidSkill('Skill collection tree response has an invalid ineligible reason')
+      }
+      if (typeof skill.fileCount !== 'number' || !Number.isFinite(skill.fileCount) || skill.fileCount < 0
+        || typeof skill.knownBytes !== 'number' || !Number.isFinite(skill.knownBytes) || skill.knownBytes < 0) {
+        invalidSkill('Skill collection tree response has invalid ineligible counts')
+      }
+      skills.push({
+        relDir: skill.relDir,
+        eligible: false,
+        reason,
+        fileCount: skill.fileCount,
+        knownBytes: skill.knownBytes,
+      })
+    } else {
+      invalidSkill('Skill collection tree response has an invalid eligible flag')
+    }
+  }
+  return {
+    owner,
+    repo,
+    ref,
+    dirPath,
+    skills,
+    totalFound: payload.totalFound,
+    truncated: payload.truncated,
+  }
+}
+
+function baseName(relDir: string): string {
+  const parts = relDir.split('/')
+  return parts[parts.length - 1] ?? relDir
+}
+
+function joinBasePath(a: string, b: string): string {
+  if (a === '') return b
+  if (b === '') return a
+  return `${a}/${b}`
+}
+
+function collectionPreviewErrorReason(error: unknown): SkillCollectionUnavailableReason {
+  if (error instanceof SkillRunnerError) {
+    if (error.code === 'limit_exceeded') return 'skill_md_too_large'
+    if (error.code === 'invalid_skill') return 'invalid_skill'
+  }
+  return 'fetch_failed'
+}
+
+export type SkillLaunchPayload =
+  | { readonly kind: 'single'; readonly bundle: SkillBundle }
+  | { readonly kind: 'collection'; readonly collection: SkillCollectionBundle }
+
+interface CollectionPreviewAvailable {
+  readonly kind: 'available'
+  readonly skill: SkillCollectionAvailableSkill
+  readonly entry: Extract<SkillCollectionTreeEntry, { eligible: true }>
+}
+
+interface CollectionPreviewUnavailable {
+  readonly kind: 'unavailable'
+  readonly skill: SkillCollectionUnavailableSkill
+}
+
+type CollectionPreviewResult = CollectionPreviewAvailable | CollectionPreviewUnavailable
+
+/** Fetch and validate either one skill or a GitHub skill collection. */
+export async function fetchGitHubSkillLaunch(
   rawGh: string,
   options: FetchSkillBundleOptions = {},
-): Promise<SkillBundle> {
+): Promise<SkillLaunchPayload> {
   const spec = parseGitHubSkillSpec(rawGh)
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis)
   const cacheMode: RequestCache = options.reload === true ? 'reload' : 'default'
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS
-  const encoder = new TextEncoder()
+  const request = createSkillRequest(fetchImpl, cacheMode, timeoutMs)
 
-  async function request(url: string): Promise<Response> {
-    if (options.signal?.aborted === true) {
-      throw new SkillRunnerError('network_error', 'Skill fetch aborted')
-    }
-    const controller = new AbortController()
-    let timedOut = false
-    const onOuterAbort = (): void => { controller.abort() }
-    options.signal?.addEventListener('abort', onOuterAbort, { once: true })
-    const timer = setTimeout(() => {
-      timedOut = true
-      controller.abort()
-    }, timeoutMs)
-    try {
-      return await fetchImpl(url, {
-        method: 'GET',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
-        redirect: 'error',
-        cache: cacheMode,
-        signal: controller.signal,
-      })
-    } catch (error) {
-      if (error instanceof SkillRunnerError) throw error
-      const message = timedOut
-        ? `Skill request timed out after ${String(timeoutMs)}ms`
-        : error instanceof Error ? error.message : String(error)
-      throw new SkillRunnerError('network_error', message, { cause: error })
-    } finally {
-      clearTimeout(timer)
-      options.signal?.removeEventListener('abort', onOuterAbort)
-    }
-  }
-
-  async function fallbackRateLimit(): Promise<SkillBundle> {
+  async function fallbackRateLimit(): Promise<SkillLaunchPayload> {
     const refForRaw = spec.ref ?? 'HEAD'
     const repoPath = spec.dirPath === '' ? 'SKILL.md' : `${spec.dirPath}/SKILL.md`
     const url = `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(refForRaw)}/${encodeGitHubRepoPath(repoPath)}`
     let response: Response
     try {
-      response = await request(url)
+      response = await request(url, options.signal)
     } catch (error) {
       throw new SkillRunnerError('rate_limit', 'GitHub rate limit fallback failed', { cause: error })
     }
@@ -483,20 +781,23 @@ export async function fetchGitHubSkillBundle(
     const encodedDir = encodeGitHubRepoPath(spec.dirPath)
     const sourceUrl = `https://github.com/${spec.owner}/${spec.repo}/tree/${encodeURIComponent(refForRaw)}${encodedDir === '' ? '' : `/${encodedDir}`}`
     return {
-      name: parsed.name,
-      description: parsed.description,
-      modelInvocable: parsed.modelInvocable,
-      userInvocable: parsed.userInvocable,
-      files: [{ path: 'SKILL.md', content, bytes: bytes.byteLength }],
-      totalBytes: bytes.byteLength,
-      owner: spec.owner,
-      repo: spec.repo,
-      ref: refForRaw,
-      dirPath: spec.dirPath,
-      sourceUrl,
-      partial: true,
-      partialReason: 'rate_limit',
-      skippedFiles: [],
+      kind: 'single',
+      bundle: {
+        name: parsed.name,
+        description: parsed.description,
+        modelInvocable: parsed.modelInvocable,
+        userInvocable: parsed.userInvocable,
+        files: [{ path: 'SKILL.md', content, bytes: bytes.byteLength }],
+        totalBytes: bytes.byteLength,
+        owner: spec.owner,
+        repo: spec.repo,
+        ref: refForRaw,
+        dirPath: spec.dirPath,
+        sourceUrl,
+        partial: true,
+        partialReason: 'rate_limit',
+        skippedFiles: [],
+      },
     }
   }
 
@@ -504,7 +805,7 @@ export async function fetchGitHubSkillBundle(
   if (spec.ref !== undefined) params.set('ref', spec.ref)
   if (spec.dirPath !== '') params.set('path', spec.dirPath)
   const treeUrl = `${SKILL_TREE_PATH}?${params.toString()}`
-  const treeResponse = await request(treeUrl)
+  const treeResponse = await request(treeUrl, options.signal)
   if (treeResponse.status === 404) {
     throw new SkillRunnerError('not_found', 'GitHub skill folder was not found')
   }
@@ -517,6 +818,9 @@ export async function fetchGitHubSkillBundle(
     if (code === 'limit_exceeded') {
       throw new SkillRunnerError('limit_exceeded', 'Skill exceeds discovery limits')
     }
+    if (code === 'missing_skill_md') {
+      throw new SkillRunnerError('missing_skill_md', 'No SKILL.md was found in this GitHub directory.')
+    }
     throw new SkillRunnerError('invalid_skill', 'Skill tree response was rejected')
   }
   if (!treeResponse.ok) {
@@ -528,47 +832,213 @@ export async function fetchGitHubSkillBundle(
   } catch {
     invalidSkill('Skill tree returned invalid JSON')
   }
-  const tree = validateSkillTreePayload(treePayload)
-  const resolvedRef = tree.ref
 
-  const accepted: SkillBundleFile[] = []
-  const skipped = [...tree.skippedFiles]
-  let totalBytes = 0
-  for (const relPath of tree.files) {
-    const repoPath = spec.dirPath === '' ? relPath : `${spec.dirPath}/${relPath}`
-    const rawUrl = `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(resolvedRef)}/${encodeGitHubRepoPath(repoPath)}`
-    const response = await request(rawUrl)
-    if (!response.ok) {
-      if (relPath === 'SKILL.md') {
-        throw new SkillRunnerError(
-          response.status === 404 ? 'not_found' : 'http_error',
-          `Could not fetch SKILL.md (${String(response.status)})`,
-        )
+  if (treePayload !== null && typeof treePayload === 'object' && !Array.isArray(treePayload)
+    && (treePayload as { kind?: unknown }).kind === 'collection') {
+    const tree = validateCollectionTreePayload(treePayload)
+    const entries = tree.skills
+    if (entries.length === 0) {
+      if (tree.truncated) {
+        throw new SkillRunnerError('limit_exceeded', 'Skill collection tree is truncated; link a skill subdirectory directly')
       }
-      skipped.push(relPath)
-      continue
+      throw new SkillRunnerError('missing_skill_md', 'No SKILL.md was found in this GitHub directory.')
     }
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    if (relPath === 'SKILL.md' && bytes.byteLength > SKILL_MD_MAX_BYTES) {
-      throw new SkillRunnerError('limit_exceeded', 'SKILL.md exceeds the size limit')
+    const encoder = new TextEncoder()
+    const results = await mapWithConcurrency(
+      entries,
+      SKILL_RAW_FETCH_CONCURRENCY,
+      async (entry): Promise<CollectionPreviewResult> => {
+        if (!entry.eligible) {
+          return {
+            kind: 'unavailable',
+            skill: {
+              relDir: entry.relDir,
+              name: baseName(entry.relDir),
+              reason: entry.reason,
+              fileCount: entry.fileCount,
+              knownBytes: entry.knownBytes,
+            },
+          }
+        }
+        try {
+          const skillBasePath = joinBasePath(spec.dirPath, entry.relDir)
+          const skillMdResult = await fetchSkillFiles({
+            owner: spec.owner,
+            repo: spec.repo,
+            ref: tree.ref,
+            basePath: skillBasePath,
+            files: ['SKILL.md'],
+            skippedFiles: [],
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+            request,
+          })
+          const skillMdFile = skillMdResult.files.find(file => file.path === 'SKILL.md')
+          if (skillMdFile === undefined) invalidSkill('SKILL.md was not loaded')
+          const parsedMd = parseAndValidateSkillMd(skillMdFile.content)
+          return {
+            kind: 'available',
+            entry,
+            skill: {
+              relDir: entry.relDir,
+              name: parsedMd.name,
+              description: parsedMd.description,
+              modelInvocable: parsedMd.modelInvocable,
+              userInvocable: parsedMd.userInvocable,
+              files: entry.files,
+              skippedFiles: entry.skippedFiles,
+              knownBytes: entry.knownBytes,
+              skillMd: skillMdFile.content,
+              skillMdBytes: skillMdFile.bytes,
+            },
+          }
+        } catch (error) {
+          return {
+            kind: 'unavailable',
+            skill: {
+              relDir: entry.relDir,
+              name: baseName(entry.relDir),
+              reason: collectionPreviewErrorReason(error),
+              ...(entry.eligible ? { fileCount: entry.files.length } : {}),
+              knownBytes: entry.knownBytes,
+            },
+          }
+        }
+      },
+      options.signal,
+    )
+
+    const orderedResults = results.slice().sort((a, b) =>
+      a.skill.relDir < b.skill.relDir ? -1 : a.skill.relDir > b.skill.relDir ? 1 : 0)
+    const seenNames = new Set<string>()
+    const available: SkillCollectionAvailableSkill[] = []
+    const previewByRelDir = new Map<string, CollectionPreviewAvailable>()
+    const unavailable: SkillCollectionUnavailableSkill[] = []
+    for (const result of orderedResults) {
+      if (result.kind === 'unavailable') {
+        unavailable.push(result.skill)
+        continue
+      }
+      if (seenNames.has(result.skill.name)) {
+        unavailable.push({
+          relDir: result.skill.relDir,
+          name: result.skill.name,
+          reason: 'duplicate_name',
+          fileCount: result.entry.files.length,
+          knownBytes: result.entry.knownBytes,
+        })
+        continue
+      }
+      seenNames.add(result.skill.name)
+      available.push(result.skill)
+      previewByRelDir.set(result.skill.relDir, result)
     }
-    if (relPath !== 'SKILL.md' && bytes.byteLength > SKILL_MAX_TOTAL_BYTES) {
-      skipped.push(relPath)
-      continue
+    if (available.length === 0 && unavailable.length === 0) {
+      throw new SkillRunnerError('missing_skill_md', 'No SKILL.md was found in this GitHub directory.')
     }
-    const content = decodeUtf8TextStrict(bytes)
-    if (content === null) {
-      if (relPath === 'SKILL.md') invalidSkill('SKILL.md is not valid UTF-8 text')
-      skipped.push(relPath)
-      continue
+    const truncatedCollection = tree.truncated
+    if (available.length === 1 && unavailable.length === 0 && !truncatedCollection) {
+      const first = available[0] as SkillCollectionAvailableSkill
+      const preview = previewByRelDir.get(first.relDir) as CollectionPreviewAvailable
+      try {
+        const skillBasePath = joinBasePath(spec.dirPath, first.relDir)
+        const companions = await fetchSkillFiles({
+          owner: spec.owner,
+          repo: spec.repo,
+          ref: tree.ref,
+          basePath: skillBasePath,
+          files: first.files.filter(path => path !== 'SKILL.md'),
+          skippedFiles: first.skippedFiles,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          request,
+        })
+        const allFiles: SkillBundleFile[] = [
+          { path: 'SKILL.md', content: first.skillMd, bytes: first.skillMdBytes },
+          ...companions.files,
+        ]
+        const totalBytes = encoder.encode(first.skillMd).byteLength + companions.totalBytes
+        if (totalBytes > SKILL_MAX_TOTAL_BYTES) {
+          throw new SkillRunnerError('limit_exceeded', `Skill exceeds ${String(SKILL_MAX_TOTAL_BYTES)} bytes`)
+        }
+        const validation = validateSkillInstallPayload(first.name, allFiles.map(file => ({
+          path: file.path,
+          content: file.content,
+        })))
+        if (!validation.ok) {
+          throw new SkillRunnerError(validation.code === 'too_large' ? 'limit_exceeded' : 'invalid_skill', validation.message)
+        }
+        const encodedDir = encodeGitHubRepoPath(preview.skill.relDir === '' ? spec.dirPath : skillBasePath)
+        const sourceUrl = `https://github.com/${spec.owner}/${spec.repo}/tree/${encodeURIComponent(tree.ref)}${encodedDir === '' ? '' : `/${encodedDir}`}`
+        return {
+          kind: 'single',
+          bundle: {
+            name: first.name,
+            description: first.description,
+            modelInvocable: first.modelInvocable,
+            userInvocable: first.userInvocable,
+            files: allFiles,
+            totalBytes,
+            owner: spec.owner,
+            repo: spec.repo,
+            ref: tree.ref,
+            dirPath: skillBasePath,
+            sourceUrl,
+            partial: false,
+            skippedFiles: [...new Set(companions.skippedFiles)],
+          },
+        }
+      } catch (error) {
+        const reason = error instanceof SkillRunnerError && error.code === 'limit_exceeded'
+          ? 'too_large'
+          : collectionPreviewErrorReason(error)
+        return {
+          kind: 'collection',
+          collection: {
+            owner: spec.owner,
+            repo: spec.repo,
+            ref: tree.ref,
+            dirPath: spec.dirPath,
+            totalFound: tree.totalFound,
+            truncated: truncatedCollection,
+            available: [],
+            unavailable: [{
+              relDir: first.relDir,
+              name: first.name,
+              reason,
+              fileCount: first.files.length,
+              knownBytes: first.knownBytes,
+            }],
+          },
+        }
+      }
     }
-    totalBytes += encoder.encode(content).byteLength
-    if (totalBytes > SKILL_MAX_TOTAL_BYTES) {
-      throw new SkillRunnerError('limit_exceeded', `Skill exceeds ${String(SKILL_MAX_TOTAL_BYTES)} bytes`)
+    return {
+      kind: 'collection',
+      collection: {
+        owner: spec.owner,
+        repo: spec.repo,
+        ref: tree.ref,
+        dirPath: spec.dirPath,
+        totalFound: tree.totalFound,
+        truncated: truncatedCollection,
+        available,
+        unavailable,
+      },
     }
-    accepted.push({ path: relPath, content, bytes: bytes.byteLength })
   }
 
+  const tree = validateSkillTreePayload(treePayload)
+  const resolvedRef = tree.ref
+  const fetched = await fetchSkillFiles({
+    owner: spec.owner,
+    repo: spec.repo,
+    ref: resolvedRef,
+    basePath: spec.dirPath,
+    files: tree.files,
+    skippedFiles: tree.skippedFiles,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    request,
+  })
+  const accepted = [...fetched.files]
   const skillMd = accepted.find(file => file.path === 'SKILL.md')
   if (skillMd === undefined) invalidSkill('SKILL.md was not loaded')
   const parsed = parseAndValidateSkillMd(skillMd.content)
@@ -582,20 +1052,33 @@ export async function fetchGitHubSkillBundle(
   const encodedDir = encodeGitHubRepoPath(spec.dirPath)
   const sourceUrl = `https://github.com/${spec.owner}/${spec.repo}/tree/${encodeURIComponent(resolvedRef)}${encodedDir === '' ? '' : `/${encodedDir}`}`
   return {
-    name: parsed.name,
-    description: parsed.description,
-    modelInvocable: parsed.modelInvocable,
-    userInvocable: parsed.userInvocable,
-    files: accepted,
-    totalBytes,
-    owner: spec.owner,
-    repo: spec.repo,
-    ref: resolvedRef,
-    dirPath: spec.dirPath,
-    sourceUrl,
-    partial: false,
-    skippedFiles: [...new Set(skipped)],
+    kind: 'single',
+    bundle: {
+      name: parsed.name,
+      description: parsed.description,
+      modelInvocable: parsed.modelInvocable,
+      userInvocable: parsed.userInvocable,
+      files: accepted,
+      totalBytes: fetched.totalBytes,
+      owner: spec.owner,
+      repo: spec.repo,
+      ref: resolvedRef,
+      dirPath: spec.dirPath,
+      sourceUrl,
+      partial: false,
+      skippedFiles: [...new Set(fetched.skippedFiles)],
+    },
   }
+}
+
+/** Backwards-compatible single-skill fetch; throws when the link points to a collection. */
+export async function fetchGitHubSkillBundle(
+  rawGh: string,
+  options: FetchSkillBundleOptions = {},
+): Promise<SkillBundle> {
+  const payload = await fetchGitHubSkillLaunch(rawGh, options)
+  if (payload.kind === 'single') return payload.bundle
+  throw new SkillRunnerError('invalid_skill', 'GitHub link points to a skill collection')
 }
 
 // ── Launch modal UI ──────────────────────────────────────────────────────────
@@ -613,6 +1096,7 @@ export interface SkillLaunchViewState {
   readonly error?: { readonly code: string; readonly message?: string }
   readonly conflict?: SkillLaunchConflictState
   readonly installing?: boolean
+  readonly preparing?: boolean
   readonly installError?: string
   readonly canInstall?: boolean
 }
@@ -683,6 +1167,7 @@ const LAUNCH_STYLE = [
 
 const ERROR_COPY: Record<string, { en: string; zh: string }> = {
   invalid_url: { en: 'Invalid GitHub skill link.', zh: 'GitHub Skill 链接格式无效。' },
+  missing_skill_md: { en: 'No SKILL.md was found in this GitHub directory.', zh: '该 GitHub 目录下未找到 SKILL.md。' },
   not_found: { en: 'The skill folder or SKILL.md was not found on GitHub.', zh: '在 GitHub 上未找到该 Skill 目录或 SKILL.md。' },
   rate_limit: { en: 'GitHub rate limit was reached and the SKILL.md fallback failed.', zh: 'GitHub 触发限流，且回退获取 SKILL.md 失败。' },
   invalid_skill: { en: 'SKILL.md is missing required frontmatter or contains invalid values.', zh: 'SKILL.md 缺少必需的 frontmatter 或包含非法字段。' },
@@ -984,15 +1469,21 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
   const cancelButton = createElement(doc, 'button', {
     type: 'button', class: 'dsh-skill-launch-button', 'data-miuagent-skill-launch': 'cancel',
   }, copyFor(locale, 'cancel')) as HTMLButtonElement
-  cancelButton.addEventListener('click', () => { options.onCancel() })
+  setButtonDisabled(cancelButton, state.installing === true)
+  cancelButton.addEventListener('click', () => {
+    if (state.installing === true) return
+    options.onCancel()
+  })
   const installButton = createElement(doc, 'button', {
     type: 'button',
     class: 'dsh-skill-launch-button dsh-skill-launch-button-primary',
     'data-miuagent-skill-launch': 'install',
-  }, state.installing === true
-    ? (locale === 'zh' ? '正在安装…' : 'Installing…')
-    : copyFor(locale, 'install')) as HTMLButtonElement
-  setButtonDisabled(installButton, state.canInstall !== true || state.installing === true)
+  }, state.preparing === true
+    ? (locale === 'zh' ? '正在初始化本地工作区…' : 'Preparing workspace…')
+    : state.installing === true
+      ? (locale === 'zh' ? '正在安装…' : 'Installing…')
+      : copyFor(locale, 'install')) as HTMLButtonElement
+  setButtonDisabled(installButton, state.canInstall !== true || state.installing === true || state.preparing === true)
   installButton.addEventListener('click', () => {
     if (state.canInstall !== true || state.installing === true) return
     options.onInstall(conflict !== undefined && conflict.exists && conflict.checked)
@@ -1063,6 +1554,7 @@ export function mountSkillLaunchModal(options: SkillLaunchModalOptions): SkillLa
 
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key === 'Escape') {
+      if (options.getState().installing === true) return
       event.preventDefault?.()
       options.onCancel()
     }
@@ -1120,8 +1612,30 @@ export interface SkillRunnerControllerOptions {
 }
 
 interface PendingWorkerRequest {
-  readonly kind: 'exists' | 'install'
+  readonly kind: 'exists' | 'install' | 'collection-exists' | 'collection-install'
   readonly name: string
+  readonly relDir?: string
+  readonly resolve?: (result: { readonly ok: boolean; readonly error?: string; readonly code?: string }) => void
+}
+
+interface CollectionRowRuntime {
+  checkPending: boolean
+  checkRequested: boolean
+  exists: boolean
+  existingFiles: string[]
+  checkError?: string
+  installed: boolean
+  installing: boolean
+  failedMessage?: string
+  filesLoaded: boolean
+  loadingFiles: boolean
+  filesError?: string
+}
+
+interface FullCollectionSkillFiles {
+  readonly files: readonly SkillCollectionFile[]
+  readonly skippedFiles: readonly string[]
+  readonly totalBytes: number
 }
 
 /** Orchestrates the launch card, Worker existence/install frames, and session opener. */
@@ -1132,6 +1646,22 @@ export class SkillRunnerController {
   private readonly timeoutMs: number | undefined
   private state: SkillLaunchViewState = { status: 'loading' }
   private modal: SkillLaunchModalHandle | undefined
+  private mode: 'single' | 'collection' = 'single'
+  private collectionModal: SkillCollectionModalHandle | undefined
+  private collectionBundle: SkillCollectionBundle | undefined
+  private readonly collectionRows = new Map<string, CollectionRowRuntime>()
+  private readonly collectionFileCache = new Map<string, Map<string, SkillCollectionFile>>()
+  private readonly collectionSkipped = new Map<string, string[]>()
+  private readonly collectionFilePromises = new Map<string, Promise<FullCollectionSkillFiles>>()
+  private collectionSelected = new Set<string>()
+  private collectionExpanded = new Set<string>()
+  private collectionUnavailableExpanded = true
+  private collectionSearch = ''
+  private collectionOverwriteChecked = false
+  private collectionInstalling = false
+  private collectionInstallProgress: { current: number; total: number; name: string } | undefined
+  private loadController: AbortController | undefined
+  private loadSeq = 0
   private pendingLaunch = true
   private workerReady = false
   private openerReady = false
@@ -1152,19 +1682,8 @@ export class SkillRunnerController {
     return this.pendingLaunch
   }
 
-  /** Mount the card immediately and start the direct GitHub fetch. */
-  mount(): void {
-    if (this.mounted) return
-    this.mounted = true
-    this.pendingLaunch = true
-    this.env.onPendingChange?.(true)
-    this.openerReady = this.env.hasSessionOpener()
-    this.openerUnsubscribe = this.env.subscribeSessionOpener(() => {
-      const ready = this.env.hasSessionOpener()
-      if (ready === this.openerReady) return
-      this.openerReady = ready
-      this.render()
-    })
+  private openSingleModal(): void {
+    if (this.modal !== undefined) return
     this.modal = mountSkillLaunchModal({
       ...(this.env.document === undefined ? {} : { document: this.env.document }),
       getLocale: () => this.env.getLocale(),
@@ -1184,40 +1703,82 @@ export class SkillRunnerController {
         this.render()
       },
     })
-    void this.loadBundle(false)
   }
 
-  /** Re-render after external state changes (ephemeral mode, locale). */
+  /** Mount the card immediately and start the direct GitHub fetch. */
+  mount(): void {
+    if (this.mounted) return
+    this.mounted = true
+    this.pendingLaunch = true
+    this.env.onPendingChange?.(true)
+    this.openerReady = this.env.hasSessionOpener()
+    this.openerUnsubscribe = this.env.subscribeSessionOpener(() => {
+      const ready = this.env.hasSessionOpener()
+      if (ready === this.openerReady) return
+      this.openerReady = ready
+      this.render()
+    })
+    this.openSingleModal()
+    void this.loadLaunch(false)
+  }
+
+  /** Re-render/sync after external state changes (ephemeral mode, locale). */
   refresh(): void {
     if (this.mounted) this.render()
   }
 
   markWorkerReady(): void {
     this.workerReady = true
-    this.maybeRequestConflictCheck()
+    if (this.mode === 'collection') this.requestCollectionExistsChecks()
+    else this.maybeRequestConflictCheck()
+    this.render()
   }
 
   private viewState(): SkillLaunchViewState {
     const conflict = this.state.conflict
-    const canInstall = this.state.status === 'ready'
+    const canInstall = this.mode === 'single'
+      && this.state.status === 'ready'
       && this.workerReady
       && this.openerReady
       && this.state.installing !== true
       && conflict !== undefined
       && conflict.checkPending === false
       && !(conflict.exists && !conflict.checked)
-    return { ...this.state, canInstall }
+    return {
+      ...this.state,
+      preparing: this.state.status === 'ready' && !this.workerReady,
+      canInstall,
+    }
+  }
+
+  /** Public read-only collection view state for tests and diagnostics. */
+  getCollectionViewState(): SkillCollectionViewState | undefined {
+    if (this.mode !== 'collection' || this.collectionBundle === undefined) return undefined
+    return this.collectionViewState()
   }
 
   private render(): void {
-    this.modal?.render()
+    if (this.mode === 'collection') this.syncCollectionCard()
+    else this.modal?.render()
+  }
+
+  private syncCollectionCard(): void {
+    this.collectionModal?.sync()
   }
 
   private postPending(clearGh: boolean): void {
     this.pendingLaunch = false
     if (clearGh) this.env.clearGhFromUrl()
-    this.modal?.close()
+    this.loadController?.abort()
+    this.loadController = undefined
+    this.loadSeq += 1
+    try { this.modal?.close() } catch { /* ignore */ }
     this.modal = undefined
+    try { this.collectionModal?.close() } catch { /* ignore */ }
+    this.collectionModal = undefined
+    this.mode = 'single'
+    this.collectionInstalling = false
+    this.collectionInstallProgress = undefined
     this.openerUnsubscribe?.()
     this.openerUnsubscribe = undefined
     this.env.onPendingChange?.(false)
@@ -1225,36 +1786,66 @@ export class SkillRunnerController {
 
   private cancel(): void {
     if (!this.pendingLaunch) return
+    if (this.mode === 'collection' && this.collectionInstalling) return
+    if (this.mode === 'single' && this.state.installing === true) return
+    this.loadController?.abort()
+    this.loadController = undefined
+    this.loadSeq += 1
     this.postPending(true)
   }
 
   private async retry(): Promise<void> {
     if (!this.pendingLaunch) return
+    this.loadController?.abort()
+    this.loadController = undefined
+    this.loadSeq += 1
+    if (this.mode === 'collection') {
+      try { this.collectionModal?.close() } catch { /* ignore */ }
+      this.collectionModal = undefined
+      this.mode = 'single'
+    }
+    this.openSingleModal()
     this.state = { status: 'loading' }
     this.render()
-    await this.loadBundle(true)
+    await this.loadLaunch(true)
   }
 
-  private async loadBundle(reload: boolean): Promise<void> {
+  private async loadLaunch(reload: boolean): Promise<void> {
+    const controller = new AbortController()
+    this.loadController?.abort()
+    this.loadController = controller
+    const seq = ++this.loadSeq
     try {
-      const bundle = await fetchGitHubSkillBundle(this.rawGh, {
+      const payload = await fetchGitHubSkillLaunch(this.rawGh, {
         ...(this.fetchImpl === undefined ? {} : { fetch: this.fetchImpl }),
         ...(this.timeoutMs === undefined ? {} : { timeoutMs: this.timeoutMs }),
         reload,
+        signal: controller.signal,
       })
-      if (!this.pendingLaunch) return
-      this.state = {
-        status: 'ready',
-        bundle,
-        conflict: { exists: false, existingFiles: [], checked: false, checkPending: true },
+      if (!this.pendingLaunch || controller.signal.aborted || seq !== this.loadSeq) return
+      this.loadController = undefined
+      if (payload.kind === 'single') {
+        this.mode = 'single'
+        this.collectionBundle = undefined
+        this.openSingleModal()
+        this.state = {
+          status: 'ready',
+          bundle: payload.bundle,
+          conflict: { exists: false, existingFiles: [], checked: false, checkPending: true },
+        }
+        this.render()
+        this.maybeRequestConflictCheck()
+      } else {
+        this.enterCollection(payload.collection)
       }
-      this.render()
-      this.maybeRequestConflictCheck()
     } catch (error) {
-      if (!this.pendingLaunch) return
+      if (!this.pendingLaunch || controller.signal.aborted || seq !== this.loadSeq) return
+      this.loadController = undefined
       const runnerError = error instanceof SkillRunnerError
         ? error
         : new SkillRunnerError('http_error', error instanceof Error ? error.message : String(error))
+      this.mode = 'single'
+      this.openSingleModal()
       this.state = {
         status: 'error',
         error: { code: runnerError.code, message: runnerError.message },
@@ -1264,7 +1855,7 @@ export class SkillRunnerController {
   }
 
   private maybeRequestConflictCheck(): void {
-    if (!this.workerReady) return
+    if (this.mode !== 'single' || !this.workerReady) return
     if (this.state.status !== 'ready') return
     const bundle = this.state.bundle
     const conflict = this.state.conflict
@@ -1287,6 +1878,7 @@ export class SkillRunnerController {
   }
 
   private install(overwrite: boolean): void {
+    if (this.mode !== 'single') return
     const state = this.viewState()
     const bundle = state.bundle
     if (state.canInstall !== true || bundle === undefined || state.installing === true) return
@@ -1303,6 +1895,511 @@ export class SkillRunnerController {
     })
   }
 
+  private openSessionPrompt(prompt: string): void {
+    try {
+      const opened = this.env.openSkillSession(prompt)
+      if (opened !== undefined && opened !== null && typeof (opened as Promise<void>).then === 'function') {
+        void (opened as Promise<void>).catch((error: unknown) => {
+          console.warn('dsh-web skill runner: session opener failed', error)
+        })
+      }
+    } catch (error) {
+      console.warn('dsh-web skill runner: session opener failed', error)
+    }
+  }
+
+  private collectionRuntime(relDir: string): CollectionRowRuntime {
+    let runtime = this.collectionRows.get(relDir)
+    if (runtime === undefined) {
+      runtime = {
+        checkPending: true,
+        checkRequested: false,
+        exists: false,
+        existingFiles: [],
+        installed: false,
+        installing: false,
+        filesLoaded: true,
+        loadingFiles: false,
+      }
+      this.collectionRows.set(relDir, runtime)
+    }
+    return runtime
+  }
+
+  private enterCollection(collection: SkillCollectionBundle): void {
+    this.mode = 'collection'
+    this.collectionBundle = collection
+    this.collectionRows.clear()
+    this.collectionFileCache.clear()
+    this.collectionSkipped.clear()
+    this.collectionFilePromises.clear()
+    this.collectionExpanded.clear()
+    this.collectionSearch = ''
+    this.collectionOverwriteChecked = false
+    this.collectionInstalling = false
+    this.collectionInstallProgress = undefined
+    this.collectionUnavailableExpanded = true
+    this.collectionSelected = new Set(
+      collection.available.length <= SKILL_COLLECTION_DEFAULT_SELECT_MAX
+        ? collection.available.map(skill => skill.relDir)
+        : [],
+    )
+    for (const skill of collection.available) {
+      const cache = new Map<string, SkillCollectionFile>()
+      cache.set('SKILL.md', { path: 'SKILL.md', content: skill.skillMd, bytes: skill.skillMdBytes })
+      this.collectionFileCache.set(skill.relDir, cache)
+      this.collectionSkipped.set(skill.relDir, [...skill.skippedFiles])
+      this.collectionRows.set(skill.relDir, {
+        checkPending: true,
+        checkRequested: false,
+        exists: false,
+        existingFiles: [],
+        installed: false,
+        installing: false,
+        filesLoaded: skill.files.length <= 1,
+        loadingFiles: false,
+      })
+    }
+    try { this.modal?.close() } catch { /* ignore */ }
+    this.modal = undefined
+    const doc = this.env.document ?? (typeof document === 'undefined' ? undefined : document)
+    if (doc !== undefined) {
+      this.collectionModal = mountSkillCollectionModal({
+        document: doc,
+        getLocale: () => this.env.getLocale(),
+        subscribeLocale: listener => this.env.subscribeLocale(listener),
+        earlyAccessUrl: (interest, locale) => this.env.earlyAccessUrl(interest, locale),
+        getState: () => this.collectionViewState(),
+        onCancel: () => { this.cancel() },
+        onRetry: () => { void this.retry() },
+        onSearch: query => {
+          if (this.collectionInstalling) return
+          this.collectionSearch = query
+          this.syncCollectionCard()
+        },
+        onToggleSelect: (relDir, selected) => {
+          if (this.collectionInstalling) return
+          const runtime = this.collectionRows.get(relDir)
+          if (runtime === undefined || runtime.installed) return
+          if (selected) this.collectionSelected.add(relDir)
+          else this.collectionSelected.delete(relDir)
+          this.syncCollectionCard()
+        },
+        onSelectVisible: select => {
+          if (this.collectionInstalling) return
+          for (const row of this.collectionRowsViews()) {
+            if (row.kind !== 'available' || row.hidden || row.installed) continue
+            if (select) this.collectionSelected.add(row.relDir)
+            else this.collectionSelected.delete(row.relDir)
+          }
+          this.syncCollectionCard()
+        },
+        onToggleOverwrite: checked => {
+          if (this.collectionInstalling) return
+          this.collectionOverwriteChecked = checked
+          this.syncCollectionCard()
+        },
+        onToggleDetails: (relDir, open) => {
+          if (open) this.collectionExpanded.add(relDir)
+          else this.collectionExpanded.delete(relDir)
+          this.syncCollectionCard()
+          if (open) void this.loadCollectionFiles(relDir)
+        },
+        onToggleUnavailable: open => {
+          this.collectionUnavailableExpanded = open
+          this.syncCollectionCard()
+        },
+        onInstall: () => { void this.installCollectionSelected() },
+        onRetryFailed: () => { void this.retryFailedCollection() },
+        onOpenWorkspace: () => { this.openCollectionWorkspace() },
+      })
+    }
+    if (this.workerReady) this.requestCollectionExistsChecks()
+    this.syncCollectionCard()
+  }
+
+  private collectionRowsViews(): SkillCollectionRowView[] {
+    const collection = this.collectionBundle
+    if (collection === undefined) return []
+    const query = this.collectionSearch.trim().toLowerCase()
+    const sortedRelDirs = [
+      ...collection.available.map(skill => skill.relDir),
+      ...collection.unavailable.map(skill => skill.relDir),
+    ].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+    const rows: SkillCollectionRowView[] = []
+    for (const relDir of sortedRelDirs) {
+      const available = collection.available.find(skill => skill.relDir === relDir)
+      if (available !== undefined) {
+        const runtime = this.collectionRuntime(relDir)
+        const selected = this.collectionSelected.has(relDir) && !runtime.installed
+        const matches = query === ''
+          || available.name.toLowerCase().includes(query)
+          || available.relDir.toLowerCase().includes(query)
+          || available.description.toLowerCase().includes(query)
+        const cache = this.collectionFileCache.get(relDir)
+        const loadedFiles = runtime.filesLoaded && cache !== undefined
+          ? available.files.map(path => cache.get(path)).filter((file): file is SkillCollectionFile => file !== undefined)
+          : []
+        const loadedSkippedFiles = this.collectionSkipped.get(relDir) ?? [...available.skippedFiles]
+        rows.push({
+          relDir,
+          kind: 'available',
+          name: available.name,
+          description: available.description,
+          userInvocable: available.userInvocable,
+          files: available.files,
+          skippedFiles: available.skippedFiles,
+          knownBytes: available.knownBytes,
+          selected,
+          disabled: this.collectionInstalling || runtime.installing || runtime.installed,
+          exists: runtime.exists,
+          existingFiles: runtime.existingFiles,
+          checkPending: runtime.checkPending,
+          ...(runtime.checkError === undefined ? {} : { checkError: runtime.checkError }),
+          installed: runtime.installed,
+          installing: runtime.installing,
+          ...(runtime.failedMessage === undefined ? {} : { failedMessage: runtime.failedMessage }),
+          filesLoaded: runtime.filesLoaded,
+          loadingFiles: runtime.loadingFiles,
+          ...(runtime.filesError === undefined ? {} : { filesError: runtime.filesError }),
+          loadedFiles,
+          loadedSkippedFiles,
+          expanded: this.collectionExpanded.has(relDir),
+          hidden: !matches,
+        })
+        continue
+      }
+      const unavailable = collection.unavailable.find(skill => skill.relDir === relDir)
+      if (unavailable === undefined) continue
+      const name = unavailable.name ?? baseName(relDir)
+      const matches = query === ''
+        || name.toLowerCase().includes(query)
+        || relDir.toLowerCase().includes(query)
+      rows.push({
+        relDir,
+        kind: 'unavailable',
+        name,
+        description: '',
+        userInvocable: false,
+        files: [],
+        skippedFiles: [],
+        knownBytes: unavailable.knownBytes,
+        reason: unavailable.reason,
+        ...(unavailable.fileCount === undefined ? {} : { fileCount: unavailable.fileCount }),
+        selected: false,
+        disabled: true,
+        exists: false,
+        existingFiles: [],
+        checkPending: false,
+        installed: false,
+        installing: false,
+        filesLoaded: false,
+        loadingFiles: false,
+        loadedFiles: [],
+        loadedSkippedFiles: [],
+        expanded: false,
+        hidden: !matches,
+      })
+    }
+    return rows
+  }
+
+  private collectionViewState(): SkillCollectionViewState {
+    const collection = this.collectionBundle as SkillCollectionBundle
+    const rows = this.collectionRowsViews()
+    const availableRows = rows.filter(row => row.kind === 'available')
+    const selectedRows = availableRows.filter(row => row.selected && !row.installed)
+    const selectedKnownBytes = selectedRows.reduce((sum, row) => sum + row.knownBytes, 0)
+    const oversize = selectedKnownBytes > SKILL_COLLECTION_MAX_TOTAL_BYTES
+    const hasConflictsSelected = selectedRows.some(row => row.exists)
+    const conflictCheckPending = this.workerReady && selectedRows.some(row => row.checkPending)
+    const conflictCheckFailed = selectedRows.some(row => row.checkError !== undefined)
+    const visibleAvailable = availableRows.filter(row => !row.hidden && !row.installed)
+    const allVisibleSelected = visibleAvailable.length > 0 && visibleAvailable.every(row => row.selected)
+    const installedNames = collection.available
+      .filter(skill => this.collectionRuntime(skill.relDir).installed)
+      .map(skill => skill.name)
+    const failedCount = availableRows.filter(row => row.failedMessage !== undefined).length
+    const preparing = !this.workerReady
+    const canInstall = this.mode === 'collection'
+      && !this.collectionInstalling
+      && !preparing
+      && this.openerReady
+      && selectedRows.length > 0
+      && !oversize
+      && !conflictCheckPending
+      && !conflictCheckFailed
+      && !(hasConflictsSelected && !this.collectionOverwriteChecked)
+      && failedCount === 0
+    return {
+      status: 'ready',
+      collection,
+      rows,
+      selectedCount: selectedRows.length,
+      selectedKnownBytes,
+      oversize,
+      visibleAvailableCount: visibleAvailable.length,
+      allVisibleSelected,
+      showSearch: collection.available.length > SKILL_COLLECTION_DEFAULT_SELECT_MAX,
+      searchQuery: this.collectionSearch,
+      hasConflictsSelected,
+      conflictCheckPending,
+      conflictCheckFailed,
+      overwriteChecked: this.collectionOverwriteChecked,
+      installing: this.collectionInstalling,
+      ...(this.collectionInstallProgress === undefined ? {} : { installProgress: this.collectionInstallProgress }),
+      installedNames,
+      installedCount: installedNames.length,
+      failedCount,
+      canInstall,
+      preparing,
+      hasMountedFolders: this.env.hasMountedFolders(),
+      ephemeral: this.env.isEphemeral(),
+      unavailableExpanded: this.collectionUnavailableExpanded,
+    }
+  }
+
+  private requestCollectionExistsChecks(): void {
+    const collection = this.collectionBundle
+    if (this.mode !== 'collection' || collection === undefined || !this.workerReady) return
+    for (const skill of collection.available) {
+      const runtime = this.collectionRuntime(skill.relDir)
+      if (runtime.checkRequested) continue
+      runtime.checkRequested = true
+      runtime.checkPending = true
+      const reqId = ++this.requestSeq
+      this.pendingRequests.set(reqId, { kind: 'collection-exists', name: skill.name, relDir: skill.relDir })
+      this.env.postToWorker({ t: 'dsh-web:skill-exists', reqId, name: skill.name })
+    }
+    this.syncCollectionCard()
+  }
+
+  private ensureCollectionFiles(relDir: string): Promise<FullCollectionSkillFiles> {
+    const existingPromise = this.collectionFilePromises.get(relDir)
+    if (existingPromise !== undefined) return existingPromise
+    const collection = this.collectionBundle
+    const skill = collection?.available.find(item => item.relDir === relDir)
+    if (collection === undefined || skill === undefined) {
+      return Promise.reject(new SkillRunnerError('invalid_skill', 'Skill entry is unavailable'))
+    }
+    const promise = (async (): Promise<FullCollectionSkillFiles> => {
+      const cache = this.collectionFileCache.get(relDir) ?? new Map<string, SkillCollectionFile>()
+      this.collectionFileCache.set(relDir, cache)
+      if (!cache.has('SKILL.md')) {
+        cache.set('SKILL.md', { path: 'SKILL.md', content: skill.skillMd, bytes: skill.skillMdBytes })
+      }
+      const missing = skill.files.filter(path => !cache.has(path))
+      if (missing.length > 0) {
+        const request = createSkillRequest(
+          this.fetchImpl ?? globalThis.fetch.bind(globalThis),
+          'default',
+          this.timeoutMs ?? TIMEOUT_MS,
+        )
+        const result = await fetchSkillFiles({
+          owner: collection.owner,
+          repo: collection.repo,
+          ref: collection.ref,
+          basePath: joinBasePath(collection.dirPath, skill.relDir),
+          files: missing,
+          skippedFiles: [],
+          request,
+        })
+        for (const file of result.files) cache.set(file.path, file)
+        const skipped = this.collectionSkipped.get(relDir) ?? [...skill.skippedFiles]
+        this.collectionSkipped.set(relDir, [...new Set([...skipped, ...result.skippedFiles])])
+      }
+      const encoder = new TextEncoder()
+      const orderedFiles: SkillCollectionFile[] = []
+      let totalBytes = 0
+      for (const path of skill.files) {
+        const file = cache.get(path)
+        if (file === undefined) continue
+        orderedFiles.push(file)
+        totalBytes += encoder.encode(file.content).byteLength
+      }
+      if (!orderedFiles.some(file => file.path === 'SKILL.md')) {
+        throw new SkillRunnerError('invalid_skill', 'SKILL.md was not loaded')
+      }
+      if (totalBytes > SKILL_MAX_TOTAL_BYTES) {
+        throw new SkillRunnerError('limit_exceeded', `Skill exceeds ${String(SKILL_MAX_TOTAL_BYTES)} bytes`)
+      }
+      return {
+        files: orderedFiles,
+        skippedFiles: [...new Set(this.collectionSkipped.get(relDir) ?? skill.skippedFiles)],
+        totalBytes,
+      }
+    })()
+    this.collectionFilePromises.set(relDir, promise)
+    void promise.finally(() => {
+      if (this.collectionFilePromises.get(relDir) === promise) this.collectionFilePromises.delete(relDir)
+    }).catch(() => {})
+    return promise
+  }
+
+  private async loadCollectionFiles(relDir: string): Promise<void> {
+    const runtime = this.collectionRows.get(relDir)
+    if (runtime === undefined || runtime.filesLoaded || runtime.loadingFiles) return
+    runtime.loadingFiles = true
+    runtime.filesError = undefined
+    this.syncCollectionCard()
+    try {
+      await this.ensureCollectionFiles(relDir)
+      runtime.filesLoaded = true
+      runtime.loadingFiles = false
+    } catch (error) {
+      runtime.loadingFiles = false
+      runtime.filesError = error instanceof Error ? error.message : String(error)
+    }
+    this.syncCollectionCard()
+  }
+
+  private postCollectionInstall(
+    name: string,
+    files: readonly SkillCollectionFile[],
+    overwrite: boolean,
+  ): Promise<{ readonly ok: boolean; readonly error?: string; readonly code?: string }> {
+    const reqId = ++this.requestSeq
+    return new Promise(resolve => {
+      this.pendingRequests.set(reqId, { kind: 'collection-install', name, resolve })
+      this.env.postToWorker({
+        t: 'dsh-web:skill-install',
+        reqId,
+        name,
+        files: files.map(file => ({ path: file.path, content: file.content })),
+        overwrite,
+      })
+    })
+  }
+
+  private async installCollectionSelected(): Promise<void> {
+    const collection = this.collectionBundle
+    if (collection === undefined || !this.collectionViewState().canInstall) return
+    const targets = collection.available.filter(skill => {
+      const runtime = this.collectionRuntime(skill.relDir)
+      return this.collectionSelected.has(skill.relDir) && !runtime.installed
+    })
+    if (targets.length === 0) return
+    await this.runCollectionInstall(targets)
+  }
+
+  private async retryFailedCollection(): Promise<void> {
+    const collection = this.collectionBundle
+    if (collection === undefined || this.collectionInstalling) return
+    const targets = collection.available.filter(skill => {
+      const runtime = this.collectionRuntime(skill.relDir)
+      return runtime.failedMessage !== undefined && !runtime.installed
+    })
+    if (targets.length === 0) return
+    await this.runCollectionInstall(targets)
+  }
+
+  private async runCollectionInstall(targets: readonly SkillCollectionAvailableSkill[]): Promise<void> {
+    if (this.collectionInstalling || this.mode !== 'collection') return
+    this.collectionInstalling = true
+    this.collectionInstallProgress = undefined
+    for (const skill of targets) {
+      const runtime = this.collectionRuntime(skill.relDir)
+      runtime.installing = true
+      runtime.failedMessage = undefined
+    }
+    this.syncCollectionCard()
+    const overwrite = this.collectionOverwriteChecked
+    let cumulativeBytes = 0
+    for (let index = 0; index < targets.length; index += 1) {
+      if (!this.pendingLaunch) break
+      const skill = targets[index] as SkillCollectionAvailableSkill
+      const runtime = this.collectionRuntime(skill.relDir)
+      this.collectionInstallProgress = { current: index + 1, total: targets.length, name: skill.name }
+      runtime.installing = true
+      runtime.failedMessage = undefined
+      this.syncCollectionCard()
+      let full: FullCollectionSkillFiles
+      try {
+        full = await this.ensureCollectionFiles(skill.relDir)
+      } catch (error) {
+        runtime.installing = false
+        runtime.failedMessage = error instanceof Error ? error.message : String(error)
+        this.syncCollectionCard()
+        continue
+      }
+      if (cumulativeBytes + full.totalBytes > SKILL_COLLECTION_MAX_TOTAL_BYTES) {
+        const message = this.env.getLocale() === 'zh'
+          ? '合集实际安装大小超过 4 MiB 上限'
+          : 'Installed files exceed the 4 MiB collection limit'
+        for (let rest = index; rest < targets.length; rest += 1) {
+          const restSkill = targets[rest] as SkillCollectionAvailableSkill
+          const restRuntime = this.collectionRuntime(restSkill.relDir)
+          restRuntime.installing = false
+          restRuntime.failedMessage = message
+        }
+        break
+      }
+      cumulativeBytes += full.totalBytes
+      const validation = validateSkillInstallPayload(skill.name, full.files.map(file => ({
+        path: file.path,
+        content: file.content,
+      })))
+      if (!validation.ok) {
+        runtime.installing = false
+        runtime.failedMessage = validation.message
+        this.syncCollectionCard()
+        continue
+      }
+      const result = await this.postCollectionInstall(skill.name, full.files, overwrite)
+      if (result.ok) {
+        runtime.installed = true
+        runtime.installing = false
+        runtime.failedMessage = undefined
+        this.collectionSelected.delete(skill.relDir)
+      } else {
+        runtime.installing = false
+        runtime.failedMessage = result.error ?? result.code ?? 'Install failed'
+      }
+      this.syncCollectionCard()
+    }
+    this.collectionInstalling = false
+    this.collectionInstallProgress = undefined
+    this.syncCollectionCard()
+    if (!this.pendingLaunch) return
+    const collection = this.collectionBundle
+    if (collection === undefined) return
+    const remainingFailed = collection.available.filter(skill => this.collectionRuntime(skill.relDir).failedMessage !== undefined)
+    if (remainingFailed.length === 0 && this.collectionRuntimeInstalledCount(collection) > 0) {
+      this.completeCollectionWithInstalled()
+    }
+  }
+
+  private collectionRuntimeInstalledCount(collection: SkillCollectionBundle): number {
+    return collection.available.filter(skill => this.collectionRuntime(skill.relDir).installed).length
+  }
+
+  private collectionPrompt(collection: SkillCollectionBundle): string | undefined {
+    const installed = collection.available.filter(skill => this.collectionRuntime(skill.relDir).installed)
+    if (installed.length === 0) return undefined
+    if (installed.length === 1) {
+      const only = installed[0] as SkillCollectionAvailableSkill
+      return buildSkillStarterPrompt(only.name, only.userInvocable, this.env.getLocale())
+    }
+    return buildSkillCollectionStarterPrompt(installed.map(skill => skill.name), this.env.getLocale())
+  }
+
+  private completeCollectionWithInstalled(): void {
+    const collection = this.collectionBundle
+    if (collection === undefined) return
+    const prompt = this.collectionPrompt(collection)
+    if (prompt === undefined) return
+    this.postPending(true)
+    this.openSessionPrompt(prompt)
+  }
+
+  private openCollectionWorkspace(): void {
+    if (this.collectionInstalling || this.collectionBundle === undefined) return
+    const prompt = this.collectionPrompt(this.collectionBundle)
+    if (prompt === undefined) return
+    this.postPending(true)
+    this.openSessionPrompt(prompt)
+  }
+
   /** Route one Worker control frame; returns true when consumed. */
   handleWorkerFrame(frame: unknown): boolean {
     if (frame === null || typeof frame !== 'object') return false
@@ -1313,6 +2410,24 @@ export class SkillRunnerController {
     if (pending !== undefined) this.pendingRequests.delete(reqId)
 
     if (data.t === 'dsh-web:skill-exists-result') {
+      if (pending?.kind === 'collection-exists' && pending.relDir !== undefined) {
+        const runtime = this.collectionRows.get(pending.relDir)
+        if (runtime === undefined) return true
+        runtime.checkPending = false
+        if (typeof data.error === 'string' && data.error !== '') {
+          runtime.checkError = data.error
+          runtime.exists = false
+          runtime.existingFiles = []
+        } else {
+          runtime.checkError = undefined
+          runtime.exists = data.exists === true
+          runtime.existingFiles = Array.isArray(data.existingFiles)
+            ? data.existingFiles.filter((item): item is string => typeof item === 'string')
+            : []
+        }
+        this.syncCollectionCard()
+        return true
+      }
       if (pending === undefined || pending.kind !== 'exists') return true
       if (this.state.status !== 'ready') return true
       const bundle = this.state.bundle
@@ -1348,6 +2463,14 @@ export class SkillRunnerController {
       return true
     }
 
+    if (pending?.kind === 'collection-install') {
+      pending.resolve?.({
+        ok: data.ok === true,
+        ...(typeof data.error === 'string' && data.error !== '' ? { error: data.error } : {}),
+        ...(typeof data.code === 'string' && data.code !== '' ? { code: data.code } : {}),
+      })
+      return true
+    }
     if (pending === undefined || pending.kind !== 'install') return true
     const state = this.state
     if (state.status !== 'ready') return true
@@ -1356,16 +2479,7 @@ export class SkillRunnerController {
       if (bundle === undefined) return true
       const prompt = buildSkillStarterPrompt(bundle.name, bundle.userInvocable, this.env.getLocale())
       this.postPending(true)
-      try {
-        const opened = this.env.openSkillSession(prompt)
-        if (opened !== undefined && opened !== null && typeof (opened as Promise<void>).then === 'function') {
-          void (opened as Promise<void>).catch((error: unknown) => {
-            console.warn('dsh-web skill runner: session opener failed', error)
-          })
-        }
-      } catch (error) {
-        console.warn('dsh-web skill runner: session opener failed', error)
-      }
+      this.openSessionPrompt(prompt)
       return true
     }
     this.state = {

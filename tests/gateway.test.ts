@@ -1622,15 +1622,19 @@ describe('GET /_skill/tree skill discovery plane', () => {
 
     let missingSkillCalls = 0
     const missingSkill = makeApp({}, {
-      fetchImpl: async () => {
+      fetchImpl: async (input) => {
         missingSkillCalls += 1
+        const url = requestUrl(input)
+        if (url.startsWith('https://api.github.com/repos/octo/repo/git/trees/')) {
+          return json({ sha: 'tree-1', tree: [], truncated: false })
+        }
         return json([{ name: 'README.md', type: 'file', size: 3 }, { name: 'templates', type: 'dir', size: 0 }])
       },
     })
     const noSkill = await missingSkill.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
     expect(noSkill.status).toBe(422)
-    expect((await noSkill.json() as { error: { code: string } }).error.code).toBe('invalid_skill')
-    expect(missingSkillCalls).toBe(1)
+    expect((await noSkill.json() as { error: { code: string } }).error.code).toBe('missing_skill_md')
+    expect(missingSkillCalls).toBe(2)
 
     const singleFile = makeApp({}, {
       fetchImpl: async () => json({ name: 'SKILL.md', type: 'file', size: 3 }),
@@ -1865,6 +1869,195 @@ describe('GET /_skill/tree skill discovery plane', () => {
     expect(upstreamCalls).toBe(2)
   })
 
+  it('discovers collections from subdirectory and repository-root git trees, filtering ineligible and unsafe entries', async () => {
+    const calls: string[] = []
+    const subdirFetch: typeof fetch = async (input) => {
+      const url = requestUrl(input)
+      calls.push(url)
+      if (url === 'https://api.github.com/repos/octo/openhire/contents/skills?ref=trunk') {
+        return json([{ name: 'demo', type: 'dir', size: 0 }, { name: '.hidden', type: 'dir', size: 0 }])
+      }
+      if (url === 'https://api.github.com/repos/octo/openhire/git/trees/trunk%3Askills?recursive=1') {
+        return json({
+          sha: 'tree-main',
+          truncated: false,
+          tree: [
+            { path: 'good/SKILL.md', type: 'blob', mode: '100644', size: 20 },
+            { path: 'good/scripts/run.py', type: 'blob', mode: '100755', size: 10 },
+            { path: 'good/preview.png', type: 'blob', mode: '100644', size: 100 },
+            { path: 'good/huge.txt', type: 'blob', mode: '100644', size: SKILL_MAX_TOTAL_BYTES + 1 },
+            { path: 'big/SKILL.md', type: 'blob', mode: '100644', size: 70_000 },
+            {
+              path: 'many/SKILL.md', type: 'blob', mode: '100644', size: 10,
+            },
+            ...Array.from({ length: 60 }, (_, index) => ({
+              path: `many/f${String(index)}.txt`, type: 'blob', mode: '100644', size: 1,
+            })),
+            { path: 'large/SKILL.md', type: 'blob', mode: '100644', size: 10 },
+            { path: 'large/a.txt', type: 'blob', mode: '100644', size: 300_000 },
+            { path: 'large/b.txt', type: 'blob', mode: '100644', size: 300_000 },
+            { path: 'link/SKILL.md', type: 'blob', mode: '120000', size: 10 },
+            { path: 'submodule/SKILL.md', type: 'blob', mode: '160000', size: 10 },
+            { path: 'parent/SKILL.md', type: 'blob', mode: '100644', size: 10 },
+            { path: 'parent/child/SKILL.md', type: 'blob', mode: '100644', size: 10 },
+            { path: '.hidden/SKILL.md', type: 'blob', mode: '100644', size: 10 },
+            { path: 'good/node_modules/SKILL.md', type: 'blob', mode: '100644', size: 10 },
+          ],
+        })
+      }
+      throw new Error(`unexpected upstream URL ${url}`)
+    }
+    const subdirApp = makeApp({}, { fetchImpl: subdirFetch })
+    const subdirResponse = await subdirApp.app.request(treePath('owner=octo&repo=openhire&ref=trunk&path=skills'), {}, envFor(IP_A))
+    expect(subdirResponse.status).toBe(200)
+    const subdirPayload = await subdirResponse.json() as {
+      kind: string
+      owner: string
+      repo: string
+      ref: string
+      dirPath: string
+      totalFound: number
+      truncated: boolean
+      skills: Array<Record<string, unknown>>
+    }
+    expect(subdirPayload.kind).toBe('collection')
+    expect(subdirPayload).toMatchObject({
+      owner: 'octo', repo: 'openhire', ref: 'trunk', dirPath: 'skills', totalFound: 5, truncated: false,
+    })
+    expect(subdirPayload.skills.map(skill => skill.relDir)).toEqual(['big', 'good', 'large', 'many', 'parent'])
+    expect(subdirPayload.skills.find(skill => skill.relDir === 'big')).toMatchObject({
+      eligible: false, reason: 'skill_md_too_large',
+    })
+    expect(subdirPayload.skills.find(skill => skill.relDir === 'many')).toMatchObject({
+      eligible: false, reason: 'too_many_files', fileCount: 61,
+    })
+    expect(subdirPayload.skills.find(skill => skill.relDir === 'large')).toMatchObject({
+      eligible: false, reason: 'too_large', knownBytes: 600_010,
+    })
+    expect(subdirPayload.skills.find(skill => skill.relDir === 'parent')).toMatchObject({
+      eligible: true,
+      files: ['SKILL.md', 'child/SKILL.md'],
+      skippedFiles: [],
+    })
+    expect(subdirPayload.skills.find(skill => skill.relDir === 'good')).toMatchObject({
+      eligible: true,
+      files: ['SKILL.md', 'scripts/run.py'],
+      skippedFiles: ['huge.txt', 'preview.png'],
+      knownBytes: 30,
+    })
+    expect(calls).toEqual([
+      'https://api.github.com/repos/octo/openhire/contents/skills?ref=trunk',
+      'https://api.github.com/repos/octo/openhire/git/trees/trunk%3Askills?recursive=1',
+    ])
+
+    const rootCalls: string[] = []
+    const rootApp = makeApp({}, {
+      fetchImpl: async (input) => {
+        const url = requestUrl(input)
+        rootCalls.push(url)
+        if (url === 'https://api.github.com/repos/octo/repo/contents/?ref=main') {
+          return json([{ name: 'skills', type: 'dir', size: 0 }, { name: '.github', type: 'dir', size: 0 }])
+        }
+        if (url === 'https://api.github.com/repos/octo/repo/git/trees/main?recursive=1') {
+          return json({
+            sha: 'tree-root',
+            truncated: false,
+            tree: [
+              { path: 'skills/one/SKILL.md', type: 'blob', mode: '100644', size: 12 },
+              { path: 'other/two/SKILL.md', type: 'blob', mode: '100755', size: 14 },
+            ],
+          })
+        }
+        throw new Error(`unexpected root URL ${url}`)
+      },
+    })
+    const rootResponse = await rootApp.app.request(treePath('owner=octo&repo=repo&ref=main'), {}, envFor(IP_A))
+    expect(rootResponse.status).toBe(200)
+    expect(await rootResponse.json()).toMatchObject({
+      kind: 'collection',
+      dirPath: '',
+      totalFound: 2,
+      truncated: false,
+      skills: [
+        { relDir: 'other/two', eligible: true, files: ['SKILL.md'] },
+        { relDir: 'skills/one', eligible: true, files: ['SKILL.md'] },
+      ],
+    })
+    expect(rootCalls).toEqual([
+      'https://api.github.com/repos/octo/repo/contents/?ref=main',
+      'https://api.github.com/repos/octo/repo/git/trees/main?recursive=1',
+    ])
+  })
+
+  it('truncates collections over 100 skills, maps 4 MiB git tree bodies and truncated empty trees to 422 limit_exceeded', async () => {
+    const manySkills = Array.from({ length: 105 }, (_, index) => ({
+      path: `s${String(index).padStart(3, '0')}/SKILL.md`, type: 'blob', mode: '100644', size: 10,
+    }))
+    const truncationApp = makeApp({}, {
+      fetchImpl: async (input) => {
+        const url = requestUrl(input)
+        if (url.startsWith('https://api.github.com/repos/octo/repo/contents/')) {
+          return json([{ name: 'skills', type: 'dir', size: 0 }])
+        }
+        if (url.startsWith('https://api.github.com/repos/octo/repo/git/trees/')) {
+          return json({ sha: 't', truncated: false, tree: manySkills })
+        }
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+    const truncatedResponse = await truncationApp.app.request(treePath('owner=octo&repo=repo&ref=main'), {}, envFor(IP_A))
+    expect(truncatedResponse.status).toBe(200)
+    const truncatedPayload = await truncatedResponse.json() as {
+      skills: Array<{ relDir: string }>
+      totalFound: number
+      truncated: boolean
+    }
+    expect(truncatedPayload.skills).toHaveLength(100)
+    expect(truncatedPayload.totalFound).toBe(105)
+    expect(truncatedPayload.truncated).toBe(true)
+
+    const oversizedTreeApp = makeApp({}, {
+      fetchImpl: async (input) => {
+        const url = requestUrl(input)
+        if (url.startsWith('https://api.github.com/repos/octo/repo/contents/')) {
+          return json([{ name: 'skills', type: 'dir', size: 0 }])
+        }
+        if (url.startsWith('https://api.github.com/repos/octo/repo/git/trees/')) {
+          return new Response(`{"tree":[${' '.repeat(4 * 1024 * 1024 + 16)}]}`)
+        }
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+    const oversizedResponse = await oversizedTreeApp.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(oversizedResponse.status).toBe(422)
+    expect((await oversizedResponse.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+
+    const truncatedEmptyApp = makeApp({}, {
+      fetchImpl: async (input) => {
+        const url = requestUrl(input)
+        if (url.startsWith('https://api.github.com/repos/octo/repo/contents/')) {
+          return json([{ name: 'skills', type: 'dir', size: 0 }])
+        }
+        return json({ sha: 't', truncated: true, tree: [{ path: 'README.md', type: 'blob', mode: '100644', size: 4 }] })
+      },
+    })
+    const truncatedEmpty = await truncatedEmptyApp.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(truncatedEmpty.status).toBe(422)
+    expect((await truncatedEmpty.json() as { error: { code: string } }).error.code).toBe('limit_exceeded')
+
+    let noDirCalls = 0
+    const noDirApp = makeApp({}, {
+      fetchImpl: async () => {
+        noDirCalls += 1
+        return json([{ name: 'README.md', type: 'file', size: 3 }, { name: '.github', type: 'dir', size: 0 }])
+      },
+    })
+    const noDir = await noDirApp.app.request(treePath('owner=octo&repo=repo'), {}, envFor(IP_A))
+    expect(noDir.status).toBe(422)
+    expect((await noDir.json() as { error: { code: string } }).error.code).toBe('missing_skill_md')
+    expect(noDirCalls).toBe(1)
+  })
+
   it('caches only successful responses in the canonical cache key and never charges fresh cache hits to IP RPM', async () => {
     const clock = 1_700_000_000_000
     const cache = new TestSkillTreeCache()
@@ -1901,7 +2094,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
     expect(await second.json()).toEqual(envelope.payload)
     expect(upstreamUrls).toHaveLength(1)
     expect(cache.matchCalls[0]).toBe(cache.matchCalls[1])
-    expect(cache.matchCalls[0]).toBe('http://localhost/__cache/skill-tree/v2?owner=octo&repo=repo')
+    expect(cache.matchCalls[0]).toBe('http://localhost/__cache/skill-tree/v3?owner=octo&repo=repo')
     expect(cache.matchCalls[0]).not.toContain('foo=bar')
     expect(cache.putCalls).toHaveLength(1)
   })
@@ -2124,7 +2317,7 @@ describe('GET /_skill/tree skill discovery plane', () => {
       expect(assetCalls).toBe(0)
       expect(upstreamCalls).toBe(1)
       expect(cacheStore.size).toBe(1)
-      expect([...cacheStore.keys()][0]).toBe('https://miuagent.com/__cache/skill-tree/v2?owner=octo&repo=repo')
+      expect([...cacheStore.keys()][0]).toBe('https://miuagent.com/__cache/skill-tree/v3?owner=octo&repo=repo')
       const cached = await handleCloudflareRequest(request(), env)
       expect(cached.status).toBe(200)
       expect(await cached.json()).toMatchObject({ files: ['SKILL.md'] })

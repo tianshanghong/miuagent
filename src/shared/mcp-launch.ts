@@ -276,3 +276,32 @@ export function buildSkillStarterPrompt(skillName: string, userInvocable: boolea
   }
   return `Please use the ${name} skill. Briefly explain what this skill can do for me, and walk me through 1 quick starter example (if it includes sample data, run it directly).`
 }
+
+
+function safeCollectionSkillNames(skillNames: readonly string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of skillNames) {
+    const name = safeSkillName(raw)
+    if (seen.has(name)) continue
+    seen.add(name)
+    out.push(name)
+  }
+  return out.length > 0 ? out : ['skill']
+}
+
+/** Local-only bilingual starter prompt for a batch-installed skill collection. */
+export function buildSkillCollectionStarterPrompt(
+  skillNames: readonly string[],
+  locale: 'en' | 'zh',
+): string {
+  const names = safeCollectionSkillNames(skillNames)
+  const total = names.length
+  const shown = names.slice(0, 8)
+  if (locale === 'zh') {
+    const list = shown.join('、') + (total > 8 ? ` 等共 ${String(total)} 个` : '')
+    return `我刚批量安装了 ${String(total)} 个 Skill（${list}）。请先简要说明这一套 Skill 各自的作用和配合方式，并建议我从哪一个开始。`
+  }
+  const list = shown.join(', ') + (total > 8 ? ` and ${String(total - 8)} more` : '')
+  return `I just installed ${String(total)} skills (${list}). Briefly summarize what each skill does, how they work together, and suggest the best one to start with.`
+}

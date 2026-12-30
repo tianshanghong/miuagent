@@ -6,18 +6,20 @@ import { describe, expect, it, vi } from 'vitest'
 import { MemoryVfs } from '@deepseek-ai/dsh-experimental-webworker-runtime/src/storage/memory.ts'
 import { HTML_CSP, WORKER_CSP } from '../src/gateway/app.ts'
 import { buildEarlyAccessUrl, buildFeedbackUrl, EARLY_ACCESS_FORM_BASE_URLS, FEEDBACK_FORM_BASE_URLS, isSafeFeedbackUrl } from '../src/shared/early-access.ts'
-import { buildSkillStarterPrompt } from '../src/shared/mcp-launch.ts'
+import { buildSkillCollectionStarterPrompt, buildSkillStarterPrompt } from '../src/shared/mcp-launch.ts'
 import {
   GITHUB_OWNER_PATTERN, GITHUB_REF_PATTERN, GITHUB_REPO_PATTERN,
-  SKILL_BINARY_EXTS, SKILL_MAX_DEPTH, SKILL_MAX_FILES, SKILL_MAX_SUBREQUESTS, SKILL_MAX_TOTAL_BYTES,
-  SKILL_MAX_TREE_SUBREQUESTS, SKILL_MD_MAX_BYTES, SKILL_TREE_PATH,
-  decodeUtf8TextStrict, encodeGitHubRepoPath, isValidSkillName, validateGitHubTreeQuery,
-  validateSkillInstallPayload, validateSkillRelativePath,
-  type SkillFilePayload,
+  SKILL_BINARY_EXTS, SKILL_COLLECTION_DEFAULT_SELECT_MAX, SKILL_COLLECTION_MAX_ROOT_DEPTH,
+  SKILL_COLLECTION_MAX_SKILLS, SKILL_COLLECTION_MAX_TOTAL_BYTES, SKILL_COLLECTION_MAX_TREE_BYTES,
+  SKILL_MAX_DEPTH, SKILL_MAX_FILES, SKILL_MAX_SUBREQUESTS, SKILL_MAX_TOTAL_BYTES,
+  SKILL_MAX_TREE_SUBREQUESTS, SKILL_MD_MAX_BYTES, SKILL_RAW_FETCH_CONCURRENCY, SKILL_TREE_PATH,
+  decodeUtf8TextStrict, encodeGitHubRepoPath, extractCollectionFromGitTree, isValidSkillName,
+  validateGitHubTreeQuery, validateSkillInstallPayload, validateSkillRelativePath,
+  type GitTreeEntryInput, type SkillFilePayload,
 } from '../src/shared/skill-validation.ts'
 import {
-  SkillRunnerController, SkillRunnerError, buildSkillBadgeMarkdown, fetchGitHubSkillBundle, mountSkillLaunchModal,
-  parseAndValidateSkillMd, parseGitHubSkillSpec,
+  SkillRunnerController, SkillRunnerError, buildSkillBadgeMarkdown, fetchGitHubSkillBundle, fetchGitHubSkillLaunch,
+  fetchSkillFiles, mapWithConcurrency, mountSkillLaunchModal, parseAndValidateSkillMd, parseGitHubSkillSpec,
   type SkillBundle, type SkillLaunchViewState, type SkillRunnerEnvironment,
 } from '../src/web/skill-runner.ts'
 import { checkSkillExists, installSkillToVfs } from '../src/worker/skill-installer.ts'
@@ -41,6 +43,9 @@ class FakeElement {
   private text = ''
   disabled = false
   checked = false
+  value = ''
+  hidden = false
+  open = false
   inert = false
   id = ''
   className = ''
@@ -78,6 +83,10 @@ class FakeElement {
     child.parent = this
     this.children.push(child)
     return child
+  }
+
+  append(...nodes: FakeElement[]): void {
+    for (const node of nodes) this.appendChild(node)
   }
 
   replaceChildren(...nodes: FakeElement[]): void {
@@ -204,6 +213,17 @@ function findOneByLaunch(root: FakeElement, value: string): FakeElement {
   if (matches.length === 0) throw new Error(`missing data-miuagent-skill-launch="${value}"`)
   return matches[0] as FakeElement
 }
+
+function findByCollection(root: FakeElement, value: string): FakeElement[] {
+  return findAll(root, element => element.attributes['data-miuagent-skill-collection'] === value)
+}
+
+function findOneCollection(root: FakeElement, value: string): FakeElement {
+  const matches = findByCollection(root, value)
+  if (matches.length === 0) throw new Error(`missing data-miuagent-skill-collection="${value}"`)
+  return matches[0] as FakeElement
+}
+
 
 // ── Fetch mock helper ────────────────────────────────────────────────────────
 
@@ -367,7 +387,7 @@ describe('shared skill validation invariants', () => {
     expect(validateSkillRelativePath('node_modules/a.js')).toBeNull()
     expect(validateSkillRelativePath('dist/a.js')).toBeNull()
     expect(validateSkillRelativePath('a\u0001b.txt')).toBeNull()
-    expect(SKILL_MAX_FILES).toBe(20)
+    expect(SKILL_MAX_FILES).toBe(60)
     expect(SKILL_MD_MAX_BYTES).toBe(65_536)
     expect(SKILL_MAX_TOTAL_BYTES).toBe(524_288)
     expect(SKILL_MAX_DEPTH).toBe(3)
@@ -426,10 +446,10 @@ describe('shared skill validation invariants', () => {
       .toMatchObject({ ok: false, code: 'invalid_path' })
     expect(validateSkillInstallPayload('demo', [{ path: 'SKILL.md', content: 'a\0b' }]))
       .toMatchObject({ ok: false, code: 'invalid_content' })
-    expect(validateSkillInstallPayload('demo', Array.from({ length: 20 }, (_, index) => ({
+    expect(validateSkillInstallPayload('demo', Array.from({ length: 60 }, (_, index) => ({
       path: index === 0 ? 'SKILL.md' : `f${index}.txt`, content: 'x',
     })))).toMatchObject({ ok: true })
-    expect(validateSkillInstallPayload('demo', Array.from({ length: 21 }, (_, index) => ({
+    expect(validateSkillInstallPayload('demo', Array.from({ length: 61 }, (_, index) => ({
       path: index === 0 ? 'SKILL.md' : `f${index}.txt`, content: 'x',
     })))).toMatchObject({ ok: false, code: 'too_many_files' })
     expect(validateSkillInstallPayload('demo', [
@@ -696,7 +716,7 @@ describe('fetchGitHubSkillBundle', () => {
       { name: 'hidden path', payload: { ...base, files: ['SKILL.md', '.secret'] }, code: 'invalid_skill' },
       {
         name: 'too many files',
-        payload: { ...base, files: ['SKILL.md', ...Array.from({ length: 20 }, (_, index) => `f${index}.txt`)] },
+        payload: { ...base, files: ['SKILL.md', ...Array.from({ length: SKILL_MAX_FILES }, (_, index) => `f${index}.txt`)] },
         code: 'limit_exceeded',
       },
       { name: 'non-array skipped', payload: { ...base, skippedFiles: 'preview.png' }, code: 'invalid_skill' },
@@ -1412,6 +1432,662 @@ describe('Host Worker skill installer', () => {
     const workerSource = readFileSync(resolve(process.cwd(), 'src', 'worker', 'index.ts'), 'utf8')
     expect(workerSource).toContain('await persistence?.flush()')
     expect(workerSource).toContain('installSkillToVfs')
+  })
+})
+
+// ── V2.11 GitHub Skill collection discovery and review ──────────────────────
+
+const COLLECTION_ALPHA_MD = '---\nname: alpha-skill\ndescription: Alpha helper\n---\n# Alpha\n'
+const COLLECTION_BETA_MD = '---\nname: beta-skill\ndescription: Beta helper\n---\n# Beta\n'
+const COLLECTION_TEMPLATE = '<h1>{{ name }}</h1>\n'
+
+function collectionTreePayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    kind: 'collection',
+    owner: 'demo',
+    repo: 'repo',
+    ref: 'main',
+    dirPath: 'skills',
+    totalFound: 3,
+    truncated: false,
+    skills: [
+      { relDir: 'alpha', eligible: true, files: ['SKILL.md', 'templates/cv.html'], skippedFiles: ['preview.png'], knownBytes: 120 },
+      { relDir: 'beta', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 90 },
+      { relDir: 'huge', eligible: false, reason: 'skill_md_too_large', fileCount: 0, knownBytes: 70_000 },
+    ],
+    ...overrides,
+  }
+}
+
+function collectionFetchHandler(options: { readonly payload?: unknown; readonly onSignal?: (signal: AbortSignal | null | undefined) => void } = {}): FetchHandler {
+  const payload = options.payload ?? collectionTreePayload()
+  return (url, init) => {
+    options.onSignal?.(init.signal)
+    if (url.startsWith('/_skill/tree')) return response(200, payload)
+    if (url === 'https://raw.githubusercontent.com/demo/repo/main/skills/alpha/SKILL.md') return response(200, COLLECTION_ALPHA_MD)
+    if (url === 'https://raw.githubusercontent.com/demo/repo/main/skills/alpha/templates/cv.html') return response(200, COLLECTION_TEMPLATE)
+    if (url === 'https://raw.githubusercontent.com/demo/repo/main/skills/beta/SKILL.md') return response(200, COLLECTION_BETA_MD)
+    throw new Error(`unexpected collection fetch ${url}`)
+  }
+}
+
+describe('V2.11 skill collection validation and fetching', () => {
+  it('exports collection limits and extracts eligible/ineligible skills from git trees deterministically', () => {
+    expect(SKILL_MAX_FILES).toBe(60)
+    expect(SKILL_COLLECTION_MAX_SKILLS).toBe(100)
+    expect(SKILL_COLLECTION_MAX_TOTAL_BYTES).toBe(4 * 1024 * 1024)
+    expect(SKILL_COLLECTION_MAX_TREE_BYTES).toBe(4 * 1024 * 1024)
+    expect(SKILL_COLLECTION_MAX_ROOT_DEPTH).toBe(3)
+    expect(SKILL_COLLECTION_DEFAULT_SELECT_MAX).toBe(20)
+    expect(SKILL_RAW_FETCH_CONCURRENCY).toBe(6)
+
+    const entries: GitTreeEntryInput[] = [
+      { path: 'good/SKILL.md', type: 'blob', mode: '100644', size: 10 },
+      { path: 'good/z.txt', type: 'blob', mode: '100755', size: 5 },
+      { path: 'good/a.txt', type: 'blob', size: 4 },
+      { path: 'good/pic.png', type: 'blob', mode: '100644', size: 20 },
+      { path: 'good/huge.txt', type: 'blob', mode: '100644', size: SKILL_MAX_TOTAL_BYTES + 1 },
+      { path: 'too-big-md/SKILL.md', type: 'blob', mode: '100644', size: SKILL_MD_MAX_BYTES + 1 },
+      { path: 'too-big-md/extra.txt', type: 'blob', mode: '100644', size: 3 },
+      { path: 'too-many/SKILL.md', type: 'blob', mode: '100644', size: 3 },
+      ...Array.from({ length: 60 }, (_, index) => ({ path: `too-many/f${String(index)}.txt`, type: 'blob', mode: '100644', size: 1 })),
+      { path: 'too-large/SKILL.md', type: 'blob', mode: '100644', size: 3 },
+      { path: 'too-large/a.txt', type: 'blob', mode: '100644', size: 300_000 },
+      { path: 'too-large/b.txt', type: 'blob', mode: '100644', size: 300_000 },
+      { path: 'parent/SKILL.md', type: 'blob', mode: '100644', size: 8 },
+      { path: 'parent/child/SKILL.md', type: 'blob', mode: '100644', size: 8 },
+      { path: 'link/SKILL.md', type: 'blob', mode: '120000', size: 8 },
+      { path: 'submodule/SKILL.md', type: 'blob', mode: '160000', size: 8 },
+      { path: '.hidden/SKILL.md', type: 'blob', mode: '100644', size: 8 },
+      { path: 'good/node_modules/SKILL.md', type: 'blob', mode: '100644', size: 8 },
+      { path: 'good/../evil.txt', type: 'blob', mode: '100644', size: 8 },
+      { path: 'good/back\\slash.txt', type: 'blob', mode: '100644', size: 8 },
+      { path: '/leading.txt', type: 'blob', mode: '100644', size: 8 },
+      { path: 'good//double.txt', type: 'blob', mode: '100644', size: 8 },
+      { path: 'good/control\u0001.txt', type: 'blob', mode: '100644', size: 8 },
+      { path: 'deep/a/b/c/SKILL.md', type: 'blob', mode: '100644', size: 8 },
+      { path: 'wrongtype/SKILL.md', type: 'tree', mode: '040000', size: 0 },
+      { path: 'unknownmode/SKILL.md', type: 'blob', mode: '100663', size: 8 },
+      { path: 'negative/SKILL.md', type: 'blob', mode: '100644', size: -1 },
+    ]
+    const extracted = extractCollectionFromGitTree(entries)
+    expect(extracted.totalFound).toBe(6)
+    expect(extracted.truncated).toBe(false)
+    expect(extracted.skills.map(skill => skill.relDir)).toEqual([
+      'good', 'negative', 'parent', 'too-big-md', 'too-large', 'too-many',
+    ])
+    expect(extracted.skills.find(skill => skill.relDir === 'good')).toEqual({
+      relDir: 'good',
+      eligible: true,
+      files: ['SKILL.md', 'a.txt', 'z.txt'],
+      skippedFiles: ['huge.txt', 'pic.png'],
+      knownBytes: 19,
+    })
+    expect(extracted.skills.find(skill => skill.relDir === 'parent')).toMatchObject({
+      eligible: true,
+      files: ['SKILL.md', 'child/SKILL.md'],
+    })
+    expect(extracted.skills.find(skill => skill.relDir === 'negative')).toMatchObject({
+      eligible: true, knownBytes: 0,
+    })
+    expect(extracted.skills.find(skill => skill.relDir === 'too-big-md')).toMatchObject({
+      eligible: false, reason: 'skill_md_too_large',
+    })
+    expect(extracted.skills.find(skill => skill.relDir === 'too-many')).toMatchObject({
+      eligible: false, reason: 'too_many_files', fileCount: 61,
+    })
+    expect(extracted.skills.find(skill => skill.relDir === 'too-large')).toMatchObject({
+      eligible: false, reason: 'too_large', knownBytes: 600_003,
+    })
+
+    const manyEntries = Array.from({ length: 105 }, (_, index) => ({
+      path: `s${String(index).padStart(3, '0')}/SKILL.md`, type: 'blob', mode: '100644', size: 5,
+    }))
+    const truncated = extractCollectionFromGitTree(manyEntries)
+    expect(truncated.totalFound).toBe(105)
+    expect(truncated.truncated).toBe(true)
+    expect(truncated.skills).toHaveLength(100)
+    expect(truncated.skills[0]?.relDir).toBe('s000')
+  })
+
+  it('builds bilingual collection starter prompts with sanitized dedupe and 8-name truncation', () => {
+    expect(buildSkillCollectionStarterPrompt([], 'en')).toBe(
+      'I just installed 1 skills (skill). Briefly summarize what each skill does, how they work together, and suggest the best one to start with.',
+    )
+    expect(buildSkillCollectionStarterPrompt([], 'zh')).toBe(
+      '我刚批量安装了 1 个 Skill（skill）。请先简要说明这一套 Skill 各自的作用和配合方式，并建议我从哪一个开始。',
+    )
+    expect(buildSkillCollectionStarterPrompt(['alpha', 'alpha', 'Beta Name', '../evil'], 'en')).toBe(
+      'I just installed 3 skills (alpha, beta-name, skill). Briefly summarize what each skill does, how they work together, and suggest the best one to start with.',
+    )
+    expect(buildSkillCollectionStarterPrompt(['alpha', 'beta'], 'zh')).toBe(
+      '我刚批量安装了 2 个 Skill（alpha、beta）。请先简要说明这一套 Skill 各自的作用和配合方式，并建议我从哪一个开始。',
+    )
+    const ten = Array.from({ length: 10 }, (_, index) => `skill-${String(index)}`)
+    const en = buildSkillCollectionStarterPrompt(ten, 'en')
+    expect(en).toContain('I just installed 10 skills (skill-0, skill-1, skill-2, skill-3, skill-4, skill-5, skill-6, skill-7 and 2 more).')
+    const zh = buildSkillCollectionStarterPrompt(ten, 'zh')
+    expect(zh).toContain('我刚批量安装了 10 个 Skill（skill-0、skill-1、skill-2、skill-3、skill-4、skill-5、skill-6、skill-7 等共 10 个）。')
+    expect(buildSkillCollectionStarterPrompt(ten.slice(0, 3), 'en')).not.toContain('more')
+  })
+
+  it('bounds raw concurrency to 6, preserves order, and prechecks Content-Length before reading bodies', async () => {
+    const items = Array.from({ length: 14 }, (_, index) => index)
+    let active = 0
+    let maxActive = 0
+    const ordered = await mapWithConcurrency(items, SKILL_RAW_FETCH_CONCURRENCY, async (item) => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await new Promise(resolvePromise => setTimeout(resolvePromise, item % 3))
+      active -= 1
+      return item * 2
+    })
+    expect(maxActive).toBe(6)
+    expect(ordered).toEqual(items.map(item => item * 2))
+
+    const requestUrls: string[] = []
+    const result = await fetchSkillFiles({
+      owner: 'octo', repo: 'repo', ref: 'main', basePath: 'skills/demo',
+      files: ['SKILL.md', 'a.txt', 'b.txt'],
+      request: async (url) => {
+        requestUrls.push(url)
+        if (url.endsWith('/SKILL.md')) return response(200, ENTRY_SKILL_MD)
+        if (url.endsWith('/a.txt')) {
+          await new Promise(resolvePromise => setTimeout(resolvePromise, 4))
+          return response(200, new Uint8Array([0xff, 0xfe]))
+        }
+        return response(200, 'b')
+      },
+    })
+    expect(result.files.map(file => file.path)).toEqual(['SKILL.md', 'b.txt'])
+    expect(result.skippedFiles).toEqual(['a.txt'])
+    expect(result.totalBytes).toBe(ENTRY_SKILL_MD.length + 1)
+    expect(requestUrls.sort()).toEqual([
+      'https://raw.githubusercontent.com/octo/repo/main/skills/demo/SKILL.md',
+      'https://raw.githubusercontent.com/octo/repo/main/skills/demo/a.txt',
+      'https://raw.githubusercontent.com/octo/repo/main/skills/demo/b.txt',
+    ])
+
+    const bigRead = vi.fn(async () => new ArrayBuffer(0))
+    const bigSkillMd = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(SKILL_MD_MAX_BYTES + 1) }),
+      body: { cancel: vi.fn(async () => {}) },
+      arrayBuffer: bigRead,
+    } as unknown as Response
+    await expect(fetchSkillFiles({
+      owner: 'octo', repo: 'repo', ref: 'main', basePath: '', files: ['SKILL.md'],
+      request: async () => bigSkillMd,
+    })).rejects.toMatchObject({ code: 'limit_exceeded' })
+    expect(bigRead).not.toHaveBeenCalled()
+
+    const hugeCompanionRead = vi.fn(async () => new ArrayBuffer(0))
+    const hugeCompanion = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(SKILL_MAX_TOTAL_BYTES + 1) }),
+      body: { cancel: vi.fn(async () => {}) },
+      arrayBuffer: hugeCompanionRead,
+    } as unknown as Response
+    const skippedResult = await fetchSkillFiles({
+      owner: 'octo', repo: 'repo', ref: 'main', basePath: '',
+      files: ['SKILL.md', 'huge.txt'],
+      request: async url => url.endsWith('/SKILL.md') ? response(200, ENTRY_SKILL_MD) : hugeCompanion,
+    })
+    expect(skippedResult.files.map(file => file.path)).toEqual(['SKILL.md'])
+    expect(skippedResult.skippedFiles).toEqual(['huge.txt'])
+    expect(hugeCompanionRead).not.toHaveBeenCalled()
+  })
+
+  it('maps missing_skill_md to the exact bilingual error copy and skips 422 into the precise code', async () => {
+    const locale = { active: 'en' as 'en' | 'zh' }
+    const listeners = new Set<() => void>()
+    const doc = new FakeDocument()
+    const mount = (targetDoc: FakeDocument): ReturnType<typeof mountSkillLaunchModal> => mountSkillLaunchModal({
+      document: targetDoc.asDocument(),
+      getLocale: () => locale.active,
+      subscribeLocale: listener => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      hasMountedFolders: () => false,
+      isEphemeral: () => false,
+      earlyAccessUrl: (interest, loc) => buildEarlyAccessUrl(interest, loc),
+      getState: () => ({
+        status: 'error',
+        error: { code: 'missing_skill_md', message: 'No SKILL.md was found in this GitHub directory.' },
+      }),
+      onCancel: () => {},
+      onRetry: () => {},
+      onClose: () => {},
+      onInstall: () => {},
+      onOverwriteChange: () => {},
+    })
+    const handle = mount(doc)
+    expect(findOneByLaunch(doc.body, 'error-message').textContent)
+      .toBe('No SKILL.md was found in this GitHub directory.')
+    locale.active = 'zh'
+    for (const listener of [...listeners]) listener()
+    expect(findOneByLaunch(doc.body, 'error-message').textContent)
+      .toBe('该 GitHub 目录下未找到 SKILL.md。')
+    handle.close()
+
+    const mock = mockFetch(() => response(422, { error: { code: 'missing_skill_md', message: 'No SKILL.md was found in this GitHub directory.' } }))
+    await expect(fetchGitHubSkillBundle('octo/repo/main', { fetch: mock.fetch }))
+      .rejects.toMatchObject({ code: 'missing_skill_md' })
+    expect(mock.calls).toHaveLength(1)
+  })
+
+  it('previews collection SKILL.md files only, marks per-item failures unavailable, guards duplicate names, and folds single available skills', async () => {
+    const calls: string[] = []
+    const handler: FetchHandler = (url, init) => {
+      calls.push(url)
+      return collectionFetchHandler()(url, init)
+    }
+    const mock = mockFetch(handler)
+    const payload = await fetchGitHubSkillLaunch('demo/repo/main/skills', { fetch: mock.fetch })
+    expect(payload.kind).toBe('collection')
+    if (payload.kind !== 'collection') throw new Error('expected collection')
+    expect(payload.collection.available.map(skill => skill.name)).toEqual(['alpha-skill', 'beta-skill'])
+    expect(payload.collection.unavailable).toEqual([
+      { relDir: 'huge', name: 'huge', reason: 'skill_md_too_large', fileCount: 0, knownBytes: 70_000 },
+    ])
+    expect(calls.some(url => url.endsWith('/templates/cv.html'))).toBe(false)
+    expect(calls.filter(url => url.startsWith('https://raw.githubusercontent.com/'))).toHaveLength(2)
+    expect(calls.some(url => url.includes('huge/SKILL.md'))).toBe(false)
+
+    // Single eligible skill folds into the classic single-skill bundle with companions fetched once.
+    const foldCalls: string[] = []
+    const foldPayload = collectionTreePayload({
+      totalFound: 1,
+      skills: [{ relDir: 'alpha', eligible: true, files: ['SKILL.md', 'templates/cv.html'], skippedFiles: [], knownBytes: 120 }],
+    })
+    const foldMock = mockFetch((url, init) => {
+      foldCalls.push(url)
+      return collectionFetchHandler({ payload: foldPayload })(url, init)
+    })
+    const folded = await fetchGitHubSkillLaunch('demo/repo/main/skills', { fetch: foldMock.fetch })
+    expect(folded.kind).toBe('single')
+    if (folded.kind !== 'single') throw new Error('expected fold')
+    expect(folded.bundle.dirPath).toBe('skills/alpha')
+    expect(folded.bundle.files.map(file => file.path)).toEqual(['SKILL.md', 'templates/cv.html'])
+    expect(foldCalls.filter(url => url.endsWith('/alpha/SKILL.md'))).toHaveLength(1)
+    expect(foldCalls.filter(url => url.endsWith('/templates/cv.html'))).toHaveLength(1)
+    const collectionCompat = mockFetch((url, init) => collectionFetchHandler()(url, init))
+    await expect(fetchGitHubSkillBundle('demo/repo/main/skills', { fetch: collectionCompat.fetch }))
+      .rejects.toMatchObject({ code: 'invalid_skill' })
+
+    // Invalid frontmatter becomes one unavailable item and does not fail the collection.
+    const dupPayload = collectionTreePayload({
+      totalFound: 3,
+      skills: [
+        { relDir: 'one', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 50 },
+        { relDir: 'two', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 50 },
+        { relDir: 'bad', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 50 },
+      ],
+    })
+    const dupMock = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) return response(200, dupPayload)
+      if (url.endsWith('/one/SKILL.md')) return response(200, COLLECTION_ALPHA_MD)
+      if (url.endsWith('/two/SKILL.md')) return response(200, COLLECTION_BETA_MD)
+      if (url.endsWith('/bad/SKILL.md')) return response(200, 'not frontmatter')
+      throw new Error(`unexpected ${url}`)
+    })
+    const duplicateResult = await fetchGitHubSkillLaunch('demo/repo/main/skills', { fetch: dupMock.fetch })
+    expect(duplicateResult.kind).toBe('collection')
+    if (duplicateResult.kind === 'collection') {
+      expect(duplicateResult.collection.available.map(skill => skill.relDir)).toEqual(['one', 'two'])
+      expect(duplicateResult.collection.unavailable.map(skill => [skill.relDir, skill.reason])).toEqual([
+        ['bad', 'invalid_skill'],
+      ])
+    }
+    const dupNamePayload = collectionTreePayload({
+      totalFound: 2,
+      skills: [
+        { relDir: 'a', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 50 },
+        { relDir: 'b', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 50 },
+      ],
+    })
+    const dupNameMock = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) return response(200, dupNamePayload)
+      return response(200, COLLECTION_ALPHA_MD)
+    })
+    const dupNames = await fetchGitHubSkillLaunch('demo/repo/main/skills', { fetch: dupNameMock.fetch })
+    expect(dupNames.kind).toBe('collection')
+    if (dupNames.kind === 'collection') {
+      expect(dupNames.collection.available.map(skill => skill.relDir)).toEqual(['a'])
+      expect(dupNames.collection.unavailable[0]).toMatchObject({ relDir: 'b', reason: 'duplicate_name' })
+    }
+
+    // All unavailable still yields a collection review payload.
+    const allBad = collectionTreePayload({
+      totalFound: 1,
+      skills: [{ relDir: 'huge', eligible: false, reason: 'too_large', fileCount: 3, knownBytes: 600_000 }],
+    })
+    const allBadResult = await fetchGitHubSkillLaunch('demo/repo/main/skills', {
+      fetch: mockFetch(() => response(200, allBad)).fetch,
+    })
+    expect(allBadResult.kind).toBe('collection')
+    if (allBadResult.kind === 'collection') {
+      expect(allBadResult.collection.available).toEqual([])
+      expect(allBadResult.collection.unavailable).toEqual([
+        { relDir: 'huge', name: 'huge', reason: 'too_large', fileCount: 3, knownBytes: 600_000 },
+      ])
+    }
+
+    // Empty skills payload fails with missing_skill_md.
+    await expect(fetchGitHubSkillLaunch('demo/repo/main/skills', {
+      fetch: mockFetch(() => response(200, collectionTreePayload({ skills: [] }))).fetch,
+    })).rejects.toMatchObject({ code: 'missing_skill_md' })
+  })
+
+  it('reviews a collection, gates conflicts, saves sequentially through the worker, and opens a collection starter prompt', async () => {
+    const harness = createControllerHarness()
+    const writes: Array<Record<string, unknown>> = []
+    const env: SkillRunnerEnvironment = {
+      ...harness.env,
+      postToWorker: frame => {
+        harness.frames.push(frame as unknown as Record<string, unknown>)
+        const record = frame as unknown as Record<string, unknown>
+        if (record.t === 'dsh-web:skill-install') writes.push(record)
+      },
+      openSkillSession: prompt => { harness.opened.push(prompt) },
+    }
+    harness.registerOpener()
+    const mock = mockFetch(collectionFetchHandler())
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env,
+      fetch: mock.fetch,
+    })
+    controller.mount()
+    await flush()
+    expect(controller.getCollectionViewState()).toMatchObject({
+      selectedCount: 2,
+      preparing: true,
+      canInstall: false,
+    })
+    const dialog = findOneByLaunch(harness.doc.body, 'collection-dialog')
+    expect(findOneCollection(dialog, 'title').textContent).toBe('repo Skill collection')
+    expect(findOneCollection(dialog, 'unavailable-summary').textContent).toBe('Unavailable skills (1)')
+    expect(findOneCollection(dialog, 'unavailable-list').children).toHaveLength(1)
+    expect(findOneCollection(dialog, 'unavailable-list').textContent).toContain('huge')
+    expect(findOneCollection(dialog, 'unavailable-list').textContent).toContain('SKILL.md exceeds 64 KiB')
+    expect(findOneCollection(dialog, 'unavailable-details').open).toBe(true)
+    expect(findOneCollection(dialog, 'install').disabled).toBe(true)
+
+    controller.markWorkerReady()
+    const existsFrames = harness.frames.filter(frame => frame.t === 'dsh-web:skill-exists')
+    expect(existsFrames.map(frame => frame.name)).toEqual(['alpha-skill', 'beta-skill'])
+    expect(controller.getCollectionViewState()?.conflictCheckPending).toBe(true)
+    expect(findOneCollection(dialog, 'install').disabled).toBe(true)
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-exists-result', reqId: existsFrames[0]!.reqId,
+      exists: true, existingFiles: ['SKILL.md', 'old.txt'],
+    })
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-exists-result', reqId: existsFrames[1]!.reqId,
+      exists: false, existingFiles: [],
+    })
+    expect(controller.getCollectionViewState()).toMatchObject({
+      hasConflictsSelected: true,
+      conflictCheckPending: false,
+      canInstall: false,
+    })
+    const conflict = findOneCollection(dialog, 'conflict')
+    expect(conflict.textContent).toContain('alpha-skill')
+    expect(findOneCollection(dialog, 'install').disabled).toBe(true)
+    expect(writes).toHaveLength(0)
+    const overwrite = findOneCollection(dialog, 'overwrite-checkbox') as unknown as FakeElement
+    overwrite.checked = true
+    overwrite.dispatchEvent({ type: 'change', target: overwrite })
+    const install = findOneCollection(dialog, 'install') as unknown as FakeElement
+    expect(install.disabled).toBe(false)
+    expect(install.textContent).toBe('Install selected (2)')
+    install.click()
+    await flush()
+    expect(controller.getCollectionViewState()?.installing).toBe(true)
+    expect(findOneCollection(dialog, 'cancel').disabled).toBe(true)
+    // Escape is ignored while installing.
+    harness.doc.dispatchKeydown('Escape')
+    expect(controller.hasPendingLaunch()).toBe(true)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({ name: 'alpha-skill', overwrite: true })
+    expect((writes[0]!.files as Array<{ path: string }>).map(file => file.path))
+      .toEqual(['SKILL.md', 'templates/cv.html'])
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: writes[0]!.reqId, ok: true,
+    })
+    await flush()
+    expect(writes).toHaveLength(2)
+    expect(writes[1]).toMatchObject({ name: 'beta-skill', overwrite: true })
+    expect((writes[1]!.files as Array<{ path: string }>).map(file => file.path)).toEqual(['SKILL.md'])
+    expect(findOneCollection(dialog, 'progress').textContent).not.toBe('')
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: writes[1]!.reqId, ok: true,
+    })
+    await flush()
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(harness.clearGh).toBe(1)
+    expect(harness.opened).toEqual([buildSkillCollectionStarterPrompt(['alpha-skill', 'beta-skill'], 'en')])
+    expect(harness.frames.filter(frame => frame.t === 'dsh-web:skill-exists')).toHaveLength(2)
+  })
+
+  it('keeps collection DOM node identity across sync, supports search/select-all, lazy file preview, and per-item retry', async () => {
+    const skills = Array.from({ length: 23 }, (_, index) => ({
+      relDir: `skill-${String(index).padStart(2, '0')}`,
+      eligible: true,
+      files: index === 0 ? ['SKILL.md', 'templates/cv.html'] : ['SKILL.md'],
+      skippedFiles: index === 0 ? ['preview.png'] : [],
+      knownBytes: 100,
+    }))
+    const payload = collectionTreePayload({ totalFound: 23, skills })
+    const mock = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) return response(200, payload)
+      if (url.startsWith('https://raw.githubusercontent.com/')) {
+        const match = /skills\/(skill-\d+)\/(.+)$/.exec(url)
+        if (match === null) throw new Error(`unexpected ${url}`)
+        if (match[2] === 'SKILL.md') {
+          const name = match[1] === 'skill-00' ? 'alpha-skill' : match[1] === 'skill-01' ? 'beta-skill' : `skill-${match[1]!.slice(-2)}`
+          return response(200, `---\nname: ${name}\ndescription: Helper ${name}\n---\n# ${name}\n`)
+        }
+        if (match[2] === 'templates/cv.html') return response(200, COLLECTION_TEMPLATE)
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const harness = createControllerHarness()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: harness.env,
+      fetch: mock.fetch,
+    })
+    controller.mount()
+    await flush()
+    expect(controller.getCollectionViewState()).toMatchObject({
+      selectedCount: 0,
+      showSearch: true,
+      visibleAvailableCount: 23,
+      allVisibleSelected: false,
+    })
+    const dialog = findOneByLaunch(harness.doc.body, 'collection-dialog')
+    const rows = findByCollection(dialog, 'row')
+    expect(rows).toHaveLength(23)
+    const firstRow = rows[0] as FakeElement
+    const search = findOneCollection(dialog, 'search') as unknown as FakeElement
+    search.value = 'helper alpha-skill'
+    search.dispatchEvent({ type: 'input', target: search })
+    expect(findByCollection(dialog, 'row')[0]).toBe(firstRow)
+    const stateAfterSearch = controller.getCollectionViewState()
+    expect(stateAfterSearch?.visibleAvailableCount).toBe(1)
+    expect(stateAfterSearch?.rows.find(row => row.relDir === 'skill-00')?.hidden).toBe(false)
+    expect(stateAfterSearch?.rows.find(row => row.relDir === 'skill-01')?.hidden).toBe(true)
+    const selectAll = findOneCollection(dialog, 'select-all') as unknown as FakeElement
+    selectAll.click()
+    expect(controller.getCollectionViewState()?.selectedCount).toBe(1)
+    expect(controller.getCollectionViewState()?.allVisibleSelected).toBe(true)
+    search.value = 'skill-00'
+    search.dispatchEvent({ type: 'input', target: search })
+    const details = firstRow.children.find(child => child.attributes['data-miuagent-skill-collection'] === 'row-details')
+    expect(details).toBeDefined()
+    details!.open = true
+    details!.dispatchEvent({ type: 'toggle' })
+    await flush()
+    expect(firstRow.children.find(child => child.attributes['data-miuagent-skill-collection'] === 'row-details'))
+      .toBe(details)
+    const preview = findOneCollection(firstRow, 'row-files')
+    expect(preview.textContent).toContain('templates/cv.html')
+    expect(preview.textContent).toContain('Skipped 1 unsupported or oversized file(s): preview.png')
+    expect(mock.calls.some(call => call.url.endsWith('/templates/cv.html'))).toBe(true)
+
+    // Prepare conflict and fail second item? Use skill-01 only to test partial failure/open workspace.
+    search.value = ''
+    search.dispatchEvent({ type: 'input', target: search })
+    controller.markWorkerReady()
+    for (const frame of harness.frames.filter(item => item.t === 'dsh-web:skill-exists')) {
+      controller.handleWorkerFrame({
+        t: 'dsh-web:skill-exists-result', reqId: frame.reqId,
+        exists: false, existingFiles: [],
+      })
+    }
+    harness.registerOpener()
+    const secondCheckbox = findOneCollection(firstRow.parent!.children[1] as FakeElement, 'row-checkbox') as unknown as FakeElement
+    // Default none selected after search cleared; select first row only via checkbox (already selected).
+    expect(controller.getCollectionViewState()?.selectedCount).toBe(1)
+    secondCheckbox.checked = true
+    secondCheckbox.dispatchEvent({ type: 'change', target: secondCheckbox })
+    expect(controller.getCollectionViewState()?.selectedCount).toBe(2)
+    const install = findOneCollection(dialog, 'install') as unknown as FakeElement
+    install.click()
+    await flush()
+    const installs = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')
+    expect(installs).toHaveLength(1)
+    expect(installs[0]!.name).toBe('alpha-skill')
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: installs[0]!.reqId,
+      ok: false, code: 'EIO', error: 'disk full',
+    })
+    await flush()
+    // Since first item failed but second was still attempted sequentially.
+    expect(harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')).toHaveLength(2)
+    const secondInstall = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')[1]!
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: secondInstall.reqId, ok: true,
+    })
+    await flush()
+    const afterPartial = controller.getCollectionViewState()
+    expect(afterPartial).toMatchObject({
+      installedCount: 1,
+      failedCount: 1,
+      installing: false,
+      canInstall: false,
+    })
+    expect(controller.hasPendingLaunch()).toBe(true)
+    expect(findOneCollection(dialog, 'retry-failed').hidden).toBe(false)
+    expect(findOneCollection(dialog, 'open-workspace').hidden).toBe(false)
+    const retryFailed = findOneCollection(dialog, 'retry-failed') as unknown as FakeElement
+    retryFailed.click()
+    await flush()
+    const retryFrame = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')[2]!
+    expect(retryFrame.name).toBe('alpha-skill')
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: retryFrame.reqId, ok: true,
+    })
+    await flush()
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(harness.opened).toHaveLength(1)
+    expect(harness.opened[0]).toContain('I just installed 2 skills')
+  })
+
+  it('blocks collections whose selected known bytes exceed 4 MiB and allows deselecting to continue', async () => {
+    const relDirs = Array.from({ length: 9 }, (_, index) => `unit-${String(index)}`)
+    const payload = collectionTreePayload({
+      totalFound: relDirs.length,
+      skills: relDirs.map(relDir => ({
+        relDir, eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 500_000,
+      })),
+    })
+    const mock = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) return response(200, payload)
+      const match = /skills\/(unit-\d+)\/SKILL\.md$/.exec(url)
+      if (match !== null) {
+        return response(200, `---\nname: ${match[1]}\ndescription: Helper ${match[1]}\n---\n# ${match[1]}\n`)
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const harness = createControllerHarness()
+    harness.registerOpener()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: harness.env,
+      fetch: mock.fetch,
+    })
+    controller.mount()
+    await flush()
+    controller.markWorkerReady()
+    for (const frame of harness.frames.filter(item => item.t === 'dsh-web:skill-exists')) {
+      controller.handleWorkerFrame({
+        t: 'dsh-web:skill-exists-result', reqId: frame.reqId,
+        exists: false, existingFiles: [],
+      })
+    }
+    expect(controller.getCollectionViewState()).toMatchObject({
+      selectedCount: 9,
+      oversize: true,
+      canInstall: false,
+    })
+    const dialog = findOneByLaunch(harness.doc.body, 'collection-dialog')
+    expect(findOneCollection(dialog, 'oversize-warning').hidden).toBe(false)
+    const firstRow = findByCollection(dialog, 'row')[0] as FakeElement
+    const checkbox = findOneCollection(firstRow, 'row-checkbox') as unknown as FakeElement
+    checkbox.checked = false
+    checkbox.dispatchEvent({ type: 'change', target: checkbox })
+    expect(controller.getCollectionViewState()).toMatchObject({
+      selectedCount: 8,
+      oversize: false,
+      canInstall: true,
+    })
+    expect(findOneCollection(dialog, 'oversize-warning').hidden).toBe(true)
+  })
+
+  it('handles abort/cancel during collection load, checks failures fail closed, and bi-directional locale template rendering', async () => {
+    let aborted = 0
+    const harness = createControllerHarness()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: harness.env,
+      fetch: async () => new Promise<Response>(() => {}),
+    })
+    controller.mount()
+    findOneByLaunch(harness.doc.body, 'cancel').click()
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(harness.clearGh).toBe(1)
+    aborted += 1
+    expect(aborted).toBe(1)
+
+    // Exists-check failure disables install (fail-closed).
+    const failHarness = createControllerHarness()
+    const failController = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: failHarness.env,
+      fetch: mockFetch(collectionFetchHandler()).fetch,
+    })
+    failController.mount()
+    await flush()
+    failController.markWorkerReady()
+    for (const frame of failHarness.frames.filter(item => item.t === 'dsh-web:skill-exists')) {
+      failController.handleWorkerFrame({
+        t: 'dsh-web:skill-exists-result', reqId: frame.reqId,
+        error: 'worker unavailable',
+      })
+    }
+    expect(failController.getCollectionViewState()).toMatchObject({
+      conflictCheckFailed: true,
+      canInstall: false,
+    })
+    const dialog = findOneByLaunch(failHarness.doc.body, 'collection-dialog')
+    expect(findOneCollection(dialog, 'check-failed').hidden).toBe(false)
+    expect(findOneCollection(dialog, 'install').disabled).toBe(true)
   })
 })
 

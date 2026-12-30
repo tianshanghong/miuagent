@@ -7,7 +7,7 @@ import { gunzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { chromium, expect, test, type BrowserContext, type Page, type Route } from '@playwright/test'
 import { PDFJS_INTEGRITY, PYODIDE_FONT_FILES, PYODIDE_INTEGRITY, PYODIDE_WHEELS_INTEGRITY, VFS_INTEGRITY, WASM_INTEGRITY } from '../../src/generated/vfs-integrity.ts'
-import { buildMcpStarterPrompt, buildSkillStarterPrompt } from '../../src/shared/mcp-launch.ts'
+import { buildMcpStarterPrompt, buildSkillCollectionStarterPrompt, buildSkillStarterPrompt } from '../../src/shared/mcp-launch.ts'
 
 const BASE_URL = process.env.E2E_PORT === undefined
   ? 'http://127.0.0.1:8791'
@@ -3837,5 +3837,222 @@ test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses ex
     await coexistContext.close()
     await demoServer.close()
     await oauthPair.close()
+  }
+})
+
+
+test('24. GitHub Skill collection discovery reviews eligible skills, lazily expands previews, overwrites conflicts sequentially, persists to OPFS, and opens a collection starter prompt', async ({ browser }) => {
+  test.setTimeout(480_000)
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  const errors: string[] = []
+  const externalRequests: string[] = []
+  const apiGithubRequests: string[] = []
+  const treeCalls: string[] = []
+  const rawCalls: string[] = []
+  const anthropicRequests: string[] = []
+  const unexpectedSkillRequests: string[] = []
+  let collectionPhase = false
+
+  const corsHeaders = {
+    'access-control-allow-origin': '*',
+    'content-type': 'application/json; charset=utf-8',
+  }
+  const textHeaders = {
+    'access-control-allow-origin': '*',
+    'content-type': 'text/plain; charset=utf-8',
+  }
+  const jsonFulfill = (route: Route, status: number, body: unknown) =>
+    route.fulfill({ status, headers: corsHeaders, body: JSON.stringify(body) })
+
+  const invoiceV1 = '---\nname: invoice-demo\ndescription: Existing invoice helper\n---\n# Invoice v1\n\nINVOICE_V1_MARKER\n'
+  const invoiceV2 = '---\nname: invoice-demo\ndescription: Updated batch invoice helper\n---\n# Invoice v2\n\nINVOICE_V2_MARKER\n'
+  const staleFile = 'STALE_FILE_FROM_V1\n'
+  const helperV2 = 'print("invoice-v2-helper")\n'
+  const coverMd = '---\nname: cover-letter\ndescription: Build a concise cover letter\n---\n# Cover Letter\n\nCOVER_LETTER_MARKER\n'
+  const cvMd = '---\nname: cv-builder\ndescription: Assemble a CV with an HTML template\n---\n# CV Builder\n\nCV_BUILDER_MARKER\n'
+  const cvTemplate = '<article><h1>CV TEMPLATE MARKER</h1></article>\n'
+
+  page.on('pageerror', error => { errors.push(error.message) })
+  context.on('request', request => {
+    const url = request.url()
+    if (url.includes('/anthropic/')) anthropicRequests.push(url)
+    if (url.includes('/_skill/') && !url.includes('/_skill/tree')) unexpectedSkillRequests.push(url)
+    if (url.includes('api.github.com')) apiGithubRequests.push(url)
+    if (/^https?:/u.test(url)) {
+      const origin = new URL(url).origin
+      if (origin !== BASE_URL && origin !== 'https://raw.githubusercontent.com') externalRequests.push(url)
+    }
+  })
+
+  await context.route(/\/_skill\/tree(?:\?|$)/u, async (route) => {
+    const url = new URL(route.request().url())
+    treeCalls.push(url.href)
+    const owner = url.searchParams.get('owner') ?? ''
+    const repo = url.searchParams.get('repo') ?? ''
+    const treePath = url.searchParams.get('path') ?? ''
+    const treeRef = url.searchParams.get('ref') ?? 'main'
+    if (owner === 'demo' && repo === 'repo' && treePath === 'skills/invoice-demo') {
+      await jsonFulfill(route, 200, {
+        owner: 'demo', repo: 'repo', ref: treeRef, dirPath: treePath,
+        files: ['SKILL.md', 'stale.txt'], skippedFiles: [],
+      })
+      return
+    }
+    if (owner === 'demo' && repo === 'repo' && treePath === 'skills') {
+      await jsonFulfill(route, 200, {
+        kind: 'collection',
+        owner: 'demo', repo: 'repo', ref: treeRef, dirPath: treePath,
+        totalFound: 4,
+        truncated: false,
+        skills: [
+          {
+            relDir: 'cover-letter', eligible: true,
+            files: ['SKILL.md'], skippedFiles: [], knownBytes: coverMd.length,
+          },
+          {
+            relDir: 'cv-builder', eligible: true,
+            files: ['SKILL.md', 'templates/cv.html'], skippedFiles: [], knownBytes: cvMd.length + cvTemplate.length,
+          },
+          {
+            relDir: 'invoice-demo', eligible: true,
+            files: ['SKILL.md', 'helper.py'], skippedFiles: [], knownBytes: invoiceV2.length + helperV2.length,
+          },
+          {
+            relDir: 'huge-skill', eligible: false, reason: 'skill_md_too_large', fileCount: 0, knownBytes: 90_000,
+          },
+        ],
+      })
+      return
+    }
+    await jsonFulfill(route, 404, { error: { type: 'not_found_error', message: 'Not found', code: 'not_found' } })
+  })
+
+  await context.route('https://raw.githubusercontent.com/**', async (route) => {
+    const url = new URL(route.request().url())
+    rawCalls.push(url.href)
+    const path = url.pathname
+    if (path === '/demo/repo/main/skills/invoice-demo/SKILL.md') {
+      await route.fulfill({ status: 200, headers: textHeaders, body: collectionPhase ? invoiceV2 : invoiceV1 })
+      return
+    }
+    if (path === '/demo/repo/main/skills/invoice-demo/stale.txt' && !collectionPhase) {
+      await route.fulfill({ status: 200, headers: textHeaders, body: staleFile })
+      return
+    }
+    if (path === '/demo/repo/main/skills/invoice-demo/helper.py' && collectionPhase) {
+      await route.fulfill({ status: 200, headers: textHeaders, body: helperV2 })
+      return
+    }
+    if (path === '/demo/repo/main/skills/cover-letter/SKILL.md') {
+      await route.fulfill({ status: 200, headers: textHeaders, body: coverMd })
+      return
+    }
+    if (path === '/demo/repo/main/skills/cv-builder/SKILL.md') {
+      await route.fulfill({ status: 200, headers: textHeaders, body: cvMd })
+      return
+    }
+    if (path === '/demo/repo/main/skills/cv-builder/templates/cv.html') {
+      await route.fulfill({ status: 200, headers: textHeaders, body: cvTemplate })
+      return
+    }
+    await route.fulfill({ status: 404, headers: textHeaders, body: 'not found' })
+  })
+
+  const readSkillsOpfs = async (): Promise<Array<{ path: string; text: string }>> => {
+    const files = await readOpfs(page)
+    return files
+      .filter(file => file.path.startsWith('home/skills/'))
+      .map(file => ({ path: file.path.slice('home/skills/'.length), text: file.text }))
+  }
+
+  try {
+    // 1. Preinstall invoice-demo through the unchanged single-skill path.
+    await page.goto(`${APP_URL}?gh=demo/repo/main/skills/invoice-demo`, { waitUntil: 'commit' })
+    const singleDialog = page.locator('[data-miuagent-skill-launch="dialog"]')
+    await expect(singleDialog).toBeVisible({ timeout: 15_000 })
+    const singleInstall = singleDialog.locator('[data-miuagent-skill-launch="install"]')
+    await expect(singleInstall).toBeEnabled({ timeout: 60_000 })
+    await singleInstall.click()
+    await expect(singleDialog).toHaveCount(0, { timeout: 30_000 })
+    expect(new URL(page.url()).searchParams.has('gh')).toBe(false)
+    await expect(page.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
+    await expect.poll(async () => (await readSkillsOpfs()).map(file => file.path).sort(), { timeout: 30_000 })
+      .toEqual(['invoice-demo/SKILL.md', 'invoice-demo/stale.txt'])
+    collectionPhase = true
+    const rawCallsBeforeCollection = rawCalls.length
+    const treeCallsBeforeCollection = treeCalls.length
+
+    // 2. Open the collection link; review card appears with eligible rows and an unavailable section.
+    await page.goto('about:blank')
+    await page.goto(`${APP_URL}?gh=demo/repo/main/skills`, { waitUntil: 'commit' })
+    const dialog = page.locator('[data-miuagent-skill-launch="collection-dialog"]')
+    await expect(dialog).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
+    await expect(dialog.locator('[data-miuagent-skill-collection="title"]')).toHaveText('repo Skill collection')
+    await expect(dialog.locator('[data-miuagent-skill-collection="source-url"]'))
+      .toHaveText('https://github.com/demo/repo/tree/main/skills')
+    await expect(dialog.locator('[data-miuagent-skill-collection="row"]')).toHaveCount(4)
+    const unavailable = dialog.locator('[data-miuagent-skill-collection="unavailable-list"]')
+    await expect(unavailable).toContainText('huge-skill')
+    await expect(unavailable).toContainText('SKILL.md exceeds 64 KiB')
+    await expect(unavailable).not.toContainText('CV Builder')
+    const collectionRawCalls = rawCalls.slice(rawCallsBeforeCollection)
+    expect(collectionRawCalls.some(url => url.includes('templates/cv.html'))).toBe(false)
+    expect(collectionRawCalls.some(url => url.includes('helper.py'))).toBe(false)
+    expect(collectionRawCalls.some(url => url.includes('huge-skill'))).toBe(false)
+    expect(collectionRawCalls.filter(url => url.endsWith('/SKILL.md'))).toHaveLength(3)
+
+    // 3. Lazy file preview fetches companion files only after expanding a row.
+    const cvRow = dialog.locator('[data-miuagent-skill-collection="row"][data-rel-dir="cv-builder"]')
+    await expect(cvRow.locator('[data-miuagent-skill-collection="row-name"]')).toHaveText('cv-builder')
+    await cvRow.locator('summary').click()
+    await expect(cvRow.locator('[data-miuagent-skill-collection="row-files"]')).toContainText('CV TEMPLATE MARKER')
+    expect(rawCalls.slice(rawCallsBeforeCollection).some(url => url.endsWith('/skills/cv-builder/templates/cv.html'))).toBe(true)
+    await expect(cvRow.locator('[data-miuagent-skill-collection="row-details"]')).toHaveAttribute('open', '')
+
+    // 4. Preinstalled invoice-demo blocks install until overwrite is explicitly acknowledged.
+    const install = dialog.locator('[data-miuagent-skill-collection="install"]')
+    await expect(dialog.locator('[data-miuagent-skill-collection="conflict-message"]'))
+      .toContainText('invoice-demo', { timeout: 60_000 })
+    await expect(install).toBeDisabled()
+    const invoiceRow = dialog.locator('[data-miuagent-skill-collection="row"][data-rel-dir="invoice-demo"]')
+    await expect(invoiceRow.locator('[data-miuagent-skill-collection="row-conflict-tag"]')).toBeVisible()
+    await dialog.locator('[data-miuagent-skill-collection="overwrite-checkbox"]').check()
+    await expect(install).toBeEnabled()
+    const rawBeforeInstall = rawCalls.length
+    await install.click()
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 })
+    expect(new URL(page.url()).searchParams.has('gh')).toBe(false)
+    expect(rawCalls.slice(rawBeforeInstall).some(url => url.includes('huge-skill'))).toBe(false)
+
+    // 5. Starter prompt is local, prefilled, and not auto-sent.
+    const composer = page.locator('[data-composer-input="true"]')
+    await expect(composer).toBeVisible({ timeout: 60_000 })
+    const expectedPrompt = buildSkillCollectionStarterPrompt(['cover-letter', 'cv-builder', 'invoice-demo'], 'en')
+    await expect.poll(async () => (await composer.innerText()).trim(), { timeout: 30_000 }).toBe(expectedPrompt)
+    await page.waitForTimeout(500)
+    expect(anthropicRequests).toEqual([])
+    await expect(page.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
+
+    // 6. Installed files persist in OPFS, stale files removed on overwrite, and no unavailable skill exists.
+    const installedFiles = await readSkillsOpfs()
+    const byPath = new Map(installedFiles.map(file => [file.path, file.text]))
+    expect(byPath.get('cover-letter/SKILL.md')).toContain('COVER_LETTER_MARKER')
+    expect(byPath.get('cv-builder/SKILL.md')).toContain('CV_BUILDER_MARKER')
+    expect(byPath.get('cv-builder/templates/cv.html')).toContain('CV TEMPLATE MARKER')
+    expect(byPath.get('invoice-demo/SKILL.md')).toContain('INVOICE_V2_MARKER')
+    expect(byPath.get('invoice-demo/helper.py')).toContain('invoice-v2-helper')
+    expect(byPath.has('invoice-demo/stale.txt')).toBe(false)
+    expect(installedFiles.some(file => file.path.startsWith('huge-skill/'))).toBe(false)
+
+    expect(treeCalls.slice(treeCallsBeforeCollection).some(url => url.includes('/_skill/tree?owner=demo&repo=repo&ref=main&path=skills')))
+      .toBe(true)
+    expect(unexpectedSkillRequests).toEqual([])
+    expect(apiGithubRequests).toEqual([])
+    expect(externalRequests).toEqual([])
+    expect(errors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await context.close()
   }
 })

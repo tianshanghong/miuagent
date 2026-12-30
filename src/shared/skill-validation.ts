@@ -4,13 +4,19 @@
  * independently as defence in depth.
  */
 
-export const SKILL_MAX_FILES = 20
+export const SKILL_MAX_FILES = 60
 export const SKILL_MD_MAX_BYTES = 65_536
 export const SKILL_MAX_TOTAL_BYTES = 524_288
 export const SKILL_MAX_DEPTH = 3
 export const SKILL_MAX_SUBREQUESTS = 20
 export const SKILL_MAX_TREE_SUBREQUESTS = 10
 export const SKILL_TREE_PATH = '/_skill/tree'
+export const SKILL_COLLECTION_MAX_SKILLS = 100
+export const SKILL_COLLECTION_MAX_TOTAL_BYTES = 4 * 1024 * 1024
+export const SKILL_COLLECTION_MAX_TREE_BYTES = 4 * 1024 * 1024
+export const SKILL_COLLECTION_MAX_ROOT_DEPTH = 3
+export const SKILL_COLLECTION_DEFAULT_SELECT_MAX = 20
+export const SKILL_RAW_FETCH_CONCURRENCY = 6
 
 export const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/u
 export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
@@ -210,4 +216,154 @@ export function validateSkillInstallPayload(
     return { ok: false, code: 'too_large', message: `Skill exceeds ${String(SKILL_MAX_TOTAL_BYTES)} bytes` }
   }
   return { ok: true, totalBytes }
+}
+
+
+export interface GitTreeEntryInput {
+  readonly path?: unknown
+  readonly type?: unknown
+  readonly mode?: unknown
+  readonly size?: unknown
+}
+
+export type SkillCollectionIneligibleReason =
+  | 'skill_md_too_large'
+  | 'too_many_files'
+  | 'too_large'
+
+export type SkillCollectionTreeEntry =
+  | {
+    readonly relDir: string
+    readonly eligible: true
+    readonly files: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly knownBytes: number
+  }
+  | {
+    readonly relDir: string
+    readonly eligible: false
+    readonly reason: SkillCollectionIneligibleReason
+    readonly fileCount: number
+    readonly knownBytes: number
+  }
+
+export interface ExtractedSkillCollection {
+  readonly skills: readonly SkillCollectionTreeEntry[]
+  readonly totalFound: number
+  readonly truncated: boolean
+}
+
+function validCollectionTreePath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0) return false
+  if (value.includes('\\') || value.includes('\0')) return false
+  if (/[\u0000-\u001f\u007f]/u.test(value)) return false
+  if (value.startsWith('/') || value.endsWith('/') || value.includes('//')) return false
+  for (const segment of value.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false
+    if (segment.startsWith('.')) return false
+    if (SKILL_IGNORED_DIRS.has(segment)) return false
+  }
+  return true
+}
+
+function knownTreeSize(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function compareLex(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/**
+ * Extract independently-validatable skill directories from a GitHub git/trees
+ * snapshot (pure, fail-closed, no directory-name heuristics).
+ */
+export function extractCollectionFromGitTree(
+  entries: readonly GitTreeEntryInput[],
+): ExtractedSkillCollection {
+  const blobs: Array<{ readonly path: string; readonly size: number | undefined }> = []
+  const seenPaths = new Set<string>()
+  for (const raw of entries) {
+    if (raw === null || typeof raw !== 'object') continue
+    if (raw.type !== 'blob') continue
+    if (raw.mode !== undefined && raw.mode !== '100644' && raw.mode !== '100755') continue
+    if (!validCollectionTreePath(raw.path)) continue
+    if (seenPaths.has(raw.path)) continue
+    seenPaths.add(raw.path)
+    blobs.push({ path: raw.path, size: knownTreeSize(raw.size) })
+  }
+
+  const candidateSet = new Set<string>()
+  for (const blob of blobs) {
+    if (!blob.path.endsWith('/SKILL.md')) continue
+    const relDir = blob.path.slice(0, -'/SKILL.md'.length)
+    const segments = relDir.split('/')
+    if (segments.length < 1 || segments.length > SKILL_COLLECTION_MAX_ROOT_DEPTH) continue
+    candidateSet.add(relDir)
+  }
+  const orderedShallow = [...candidateSet].sort((a, b) =>
+    a.split('/').length - b.split('/').length || compareLex(a, b))
+  const acceptedRoots: string[] = []
+  for (const candidate of orderedShallow) {
+    if (acceptedRoots.some(root => candidate === root || candidate.startsWith(`${root}/`))) continue
+    acceptedRoots.push(candidate)
+  }
+  const totalFound = acceptedRoots.length
+  const truncated = totalFound > SKILL_COLLECTION_MAX_SKILLS
+  const kept = acceptedRoots.slice().sort(compareLex).slice(0, SKILL_COLLECTION_MAX_SKILLS)
+
+  const skills: SkillCollectionTreeEntry[] = kept.map(relDir => {
+    const prefix = `${relDir}/`
+    let skillMdTooLarge = false
+    let knownBytes = 0
+    const files: string[] = []
+    const skipped = new Set<string>()
+    const seenChildren = new Set<string>()
+    for (const blob of blobs) {
+      if (!blob.path.startsWith(prefix)) continue
+      const childRel = blob.path.slice(prefix.length)
+      if (validateSkillRelativePath(childRel) !== childRel) continue
+      if (seenChildren.has(childRel)) continue
+      seenChildren.add(childRel)
+      if (childRel === 'SKILL.md') {
+        if (blob.size !== undefined && blob.size > SKILL_MD_MAX_BYTES) {
+          skillMdTooLarge = true
+          continue
+        }
+        files.push(childRel)
+        if (blob.size !== undefined) knownBytes += blob.size
+        continue
+      }
+      const lower = childRel.toLowerCase()
+      let binary = false
+      for (const ext of SKILL_BINARY_EXTS) {
+        if (lower.endsWith(ext)) { binary = true; break }
+      }
+      if (binary || (blob.size !== undefined && blob.size > SKILL_MAX_TOTAL_BYTES)) {
+        skipped.add(childRel)
+        continue
+      }
+      files.push(childRel)
+      if (blob.size !== undefined) knownBytes += blob.size
+    }
+    let reason: SkillCollectionIneligibleReason | undefined
+    if (skillMdTooLarge) reason = 'skill_md_too_large'
+    else if (files.length > SKILL_MAX_FILES) reason = 'too_many_files'
+    else if (knownBytes > SKILL_MAX_TOTAL_BYTES) reason = 'too_large'
+    if (reason !== undefined) {
+      return { relDir, eligible: false, reason, fileCount: files.length, knownBytes }
+    }
+    files.sort(compareLex)
+    const skillIndex = files.indexOf('SKILL.md')
+    if (skillIndex > 0) files.unshift(files.splice(skillIndex, 1)[0] as string)
+    return {
+      relDir,
+      eligible: true,
+      files,
+      skippedFiles: [...skipped].sort(compareLex),
+      knownBytes,
+    }
+  })
+
+  return { skills, totalFound, truncated }
 }

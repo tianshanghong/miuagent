@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **15 个 Vitest 测试文件 / 332 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **23 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、浏览器原生 OAuth 2.1 + PKCE MCP 授权与刷新、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
+`npm test` 运行 **15 个 Vitest 测试文件 / 343 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **24 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 的单 Skill 与 GitHub Skill 合集流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、合集审查与顺序批量安装、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、浏览器原生 OAuth 2.1 + PKCE MCP 授权与刷新、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线包加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复与伴生扩展桥接，并驱动 Browser Skill Runner 的离线 Mock 流程与浏览器零 `api.github.com` 请求。
 
@@ -186,7 +186,7 @@ npx tsc --noEmit
 
 ### 从 GitHub 运行第三方 `SKILL.md` 安全吗？
 
-miuAgent 只拉取纯文本文件，并校验路径、文件数量、大小、UTF-8 文本与 frontmatter，在写入 `/dsh/home/skills/<name>/` 前展示完整安全审查卡。Skill 属于说明性指令而非原生代码，其建议的 Python 或 Shell 命令同样运行在浏览器沙盒中；安装前仍建议先审查技能源码。
+miuAgent 只拉取纯文本文件，并校验路径、文件数量、大小、UTF-8 文本与 frontmatter，在写入 `/dsh/home/skills/<name>/` 前展示完整安全审查卡。`?gh=` 链接指向文件夹时，也可以审查并勾选合集内的多个 Skill 后逐个安装。Skill 属于说明性指令而非原生代码，其建议的 Python 或 Shell 命令同样运行在浏览器沙盒中；安装前仍建议先审查技能源码。
 
 ### miuAgent 与 DeepSeek 官方是什么关系？
 

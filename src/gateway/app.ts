@@ -15,6 +15,7 @@ import { verifyPow } from '../shared/pow.ts'
 import {
   GITHUB_REF_PATTERN,
   SKILL_BINARY_EXTS,
+  SKILL_COLLECTION_MAX_TREE_BYTES,
   SKILL_IGNORED_DIRS,
   SKILL_MAX_DEPTH,
   SKILL_MAX_FILES,
@@ -23,8 +24,11 @@ import {
   SKILL_MAX_TREE_SUBREQUESTS,
   SKILL_TREE_PATH,
   encodeGitHubRepoPath,
+  extractCollectionFromGitTree,
   validateGitHubTreeQuery,
   validateSkillRelativePath,
+  type GitTreeEntryInput,
+  type SkillCollectionTreeEntry,
 } from '../shared/skill-validation.ts'
 import { extractClientIp, maskIpPrefix } from './client-ip.ts'
 import { MemoryQuotaStore, type QuotaStore } from './quota-store.ts'
@@ -41,6 +45,17 @@ export interface SkillTreePayload {
   readonly skippedFiles: readonly string[]
 }
 
+export interface SkillCollectionTreePayload {
+  readonly kind: 'collection'
+  readonly owner: string
+  readonly repo: string
+  readonly ref: string
+  readonly dirPath: string
+  readonly skills: readonly SkillCollectionTreeEntry[]
+  readonly totalFound: number
+  readonly truncated: boolean
+}
+
 export interface SkillTreeCache {
   match(key: string): Promise<Response | undefined>
   put(key: string, response: Response): Promise<void>
@@ -49,7 +64,7 @@ export interface SkillTreeCache {
 interface SkillTreeCacheEnvelope {
   readonly freshUntil: number
   readonly rootEtag?: string
-  readonly payload: SkillTreePayload
+  readonly payload: SkillTreePayload | SkillCollectionTreePayload
 }
 
 export interface GatewayConfig {
@@ -209,9 +224,9 @@ function errorResponse(status: number, type: string, message: string, headers: R
 class BodyTooLargeError extends Error {}
 
 /** Read a request body while counting bytes: abort and 413 as soon as the cap is crossed. */
-async function readBodyLimited(request: Request, limit: number): Promise<Uint8Array> {
-  if (request.body === null) return new Uint8Array(0)
-  const reader = request.body.getReader()
+async function readBodyLimited(source: Pick<Request, 'body'>, limit: number): Promise<Uint8Array> {
+  if (source.body === null) return new Uint8Array(0)
+  const reader = source.body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
   try {
@@ -955,11 +970,44 @@ function skillTreeCacheKey(
   params.set('repo', repo)
   if (ref !== undefined) params.set('ref', ref)
   if (dirPath !== '') params.set('path', dirPath)
-  return `${origin}/__cache/skill-tree/v2?${params.toString()}`
+  return `${origin}/__cache/skill-tree/v3?${params.toString()}`
 }
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function parseCollectionCacheSkill(raw: unknown): SkillCollectionTreeEntry | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const entry = raw as Record<string, unknown>
+  if (typeof entry.relDir !== 'string' || validateSkillRelativePath(entry.relDir) !== entry.relDir) return undefined
+  if (entry.eligible === true) {
+    if (!isStringArray(entry.files) || !isStringArray(entry.skippedFiles)) return undefined
+    if (!isNonNegativeFiniteNumber(entry.knownBytes)) return undefined
+    if (entry.files.some(path => validateSkillRelativePath(path) !== path)) return undefined
+    return {
+      relDir: entry.relDir,
+      eligible: true,
+      files: entry.files,
+      skippedFiles: entry.skippedFiles,
+      knownBytes: entry.knownBytes,
+    }
+  }
+  if (entry.eligible !== false) return undefined
+  const reason = entry.reason
+  if (reason !== 'skill_md_too_large' && reason !== 'too_many_files' && reason !== 'too_large') return undefined
+  if (!isNonNegativeFiniteNumber(entry.fileCount) || !isNonNegativeFiniteNumber(entry.knownBytes)) return undefined
+  return {
+    relDir: entry.relDir,
+    eligible: false,
+    reason,
+    fileCount: entry.fileCount,
+    knownBytes: entry.knownBytes,
+  }
 }
 
 function parseSkillTreeCacheEnvelope(raw: unknown): SkillTreeCacheEnvelope | undefined {
@@ -973,10 +1021,38 @@ function parseSkillTreeCacheEnvelope(raw: unknown): SkillTreeCacheEnvelope | und
   if (typeof p.owner !== 'string' || typeof p.repo !== 'string' || typeof p.ref !== 'string' || typeof p.dirPath !== 'string') {
     return undefined
   }
-  if (!isStringArray(p.files) || !isStringArray(p.skippedFiles)) return undefined
-  return {
+  const base = {
     freshUntil: envelope.freshUntil,
     ...(envelope.rootEtag === undefined ? {} : { rootEtag: envelope.rootEtag }),
+  }
+  if (p.kind === 'collection') {
+    if (!Array.isArray(p.skills) || !isNonNegativeFiniteNumber(p.totalFound) || typeof p.truncated !== 'boolean') {
+      return undefined
+    }
+    const skills: SkillCollectionTreeEntry[] = []
+    for (const rawSkill of p.skills) {
+      const parsedSkill = parseCollectionCacheSkill(rawSkill)
+      if (parsedSkill === undefined) return undefined
+      skills.push(parsedSkill)
+    }
+    return {
+      ...base,
+      payload: {
+        kind: 'collection',
+        owner: p.owner,
+        repo: p.repo,
+        ref: p.ref,
+        dirPath: p.dirPath,
+        skills,
+        totalFound: p.totalFound,
+        truncated: p.truncated,
+      },
+    }
+  }
+  if (p.kind !== undefined) return undefined
+  if (!isStringArray(p.files) || !isStringArray(p.skippedFiles)) return undefined
+  return {
+    ...base,
     payload: {
       owner: p.owner,
       repo: p.repo,
@@ -1481,62 +1557,20 @@ export function createGatewayApp(config: GatewayConfig): Hono {
         break
       }
     }
-    if (!hasRootSkill) {
-      return errorResponse(422, 'invalid_request_error', 'The skill root is missing SKILL.md', {}, 'invalid_skill')
-    }
-    if (typeof rootSkillSize === 'number' && Number.isFinite(rootSkillSize) && rootSkillSize > SKILL_MD_MAX_BYTES) {
-      return errorResponse(422, 'invalid_request_error', `SKILL.md exceeds ${String(SKILL_MD_MAX_BYTES)} bytes`, {}, 'limit_exceeded')
-    }
-
     const resolvedRef = ref ?? extractGitHubTreeRef(rootEntries) ?? 'HEAD'
     const rootEtag = rootResponse.headers.get('etag') ?? undefined
-    const skippedSet = new Set<string>()
-    const files: string[] = []
-    const budget = { knownBytes: 0 }
-    let rootDirs: string[]
-    try {
-      rootDirs = inspectGitHubTreeListing(rootEntries, '', files, skippedSet, budget)
-    } catch (error) {
-      if (error instanceof SkillTreeLimitExceededError) {
-        return errorResponse(422, 'invalid_request_error', error.message, {}, 'limit_exceeded')
+
+    if (hasRootSkill) {
+      if (typeof rootSkillSize === 'number' && Number.isFinite(rootSkillSize) && rootSkillSize > SKILL_MD_MAX_BYTES) {
+        return errorResponse(422, 'invalid_request_error', `SKILL.md exceeds ${String(SKILL_MD_MAX_BYTES)} bytes`, {}, 'limit_exceeded')
       }
-      return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
-    }
-    if (files.length > SKILL_MAX_FILES) {
-      return errorResponse(422, 'invalid_request_error', 'Skill exceeds the file limit', {}, 'limit_exceeded')
-    }
-    if (budget.knownBytes > SKILL_MAX_TOTAL_BYTES) {
-      return errorResponse(422, 'invalid_request_error', 'Skill exceeds the total byte limit', {}, 'limit_exceeded')
-    }
-    const queue = [...rootDirs]
-    let cursor = 0
-    while (cursor < queue.length) {
-      const relDir = queue[cursor] as string
-      cursor += 1
-      const repoDir = dirPath === '' ? relDir : `${dirPath}/${relDir}`
-      let listingResponse: Response
+
+      const skippedSet = new Set<string>()
+      const files: string[] = []
+      const budget = { knownBytes: 0 }
+      let rootDirs: string[]
       try {
-        listingResponse = (await fetchDirectory(repoDir, resolvedRef, undefined)).response
-      } catch (error) {
-        if (error instanceof SkillTreeLimitExceededError) {
-          return errorResponse(422, 'invalid_request_error', 'Skill tree exceeds the request limit', {}, 'limit_exceeded')
-        }
-        return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
-      }
-      const mapped = mapUpstreamStatus(listingResponse)
-      if (mapped !== undefined) return mapped
-      let listing: unknown
-      try {
-        listing = await listingResponse.json() as unknown
-      } catch {
-        return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not valid JSON', {}, 'invalid_skill')
-      }
-      if (!Array.isArray(listing)) {
-        return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not a directory listing', {}, 'invalid_skill')
-      }
-      let childDirs: string[]
-      try {
-        childDirs = inspectGitHubTreeListing(listing, relDir, files, skippedSet, budget)
+        rootDirs = inspectGitHubTreeListing(rootEntries, '', files, skippedSet, budget)
       } catch (error) {
         if (error instanceof SkillTreeLimitExceededError) {
           return errorResponse(422, 'invalid_request_error', error.message, {}, 'limit_exceeded')
@@ -1549,33 +1583,186 @@ export function createGatewayApp(config: GatewayConfig): Hono {
       if (budget.knownBytes > SKILL_MAX_TOTAL_BYTES) {
         return errorResponse(422, 'invalid_request_error', 'Skill exceeds the total byte limit', {}, 'limit_exceeded')
       }
-      queue.push(...childDirs)
+      const queue = [...rootDirs]
+      let cursor = 0
+      while (cursor < queue.length) {
+        const relDir = queue[cursor] as string
+        cursor += 1
+        const repoDir = dirPath === '' ? relDir : `${dirPath}/${relDir}`
+        let listingResponse: Response
+        try {
+          listingResponse = (await fetchDirectory(repoDir, resolvedRef, undefined)).response
+        } catch (error) {
+          if (error instanceof SkillTreeLimitExceededError) {
+            return errorResponse(422, 'invalid_request_error', 'Skill tree exceeds the request limit', {}, 'limit_exceeded')
+          }
+          return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+        }
+        const mapped = mapUpstreamStatus(listingResponse)
+        if (mapped !== undefined) return mapped
+        let listing: unknown
+        try {
+          listing = await listingResponse.json() as unknown
+        } catch {
+          return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not valid JSON', {}, 'invalid_skill')
+        }
+        if (!Array.isArray(listing)) {
+          return errorResponse(422, 'invalid_request_error', 'GitHub contents response is not a directory listing', {}, 'invalid_skill')
+        }
+        let childDirs: string[]
+        try {
+          childDirs = inspectGitHubTreeListing(listing, relDir, files, skippedSet, budget)
+        } catch (error) {
+          if (error instanceof SkillTreeLimitExceededError) {
+            return errorResponse(422, 'invalid_request_error', error.message, {}, 'limit_exceeded')
+          }
+          return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+        }
+        if (files.length > SKILL_MAX_FILES) {
+          return errorResponse(422, 'invalid_request_error', 'Skill exceeds the file limit', {}, 'limit_exceeded')
+        }
+        if (budget.knownBytes > SKILL_MAX_TOTAL_BYTES) {
+          return errorResponse(422, 'invalid_request_error', 'Skill exceeds the total byte limit', {}, 'limit_exceeded')
+        }
+        queue.push(...childDirs)
+      }
+      if (!files.includes('SKILL.md')) {
+        return errorResponse(422, 'invalid_request_error', 'The skill root is missing SKILL.md', {}, 'invalid_skill')
+      }
+      const skillIndex = files.indexOf('SKILL.md')
+      if (skillIndex > 0) {
+        const [skillMd] = files.splice(skillIndex, 1)
+        files.unshift(skillMd as string)
+      }
+      const payload: SkillTreePayload = {
+        owner,
+        repo,
+        ref: resolvedRef,
+        dirPath,
+        files,
+        skippedFiles: [...skippedSet],
+      }
+      await storeSkillTreeEnvelope(cacheKey, {
+        freshUntil: now() + freshTtlMs,
+        ...(rootEtag === undefined ? {} : { rootEtag }),
+        payload,
+      })
+      return jsonResponse(payload, 200, {
+        'cache-control': `public, max-age=${String(config.skillTreeCacheTtlSec)}`,
+      })
     }
-    if (!files.includes('SKILL.md')) {
-      return errorResponse(422, 'invalid_request_error', 'The skill root is missing SKILL.md', {}, 'invalid_skill')
+
+    const hasVisibleDirectory = rootEntries.some(raw => {
+      if (raw === null || typeof raw !== 'object') return false
+      const entry = raw as { type?: unknown; name?: unknown }
+      if (entry.type !== 'dir' || typeof entry.name !== 'string' || entry.name.length === 0) return false
+      return validateSkillRelativePath(entry.name) === entry.name
+    })
+    if (!hasVisibleDirectory) {
+      return errorResponse(422, 'invalid_request_error', 'No SKILL.md was found in this GitHub directory', {}, 'missing_skill_md')
     }
-    const skillIndex = files.indexOf('SKILL.md')
-    if (skillIndex > 0) {
-      const [skillMd] = files.splice(skillIndex, 1)
-      files.unshift(skillMd as string)
+
+    const fetchGitTree = async (): Promise<Response> => {
+      if (subrequests >= SKILL_MAX_TREE_SUBREQUESTS) {
+        throw new SkillTreeLimitExceededError('Skill tree exceeds directory request budget')
+      }
+      subrequests += 1
+      const treeSha = dirPath === '' ? resolvedRef : `${resolvedRef}:${dirPath}`
+      const headers = new Headers()
+      headers.set('Accept', 'application/vnd.github+json')
+      headers.set('User-Agent', 'miuagent-skill-tree/1')
+      headers.set('X-GitHub-Api-Version', '2022-11-28')
+      const doFetch = async (): Promise<Response> => {
+        if (useToken && githubToken !== undefined) headers.set('Authorization', `Bearer ${githubToken}`)
+        else headers.delete('Authorization')
+        try {
+          return await config.fetchImpl(
+            `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`,
+            {
+              method: 'GET',
+              headers,
+              redirect: 'manual',
+              signal: combineAbortSignals(c.req.raw.signal, config.skillTreeTimeoutMs),
+            },
+          )
+        } catch (error) {
+          throw new SkillTreeUpstreamNetworkError(error instanceof Error ? error.message : String(error))
+        }
+      }
+      let response = await doFetch()
+      if (response.status === 401 && useToken) {
+        console.warn('dsh-web skill tree: GitHub token rejected (401); retrying anonymously')
+        if (subrequests >= SKILL_MAX_TREE_SUBREQUESTS) {
+          throw new SkillTreeLimitExceededError('Skill tree exceeds directory request budget')
+        }
+        subrequests += 1
+        useToken = false
+        response = await doFetch()
+      }
+      return response
     }
-    const payload: SkillTreePayload = {
+
+    let treeResponse: Response
+    try {
+      treeResponse = await fetchGitTree()
+    } catch (error) {
+      if (error instanceof SkillTreeLimitExceededError) {
+        return errorResponse(422, 'invalid_request_error', 'Skill tree exceeds the request limit', {}, 'limit_exceeded')
+      }
+      return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+    }
+    const treeMapped = mapUpstreamStatus(treeResponse)
+    if (treeMapped !== undefined) return treeMapped
+
+    let treeBytes: Uint8Array
+    try {
+      treeBytes = await readBodyLimited(treeResponse, SKILL_COLLECTION_MAX_TREE_BYTES)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return errorResponse(422, 'invalid_request_error', 'Skill collection tree exceeds the 4 MiB limit', {}, 'limit_exceeded')
+      }
+      return errorResponse(502, 'api_error', 'GitHub skill tree request failed', {}, 'http_error')
+    }
+    let treeJson: unknown
+    try {
+      treeJson = JSON.parse(decoder.decode(treeBytes)) as unknown
+    } catch {
+      return errorResponse(422, 'invalid_request_error', 'GitHub git tree response is not valid JSON', {}, 'invalid_skill')
+    }
+    if (treeJson === null || typeof treeJson !== 'object' || Array.isArray(treeJson)
+      || !Array.isArray((treeJson as { tree?: unknown }).tree)) {
+      return errorResponse(422, 'invalid_request_error', 'GitHub git tree response is not a tree listing', {}, 'invalid_skill')
+    }
+    const treeTruncated = (treeJson as { truncated?: unknown }).truncated === true
+    const extracted = extractCollectionFromGitTree(
+      (treeJson as { tree: readonly unknown[] }).tree as readonly GitTreeEntryInput[],
+    )
+    if (extracted.skills.length === 0) {
+      if (treeTruncated) {
+        return errorResponse(422, 'invalid_request_error', 'Skill collection tree is truncated; link a skill subdirectory directly', {}, 'limit_exceeded')
+      }
+      return errorResponse(422, 'invalid_request_error', 'No SKILL.md was found in this GitHub directory', {}, 'missing_skill_md')
+    }
+    const collectionPayload: SkillCollectionTreePayload = {
+      kind: 'collection',
       owner,
       repo,
       ref: resolvedRef,
       dirPath,
-      files,
-      skippedFiles: [...skippedSet],
+      skills: extracted.skills,
+      totalFound: extracted.totalFound,
+      truncated: extracted.truncated || treeTruncated,
     }
     await storeSkillTreeEnvelope(cacheKey, {
       freshUntil: now() + freshTtlMs,
       ...(rootEtag === undefined ? {} : { rootEtag }),
-      payload,
+      payload: collectionPayload,
     })
-    return jsonResponse(payload, 200, {
+    return jsonResponse(collectionPayload, 200, {
       'cache-control': `public, max-age=${String(config.skillTreeCacheTtlSec)}`,
     })
   }
+
   app.get(SKILL_TREE_PATH, handleSkillTree)
 
   // ── Reverse proxy ─────────────────────────────────────────────────────────
