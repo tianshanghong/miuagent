@@ -1262,6 +1262,7 @@ describe('packed miuAgent brand assets', () => {
         'https://github.com/tianshanghong/miuagent',
         'https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea',
         'https://www.youtube.com/@wwangtech',
+        'https://www.producthunt.com/products/miuagent',
       ])
       const applications = nodes.filter(node => node['@type'] === 'SoftwareApplication')
       expect(applications, page.path).toHaveLength(1)
