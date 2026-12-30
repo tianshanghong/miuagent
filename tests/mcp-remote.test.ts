@@ -2872,6 +2872,139 @@ describe('V2.10a MCP launch runner', () => {
     await dcr.controller.cancel()
   })
 
+  it('captures cross-origin OAuth CORS blocks while ignoring background frames from other configured MCP servers', async () => {
+    const bridge = createBridgeHarness()
+    const doc = new FakeMcpDocument()
+    const { controller, envHarness } = await mountReadyController({
+      mcp: 'https://api.githubcopilot.com/mcp',
+      extra: { auth: 'oauth', name: 'gh-mcp' },
+      bridge,
+      envOptions: { document: doc.asDocument() },
+      servers: {
+        available: true,
+        revision: 'rev-1',
+        servers: [{
+          id: 'row-other', name: 'other-mcp', state: 'on',
+          raw: { transport: 'streamable-http', url: 'https://other.example/mcp' },
+        }],
+      },
+      controllerOptions: { connectTimeoutMs: 80, oauthEntryTimeoutMs: 30, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    const connecting = controller.connect()
+    await tick(5)
+    bridge.emitAccounts({ accounts: [{ key: 'mcp:gh-mcp' }] })
+    await waitForCondition(() => bridge.calls.startOAuth.length === 1)
+    expect(controller.getViewState().phase).toBe('connecting')
+
+    // A background CORS block belonging to another configured MCP service is ignored.
+    expect(controller.handleWorkerFrame({
+      t: 'dsh-web:mcp-cors-blocked', origin: 'https://other.example',
+    })).toBe(false)
+    await tick(5)
+    expect(controller.getViewState().phase).toBe('connecting')
+    expect(controller.getViewState().cors).toBeUndefined()
+    expect(bridge.calls.remove).toHaveLength(0)
+
+    // A cross-origin OAuth AS/Token endpoint block is attributed to the active OAuth op.
+    expect(controller.handleWorkerFrame({
+      t: 'dsh-web:mcp-cors-blocked', origin: 'https://github.com',
+    })).toBe(true)
+    await waitForCondition(() => controller.getViewState().phase === 'cors')
+    await connecting.catch(() => {})
+    await tick(5)
+    const view = controller.getViewState()
+    expect(view.phase).toBe('cors')
+    expect(view.cors?.origin).toBe('https://github.com')
+    expect(bridge.calls.remove.length).toBeGreaterThanOrEqual(1)
+    expect(envHarness.state.cleared).toBe(0)
+    await controller.cancel()
+  })
+
+  it('guides pre-authorization generic OAuth failures toward API Key or pre-registered Client ID without stealing focus', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller, bridge, envHarness } = await mountReadyController({
+      extra: { auth: 'oauth', name: 'oauth-discovery-fail' },
+      envOptions: { document: doc.asDocument() },
+      controllerOptions: { connectTimeoutMs: 80, oauthEntryTimeoutMs: 30, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    expect(controller.getViewState().form.showOAuthAdvanced).toBe(false)
+    const connecting = controller.connect()
+    await tick(5)
+    bridge.emitAccounts({ accounts: [{ key: 'mcp:oauth-discovery-fail' }] })
+    await waitForCondition(() => bridge.calls.startOAuth.length === 1)
+    bridge.emitStatus([{
+      name: 'oauth-discovery-fail',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'disc', phase: 'failed', lastError: 'MCP OAuth request failed' },
+    }])
+    await waitForCondition(() => controller.getViewState().phase === 'form')
+    await connecting.catch(() => {})
+    await tick(5)
+    const view = controller.getViewState()
+    expect(view.error?.kind).toBe('oauth-discovery')
+    expect(view.form.showOAuthAdvanced).toBe(true)
+    expect(view.oauthHighlight).toBe(false)
+    expect(view.focusTarget).toBeUndefined()
+    expect(view.focusTarget).not.toBe('client-id')
+    expect(findMcpDom(doc.body, 'oauth-advanced-fields')).toHaveLength(1)
+    expect(findMcpDom(doc.body, 'dcr-highlight')).toHaveLength(0)
+    const expectedEn = 'Could not start OAuth sign-in. This server may not support automatic browser registration (for example, platforms like GitHub require a pre-registered client) or standard OAuth discovery. Try switching to API Key (such as a PAT/token), or enter a pre-registered Client ID below.'
+    expect(findOneMcpDom(doc.body, 'error').textContent).toBe(expectedEn)
+    envHarness.setLocale('zh')
+    expect(findOneMcpDom(doc.body, 'error').textContent).toBe(
+      '无法启动 OAuth 登录：该服务可能不支持浏览器自动注册（例如 GitHub 等需要预注册客户端的平台），或未开启标准 OAuth 发现。建议切换上方「API Key」使用访问令牌（如 PAT）连接；如有预注册 Client ID，可在下方填写后重试。',
+    )
+    await controller.cancel()
+  })
+
+  it('shows post-authorization oauth-exchange guidance without expanding Client ID fields or discovery copy', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller, bridge, envHarness } = await mountReadyController({
+      extra: { auth: 'oauth', name: 'oauth-exchange-fail' },
+      envOptions: { document: doc.asDocument() },
+      controllerOptions: {
+        connectTimeoutMs: 80, oauthInteractionTimeoutMs: 100, oauthEntryTimeoutMs: 30, successDelayMs: 5, rowTimeoutMs: 2,
+      },
+    })
+    const connecting = controller.connect()
+    await tick(5)
+    bridge.emitAccounts({ accounts: [{ key: 'mcp:oauth-exchange-fail' }] })
+    await waitForCondition(() => bridge.calls.startOAuth.length === 1)
+    const authUrl = 'https://auth.example/authorize?state=exchange'
+    bridge.emitStatus([{
+      name: 'oauth-exchange-fail',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'exch', phase: 'waiting-browser', authorizationUrl: authUrl },
+    }])
+    await tick(4)
+    expect(envHarness.state.windows).toEqual([authUrl])
+    expect(controller.getViewState().authUrl).toBe(authUrl)
+    expect(controller.getViewState().form.showOAuthAdvanced).toBe(false)
+    bridge.emitStatus([{
+      name: 'oauth-exchange-fail',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'exch', phase: 'failed', lastError: 'MCP OAuth request failed' },
+    }])
+    await waitForCondition(() => controller.getViewState().phase === 'form')
+    await connecting.catch(() => {})
+    await tick(5)
+    const view = controller.getViewState()
+    expect(view.error?.kind).toBe('oauth-exchange')
+    expect(view.form.showOAuthAdvanced).toBe(false)
+    expect(view.oauthHighlight).toBe(false)
+    expect(view.focusTarget).not.toBe('client-id')
+    expect(findMcpDom(doc.body, 'oauth-advanced-fields')).toHaveLength(0)
+    expect(findMcpDom(doc.body, 'dcr-highlight')).toHaveLength(0)
+    expect(findOneMcpDom(doc.body, 'error').textContent).toBe(
+      'OAuth authorization did not finish (the server may have rejected a public client or required a client secret). Retry or switch to API Key.',
+    )
+    envHarness.setLocale('zh')
+    const zhText = findOneMcpDom(doc.body, 'error').textContent
+    expect(zhText).toBe('OAuth 授权未能完成（服务可能拒绝了公开客户端或需要客户端密钥），请重试或改用 API Key 连接。')
+    expect(zhText).not.toContain('无法启动 OAuth 登录')
+    await controller.cancel()
+  })
+
   it('cancels an in-flight new non-OAuth save/connection with removeServer rollback and full stream cleanup', async () => {
     let resolveSave: ((value: unknown) => void) | undefined
     const bridge = createBridgeHarness()
@@ -2965,7 +3098,7 @@ describe('V2.10a MCP launch runner', () => {
     await waitForCondition(() => discovery.bridge.calls.startOAuth.length === 1)
     await tick(45)
     expect(discovery.controller.getViewState().phase).toBe('form')
-    expect(discovery.controller.getViewState().error?.kind).toBe('oauth-failed')
+    expect(discovery.controller.getViewState().error?.kind).toBe('oauth-discovery')
     expect(discovery.bridge.calls.remove).toHaveLength(1)
     await discoveryConnecting.catch(() => {})
   })

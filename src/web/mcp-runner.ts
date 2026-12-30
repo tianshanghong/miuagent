@@ -156,6 +156,8 @@ export type McpErrorKind =
   | 'generic'
   | 'dcr'
   | 'oauth-failed'
+  | 'oauth-discovery'
+  | 'oauth-exchange'
 
 export interface McpExistingView {
   readonly server: ConnectorServerRow
@@ -331,6 +333,14 @@ const COPY: Record<string, CopyEntry> = {
     zh: '自动客户端注册失败，请填写预注册的 Client ID 后重试。',
   },
   oauthFailed: { en: 'OAuth sign-in failed: {detail}', zh: 'OAuth 登录失败：{detail}' },
+  oauthDiscoveryFailed: {
+    en: 'Could not start OAuth sign-in. This server may not support automatic browser registration (for example, platforms like GitHub require a pre-registered client) or standard OAuth discovery. Try switching to API Key (such as a PAT/token), or enter a pre-registered Client ID below.',
+    zh: '无法启动 OAuth 登录：该服务可能不支持浏览器自动注册（例如 GitHub 等需要预注册客户端的平台），或未开启标准 OAuth 发现。建议切换上方「API Key」使用访问令牌（如 PAT）连接；如有预注册 Client ID，可在下方填写后重试。',
+  },
+  oauthExchangeFailed: {
+    en: 'OAuth authorization did not finish (the server may have rejected a public client or required a client secret). Retry or switch to API Key.',
+    zh: 'OAuth 授权未能完成（服务可能拒绝了公开客户端或需要客户端密钥），请重试或改用 API Key 连接。',
+  },
   connected: { en: '✓ Connected · {count} tools ready', zh: '✓ 已连接 · {count} 个工具就绪' },
   invalidTitle: { en: 'Invalid MCP link', zh: 'MCP 链接无效' },
   invalidBody: {
@@ -937,6 +947,8 @@ function formatError(locale: EarlyAccessLocale, kind: McpErrorKind, detail?: str
     case 'not-mcp': return tr(locale, 'notMcp')
     case 'dcr': return tr(locale, 'dcrFailed')
     case 'oauth-failed': return tr(locale, 'oauthFailed', { detail: detail ?? '' })
+    case 'oauth-discovery': return tr(locale, 'oauthDiscoveryFailed')
+    case 'oauth-exchange': return tr(locale, 'oauthExchangeFailed')
     case 'generic': return tr(locale, 'genericError')
   }
 }
@@ -1117,6 +1129,7 @@ interface ActiveOperation {
   failing: boolean
   oauthOpId?: string
   oauthCancelled?: boolean
+  corsOrigin?: string
   authUrlOpened: boolean
   sawOAuthProgress: boolean
   saveDone?: Promise<void>
@@ -2071,8 +2084,9 @@ export class McpRunnerController {
     if (op.cancelled || this.closed || !this.pendingLaunch) return
     this.activeOp = undefined
     this.authUrl = undefined
-    if (classification === 'cors') {
-      this.corsOrigin = this.specOrigin()
+    const blockedCorsOrigin = op.corsOrigin ?? (classification === 'cors' ? this.specOrigin() : undefined)
+    if (blockedCorsOrigin !== undefined) {
+      this.corsOrigin = blockedCorsOrigin
       this.phase = 'cors'
       this.errorKind = undefined
       this.errorDetail = undefined
@@ -2082,6 +2096,7 @@ export class McpRunnerController {
     const text = detail !== '' ? detail : 'OAuth authorization failed'
     const hasDcrCue = /(dynamic client|client registration|registration_endpoint|invalid_client|client_id|register)/iu.test(text)
     const missingClientId = this.form.clientId.trim() === ''
+    const isGenericUpstreamOAuthError = text === 'MCP OAuth request failed' || text === 'OAuth authorization failed'
     this.reconfigure = true
     this.phase = 'form'
     if (hasDcrCue && missingClientId) {
@@ -2090,9 +2105,15 @@ export class McpRunnerController {
       this.errorKind = 'dcr'
       this.errorDetail = text
       this.focusTarget = 'client-id'
+    } else if (!op.authUrlOpened && missingClientId && isGenericUpstreamOAuthError) {
+      this.form = { ...this.form, showOAuthAdvanced: true }
+      this.focusTarget = undefined
+      this.oauthHighlight = false
+      this.errorKind = 'oauth-discovery'
+      this.errorDetail = text
     } else {
       this.oauthHighlight = false
-      this.errorKind = 'oauth-failed'
+      this.errorKind = op.authUrlOpened && isGenericUpstreamOAuthError ? 'oauth-exchange' : 'oauth-failed'
       this.errorDetail = text
     }
     this.focusNonce += 1
@@ -2367,12 +2388,32 @@ export class McpRunnerController {
       const origin = typeof data.origin === 'string' ? data.origin : ''
       if (origin === '') return false
       this.corsBlockedOrigins.add(origin)
-      if (this.specOrigin() !== origin) return false
       const op = this.activeOp
       if (op !== undefined && !op.failing && !op.cancelled) {
-        if (op.kind === 'oauth') void this.failOAuth(op, 'Browser CORS blocked')
-        else void this.failConnect(op)
-      } else if (!this.closed && this.pendingLaunch && this.phase !== 'locked' && this.phase !== 'connected') {
+        if (op.kind === 'oauth') {
+          const specOrigin = this.specOrigin()
+          const isOtherConfiguredService = this.serverRows.some(row => {
+            if (row.name === op.name) return false
+            const url = rowRawUrl(row)
+            if (url === undefined) return false
+            try {
+              return new URL(url).origin === origin && origin !== specOrigin
+            } catch {
+              return false
+            }
+          })
+          if (isOtherConfiguredService) return false
+          op.corsOrigin = origin
+          void this.failOAuth(op, 'Browser CORS blocked')
+          return true
+        }
+        if (this.specOrigin() !== origin) return false
+        op.corsOrigin = origin
+        void this.failConnect(op)
+        return true
+      }
+      if (this.specOrigin() !== origin) return false
+      if (!this.closed && this.pendingLaunch && this.phase !== 'locked' && this.phase !== 'connected') {
         this.corsOrigin = origin
         this.phase = 'cors'
         this.errorKind = undefined
