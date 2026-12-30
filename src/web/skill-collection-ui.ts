@@ -167,6 +167,10 @@ const COPY: Record<string, CopyEntry> = {
     en: 'Showing first {shown} of {total} skills; link a subfolder to narrow down.',
     zh: '仅展示前 {shown} / 共 {total} 个 Skill，可指向子目录缩小范围。',
   },
+  truncatedTree: {
+    en: 'GitHub truncated this large repository tree; showing {shown} discovered skill(s). Link a subfolder to view all.',
+    zh: 'GitHub 截断了该大型仓库目录树，当前展示已发现的 {shown} 个 Skill，请指向子目录查看全部。',
+  },
   searchPlaceholder: { en: 'Search skills…', zh: '搜索 Skill…' },
   selectAll: { en: 'Select all ({count})', zh: '全选（{count}）' },
   deselectAll: { en: 'Deselect all', zh: '取消全选' },
@@ -218,6 +222,18 @@ function tr(locale: EarlyAccessLocale, key: string, vars?: Record<string, string
     for (const [name, value] of Object.entries(vars)) text = text.split(`{${name}}`).join(value)
   }
   return text
+}
+
+function truncatedNoticeText(collection: SkillCollectionBundle, locale: EarlyAccessLocale): string {
+  if (collection.totalFound > SKILL_COLLECTION_MAX_SKILLS) {
+    return tr(locale, 'truncated', {
+      shown: String(SKILL_COLLECTION_MAX_SKILLS),
+      total: String(collection.totalFound),
+    })
+  }
+  return tr(locale, 'truncatedTree', {
+    shown: String(collection.available.length + collection.unavailable.length),
+  })
 }
 
 function formatBytes(bytes: number): string {
@@ -620,10 +636,7 @@ function buildRefs(
   }, tr(locale, 'ephemeral'))
   const truncated = createElement(doc, 'p', {
     class: 'dsh-collection-notice', 'data-kind': 'warning', 'data-miuagent-skill-collection': 'truncated-notice',
-  }, tr(locale, 'truncated', {
-    shown: String(SKILL_COLLECTION_MAX_SKILLS),
-    total: String(collection.totalFound),
-  }))
+  }, truncatedNoticeText(collection, locale))
   appendAll(notices, [thirdParty, localMount, ephemeral, truncated])
   body.appendChild(notices)
 
@@ -654,6 +667,7 @@ function buildRefs(
   }, tr(locale, 'checkFailed'))
 
   const showSearch = collection.available.length > SKILL_COLLECTION_DEFAULT_SELECT_MAX
+  const showSelectAll = collection.available.length > 1
   const toolbar = createElement(doc, 'div', { class: 'dsh-collection-toolbar' })
   const search = createElement(doc, 'input', {
     type: 'search',
@@ -675,7 +689,11 @@ function buildRefs(
   const summary = createElement(doc, 'span', {
     class: 'dsh-collection-summary', 'data-miuagent-skill-collection': 'selected-summary',
   })
-  appendAll(toolbar, showSearch ? [search, selectAll, summary] : [summary])
+  appendAll(toolbar, [
+    ...(showSearch ? [search] : []),
+    ...(showSelectAll ? [selectAll] : []),
+    summary,
+  ])
   body.appendChild(toolbar)
   body.append(oversize, conflictBox, checking, checkFailed)
 
@@ -770,10 +788,7 @@ function syncDom(doc: Document, refs: CardRefs, state: SkillCollectionViewState,
   setHidden(refs.localMount, !state.hasMountedFolders)
   setHidden(refs.ephemeral, !state.ephemeral)
   setHidden(refs.truncated, !collection.truncated)
-  refs.truncated.textContent = tr(locale, 'truncated', {
-    shown: String(SKILL_COLLECTION_MAX_SKILLS),
-    total: String(collection.totalFound),
-  })
+  refs.truncated.textContent = truncatedNoticeText(collection, locale)
   refs.badge.textContent = tr(locale, badgeCopied ? 'copiedBadge' : 'copyBadge')
   if (badgeCopied) refs.badge.setAttribute('data-copied', 'true')
   else refs.badge.removeAttribute('data-copied')
@@ -789,11 +804,12 @@ function syncDom(doc: Document, refs: CardRefs, state: SkillCollectionViewState,
   refs.overwrite.checked = state.overwriteChecked
 
   const showSearch = collection.available.length > SKILL_COLLECTION_DEFAULT_SELECT_MAX
+  const showSelectAll = collection.available.length > 1
   setHidden(refs.toolbar, false)
   setHidden(refs.search, !showSearch)
-  setHidden(refs.selectAll, !showSearch)
-  if (showSearch) {
-    if (refs.search.value !== state.searchQuery) refs.search.value = state.searchQuery
+  if (showSearch && refs.search.value !== state.searchQuery) refs.search.value = state.searchQuery
+  setHidden(refs.selectAll, !showSelectAll)
+  if (showSelectAll) {
     const selectAllText = state.allVisibleSelected
       ? tr(locale, 'deselectAll')
       : tr(locale, 'selectAll', { count: String(state.visibleAvailableCount) })
@@ -844,7 +860,7 @@ function syncDom(doc: Document, refs: CardRefs, state: SkillCollectionViewState,
       refsRow.filesStatus.textContent = row.loadingFiles
         ? tr(locale, 'loadingFiles')
         : (row.filesError ?? '')
-      if (row.filesLoaded) {
+      if (row.loadedFiles.length > 0) {
         renderLoadedFiles(doc, refsRow, row.loadedFiles, row.loadedSkippedFiles, locale)
       }
     }
@@ -877,7 +893,14 @@ function syncDom(doc: Document, refs: CardRefs, state: SkillCollectionViewState,
   setDisabled(refs.cancel, state.installing)
   setHidden(refs.retryFailed, state.failedCount === 0 || state.installing)
   refs.retryFailed.textContent = tr(locale, 'retryFailed', { count: String(state.failedCount) })
-  setHidden(refs.openWorkspace, !(state.installedCount > 0 && state.failedCount > 0 && !state.installing))
+  setDisabled(
+    refs.retryFailed,
+    state.installing
+      || state.conflictCheckPending
+      || state.conflictCheckFailed
+      || (state.hasConflictsSelected && !state.overwriteChecked),
+  )
+  setHidden(refs.openWorkspace, !(state.installedCount > 0 && !state.installing))
   refs.openWorkspace.textContent = tr(locale, 'openWorkspace', { count: String(state.installedCount) })
   refs.install.textContent = state.preparing
     ? tr(locale, 'preparing')

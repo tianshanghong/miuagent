@@ -892,6 +892,7 @@ export async function fetchGitHubSkillLaunch(
             },
           }
         } catch (error) {
+          if (options.signal?.aborted === true) throw error
           return {
             kind: 'unavailable',
             skill: {
@@ -1661,6 +1662,7 @@ export class SkillRunnerController {
   private collectionInstalling = false
   private collectionInstallProgress: { current: number; total: number; name: string } | undefined
   private loadController: AbortController | undefined
+  private collectionAbort: AbortController | undefined
   private loadSeq = 0
   private pendingLaunch = true
   private workerReady = false
@@ -1771,6 +1773,8 @@ export class SkillRunnerController {
     if (clearGh) this.env.clearGhFromUrl()
     this.loadController?.abort()
     this.loadController = undefined
+    this.collectionAbort?.abort()
+    this.collectionAbort = undefined
     this.loadSeq += 1
     try { this.modal?.close() } catch { /* ignore */ }
     this.modal = undefined
@@ -1798,6 +1802,8 @@ export class SkillRunnerController {
     if (!this.pendingLaunch) return
     this.loadController?.abort()
     this.loadController = undefined
+    this.collectionAbort?.abort()
+    this.collectionAbort = undefined
     this.loadSeq += 1
     if (this.mode === 'collection') {
       try { this.collectionModal?.close() } catch { /* ignore */ }
@@ -1929,6 +1935,8 @@ export class SkillRunnerController {
   private enterCollection(collection: SkillCollectionBundle): void {
     this.mode = 'collection'
     this.collectionBundle = collection
+    this.collectionAbort?.abort()
+    this.collectionAbort = new AbortController()
     this.collectionRows.clear()
     this.collectionFileCache.clear()
     this.collectionSkipped.clear()
@@ -1981,16 +1989,25 @@ export class SkillRunnerController {
           if (this.collectionInstalling) return
           const runtime = this.collectionRows.get(relDir)
           if (runtime === undefined || runtime.installed) return
-          if (selected) this.collectionSelected.add(relDir)
-          else this.collectionSelected.delete(relDir)
+          if (selected) {
+            this.collectionSelected.add(relDir)
+          } else {
+            this.collectionSelected.delete(relDir)
+            runtime.failedMessage = undefined
+          }
           this.syncCollectionCard()
         },
         onSelectVisible: select => {
           if (this.collectionInstalling) return
           for (const row of this.collectionRowsViews()) {
             if (row.kind !== 'available' || row.hidden || row.installed) continue
-            if (select) this.collectionSelected.add(row.relDir)
-            else this.collectionSelected.delete(row.relDir)
+            if (select) {
+              this.collectionSelected.add(row.relDir)
+            } else {
+              this.collectionSelected.delete(row.relDir)
+              const runtime = this.collectionRows.get(row.relDir)
+              if (runtime !== undefined) runtime.failedMessage = undefined
+            }
           }
           this.syncCollectionCard()
         },
@@ -2037,9 +2054,9 @@ export class SkillRunnerController {
           || available.relDir.toLowerCase().includes(query)
           || available.description.toLowerCase().includes(query)
         const cache = this.collectionFileCache.get(relDir)
-        const loadedFiles = runtime.filesLoaded && cache !== undefined
-          ? available.files.map(path => cache.get(path)).filter((file): file is SkillCollectionFile => file !== undefined)
-          : []
+        const loadedFiles = cache === undefined
+          ? []
+          : available.files.map(path => cache.get(path)).filter((file): file is SkillCollectionFile => file !== undefined)
         const loadedSkippedFiles = this.collectionSkipped.get(relDir) ?? [...available.skippedFiles]
         rows.push({
           relDir,
@@ -2202,6 +2219,7 @@ export class SkillRunnerController {
           basePath: joinBasePath(collection.dirPath, skill.relDir),
           files: missing,
           skippedFiles: [],
+          ...(this.collectionAbort === undefined ? {} : { signal: this.collectionAbort.signal }),
           request,
         })
         for (const file of result.files) cache.set(file.path, file)
@@ -2239,14 +2257,17 @@ export class SkillRunnerController {
   private async loadCollectionFiles(relDir: string): Promise<void> {
     const runtime = this.collectionRows.get(relDir)
     if (runtime === undefined || runtime.filesLoaded || runtime.loadingFiles) return
+    const seq = this.loadSeq
     runtime.loadingFiles = true
     runtime.filesError = undefined
     this.syncCollectionCard()
     try {
       await this.ensureCollectionFiles(relDir)
+      if (!this.pendingLaunch || seq !== this.loadSeq) return
       runtime.filesLoaded = true
       runtime.loadingFiles = false
     } catch (error) {
+      if (!this.pendingLaunch || seq !== this.loadSeq) return
       runtime.loadingFiles = false
       runtime.filesError = error instanceof Error ? error.message : String(error)
     }
@@ -2285,9 +2306,14 @@ export class SkillRunnerController {
   private async retryFailedCollection(): Promise<void> {
     const collection = this.collectionBundle
     if (collection === undefined || this.collectionInstalling) return
+    const view = this.collectionViewState()
+    if (view.hasConflictsSelected && !view.overwriteChecked) return
+    if (view.conflictCheckPending || view.conflictCheckFailed) return
     const targets = collection.available.filter(skill => {
       const runtime = this.collectionRuntime(skill.relDir)
-      return runtime.failedMessage !== undefined && !runtime.installed
+      return this.collectionSelected.has(skill.relDir)
+        && runtime.failedMessage !== undefined
+        && !runtime.installed
     })
     if (targets.length === 0) return
     await this.runCollectionInstall(targets)

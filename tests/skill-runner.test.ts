@@ -232,7 +232,7 @@ interface FetchCall {
   init: RequestInit
 }
 
-type FetchHandler = (url: string, init: RequestInit) => Response
+type FetchHandler = (url: string, init: RequestInit) => Response | Promise<Response>
 
 function mockFetch(handler: FetchHandler): { fetch: typeof fetch; calls: FetchCall[] } {
   const calls: FetchCall[] = []
@@ -1932,10 +1932,14 @@ describe('V2.11 skill collection validation and fetching', () => {
     expect(details).toBeDefined()
     details!.open = true
     details!.dispatchEvent({ type: 'toggle' })
+    const preview = findOneCollection(firstRow, 'row-files')
+    // Already-fetched SKILL.md is visible immediately, before companion files arrive.
+    expect(preview.textContent).toContain('# alpha-skill')
+    expect(preview.textContent).not.toContain('templates/cv.html')
     await flush()
     expect(firstRow.children.find(child => child.attributes['data-miuagent-skill-collection'] === 'row-details'))
       .toBe(details)
-    const preview = findOneCollection(firstRow, 'row-files')
+    expect(preview.textContent).toContain('# alpha-skill')
     expect(preview.textContent).toContain('templates/cv.html')
     expect(preview.textContent).toContain('Skipped 1 unsupported or oversized file(s): preview.png')
     expect(mock.calls.some(call => call.url.endsWith('/templates/cv.html'))).toBe(true)
@@ -2088,6 +2092,320 @@ describe('V2.11 skill collection validation and fetching', () => {
     const dialog = findOneByLaunch(failHarness.doc.body, 'collection-dialog')
     expect(findOneCollection(dialog, 'check-failed').hidden).toBe(false)
     expect(findOneCollection(dialog, 'install').disabled).toBe(true)
+  })
+  it('clears failed state on deselect, unlocks installing other selected items, and always offers workspace after partial success', async () => {
+    const relDirs = ['a-skill', 'b-skill', 'c-skill', 'd-skill']
+    const payload = collectionTreePayload({
+      totalFound: 4,
+      skills: relDirs.map(relDir => ({
+        relDir, eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80,
+      })),
+    })
+    const mock = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) return response(200, payload)
+      const match = /skills\/([a-z-]+)\/SKILL\.md$/.exec(url)
+      if (match !== null) {
+        return response(200, `---\nname: ${match[1]}\ndescription: Helper ${match[1]}\n---\n# ${match[1]}\n`)
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const harness = createControllerHarness()
+    harness.registerOpener()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: harness.env,
+      fetch: mock.fetch,
+    })
+    controller.mount()
+    await flush()
+    controller.markWorkerReady()
+    for (const frame of harness.frames.filter(item => item.t === 'dsh-web:skill-exists')) {
+      controller.handleWorkerFrame({
+        t: 'dsh-web:skill-exists-result', reqId: frame.reqId,
+        exists: false, existingFiles: [],
+      })
+    }
+    const dialog = findOneByLaunch(harness.doc.body, 'collection-dialog')
+    const rows = findByCollection(dialog, 'row')
+    const dRow = rows.find(row => row.attributes['data-rel-dir'] === 'd-skill') as FakeElement
+    const dCheckbox = findOneCollection(dRow, 'row-checkbox') as unknown as FakeElement
+    dCheckbox.checked = false
+    dCheckbox.dispatchEvent({ type: 'change', target: dCheckbox })
+    expect(controller.getCollectionViewState()?.selectedCount).toBe(3)
+    ;(findOneCollection(dialog, 'install') as unknown as FakeElement).click()
+    await flush()
+    const firstInstall = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')
+    expect(firstInstall.map(frame => frame.name)).toEqual(['a-skill'])
+    controller.handleWorkerFrame({ t: 'dsh-web:skill-install-result', reqId: firstInstall[0]!.reqId, ok: true })
+    await flush()
+    const secondInstall = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')
+    expect(secondInstall.map(frame => frame.name)).toEqual(['a-skill', 'b-skill'])
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: secondInstall[1]!.reqId,
+      ok: false, error: 'disk full',
+    })
+    await flush()
+    const thirdInstall = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')
+    expect(thirdInstall.map(frame => frame.name)).toEqual(['a-skill', 'b-skill', 'c-skill'])
+    controller.handleWorkerFrame({ t: 'dsh-web:skill-install-result', reqId: thirdInstall[2]!.reqId, ok: true })
+    await flush()
+    expect(controller.getCollectionViewState()).toMatchObject({
+      installedCount: 2,
+      failedCount: 1,
+      canInstall: false,
+    })
+    expect(findOneCollection(dialog, 'open-workspace').hidden).toBe(false)
+    const bRow = rows.find(row => row.attributes['data-rel-dir'] === 'b-skill') as FakeElement
+    const bCheckbox = findOneCollection(bRow, 'row-checkbox') as unknown as FakeElement
+    const beforeUncheck = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install').length
+    bCheckbox.checked = false
+    bCheckbox.dispatchEvent({ type: 'change', target: bCheckbox })
+    expect(controller.getCollectionViewState()).toMatchObject({
+      installedCount: 2,
+      failedCount: 0,
+      selectedCount: 0,
+    })
+    expect(findOneCollection(dialog, 'open-workspace').hidden).toBe(false)
+    expect(harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')).toHaveLength(beforeUncheck)
+    expect(findOneCollection(dialog, 'retry-failed').hidden).toBe(true)
+    // Selecting another uninstalled item unlocks fresh installation without retrying the abandoned failure.
+    dCheckbox.checked = true
+    dCheckbox.dispatchEvent({ type: 'change', target: dCheckbox })
+    expect(controller.getCollectionViewState()).toMatchObject({
+      selectedCount: 1,
+      failedCount: 0,
+      canInstall: true,
+    })
+    expect((findOneCollection(dialog, 'install') as unknown as FakeElement).disabled).toBe(false)
+    bCheckbox.checked = true
+    bCheckbox.dispatchEvent({ type: 'change', target: bCheckbox })
+    bCheckbox.checked = false
+    bCheckbox.dispatchEvent({ type: 'change', target: bCheckbox })
+    // Open workspace remains available after abandoning every failed item.
+    ;(findOneCollection(dialog, 'open-workspace') as unknown as FakeElement).click()
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(harness.opened).toEqual([buildSkillCollectionStarterPrompt(['a-skill', 'c-skill'], 'en')])
+  })
+
+  it('retries only selected failed items and blocks retry while selected conflicts lack overwrite confirmation', async () => {
+    const payload = collectionTreePayload({
+      totalFound: 2,
+      skills: [
+        { relDir: 'a-skill', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+        { relDir: 'b-skill', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+      ],
+    })
+    const mock = mockFetch((url) => {
+      if (url.startsWith('/_skill/tree')) return response(200, payload)
+      const match = /skills\/([a-z-]+)\/SKILL\.md$/.exec(url)
+      if (match !== null) {
+        return response(200, `---\nname: ${match[1]}\ndescription: Helper ${match[1]}\n---\n# ${match[1]}\n`)
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const harness = createControllerHarness()
+    harness.registerOpener()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: harness.env,
+      fetch: mock.fetch,
+    })
+    controller.mount()
+    await flush()
+    controller.markWorkerReady()
+    const existsFrames = harness.frames.filter(item => item.t === 'dsh-web:skill-exists')
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-exists-result', reqId: existsFrames[0]!.reqId,
+      exists: true, existingFiles: ['SKILL.md'],
+    })
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-exists-result', reqId: existsFrames[1]!.reqId,
+      exists: false, existingFiles: [],
+    })
+    const dialog = findOneByLaunch(harness.doc.body, 'collection-dialog')
+    const overwrite = findOneCollection(dialog, 'overwrite-checkbox') as unknown as FakeElement
+    overwrite.checked = true
+    overwrite.dispatchEvent({ type: 'change', target: overwrite })
+    ;(findOneCollection(dialog, 'install') as unknown as FakeElement).click()
+    await flush()
+    const installFrames = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')
+    expect(installFrames).toHaveLength(1)
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: installFrames[0]!.reqId,
+      ok: false, error: 'disk full',
+    })
+    await flush()
+    expect(harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')).toHaveLength(2)
+    const second = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')[1]!
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: second.reqId,
+      ok: false, error: 'disk full',
+    })
+    await flush()
+    const rows = findByCollection(dialog, 'row')
+    const bRow = rows.find(row => row.attributes['data-rel-dir'] === 'b-skill') as FakeElement
+    const bCheckbox = findOneCollection(bRow, 'row-checkbox') as unknown as FakeElement
+    bCheckbox.checked = false
+    bCheckbox.dispatchEvent({ type: 'change', target: bCheckbox })
+    // Conflict on a-skill is selected, but overwrite is not checked -> retry is blocked.
+    overwrite.checked = false
+    overwrite.dispatchEvent({ type: 'change', target: overwrite })
+    expect(findOneCollection(dialog, 'retry-failed').disabled).toBe(true)
+    ;(findOneCollection(dialog, 'retry-failed') as unknown as FakeElement).click()
+    await flush()
+    expect(harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')).toHaveLength(2)
+    // Confirming overwrite permits retry of only the still-selected failed item.
+    overwrite.checked = true
+    overwrite.dispatchEvent({ type: 'change', target: overwrite })
+    expect(findOneCollection(dialog, 'retry-failed').disabled).toBe(false)
+    ;(findOneCollection(dialog, 'retry-failed') as unknown as FakeElement).click()
+    await flush()
+    const retryFrames = harness.frames.filter(frame => frame.t === 'dsh-web:skill-install')
+    expect(retryFrames).toHaveLength(3)
+    expect(retryFrames[2]!.name).toBe('a-skill')
+    expect(retryFrames[2]!.overwrite).toBe(true)
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-install-result', reqId: retryFrames[2]!.reqId, ok: true,
+    })
+    await flush()
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(harness.opened).toEqual([buildSkillStarterPrompt('a-skill', true, 'en')])
+  })
+
+  it('shows Select all for small collections, uses accurate truncated-tree copy, and rethrows preview aborts', async () => {
+    const smallPayload = collectionTreePayload({
+      totalFound: 3,
+      skills: [
+        { relDir: 'alpha', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+        { relDir: 'beta', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+        { relDir: 'huge', eligible: false, reason: 'skill_md_too_large', fileCount: 0, knownBytes: 70_000 },
+      ],
+    })
+    const smallMock = mockFetch((url, init) => collectionFetchHandler({ payload: smallPayload })(url, init))
+    const smallHarness = createControllerHarness()
+    const smallController = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: smallHarness.env,
+      fetch: smallMock.fetch,
+    })
+    smallController.mount()
+    await flush()
+    const smallDialog = findOneByLaunch(smallHarness.doc.body, 'collection-dialog')
+    expect(findByCollection(smallDialog, 'search')).toHaveLength(0)
+    const selectAll = findOneCollection(smallDialog, 'select-all')
+    expect(selectAll.hidden).toBe(false)
+    expect(selectAll.textContent).toBe('Deselect all')
+    selectAll.click()
+    expect(smallController.getCollectionViewState()?.selectedCount).toBe(0)
+    expect(findOneCollection(smallDialog, 'select-all').textContent).toBe('Select all (2)')
+    findOneCollection(smallDialog, 'select-all').click()
+    expect(smallController.getCollectionViewState()?.selectedCount).toBe(2)
+    expect(findOneCollection(smallDialog, 'select-all').textContent).toBe('Deselect all')
+
+    // A truncated tree with <=100 discovered skills uses the tree-truncation copy.
+    const truncatedSmall = collectionTreePayload({
+      totalFound: 2,
+      truncated: true,
+      skills: [
+        { relDir: 'alpha', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+        { relDir: 'beta', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+      ],
+    })
+    const truncatedSmallHarness = createControllerHarness()
+    const truncatedSmallController = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: truncatedSmallHarness.env,
+      fetch: mockFetch((url, init) => collectionFetchHandler({ payload: truncatedSmall })(url, init)).fetch,
+    })
+    truncatedSmallController.mount()
+    await flush()
+    const truncatedSmallDialog = findOneByLaunch(truncatedSmallHarness.doc.body, 'collection-dialog')
+    expect(findOneCollection(truncatedSmallDialog, 'truncated-notice').textContent)
+      .toBe('GitHub truncated this large repository tree; showing 2 discovered skill(s). Link a subfolder to view all.')
+
+    // A collection beyond 100 discovered skills uses the first-100 copy.
+    const truncatedLarge = collectionTreePayload({
+      totalFound: 105,
+      truncated: true,
+      skills: [
+        { relDir: 'alpha', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+        { relDir: 'beta', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+      ],
+    })
+    const truncatedLargeHarness = createControllerHarness()
+    const truncatedLargeController = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: truncatedLargeHarness.env,
+      fetch: mockFetch((url, init) => collectionFetchHandler({ payload: truncatedLarge })(url, init)).fetch,
+    })
+    truncatedLargeController.mount()
+    await flush()
+    const truncatedLargeDialog = findOneByLaunch(truncatedLargeHarness.doc.body, 'collection-dialog')
+    expect(findOneCollection(truncatedLargeDialog, 'truncated-notice').textContent)
+      .toBe('Showing first 100 of 105 skills; link a subfolder to narrow down.')
+
+    // Aborting during collection preview rejects with the abort error instead of returning fetch_failed rows.
+    const abortController = new AbortController()
+    const abortFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.startsWith('/_skill/tree')) return response(200, collectionTreePayload())
+      abortController.abort()
+      throw new DOMException('aborted', 'AbortError')
+    }
+    await expect(fetchGitHubSkillLaunch('demo/repo/main/skills', {
+      fetch: abortFetch,
+      signal: abortController.signal,
+    })).rejects.toMatchObject({ code: 'network_error' })
+  })
+
+  it('aborts companion lazy loads on cancel and ignores stale load completion', async () => {
+    let companionSignal: AbortSignal | null | undefined
+    let rejectCompanion: ((error: Error) => void) | undefined
+    const mock = mockFetch((url, init) => {
+      if (url.startsWith('/_skill/tree')) {
+        return response(200, collectionTreePayload({
+          totalFound: 2,
+          skills: [
+            { relDir: 'alpha', eligible: true, files: ['SKILL.md', 'templates/cv.html'], skippedFiles: [], knownBytes: 120 },
+            { relDir: 'beta', eligible: true, files: ['SKILL.md'], skippedFiles: [], knownBytes: 80 },
+          ],
+        }))
+      }
+      if (url.endsWith('/skills/alpha/SKILL.md')) return response(200, COLLECTION_ALPHA_MD)
+      if (url.endsWith('/skills/beta/SKILL.md')) return response(200, COLLECTION_BETA_MD)
+      if (url.endsWith('/skills/alpha/templates/cv.html')) {
+        companionSignal = init.signal
+        return new Promise<Response>((_resolve, reject) => {
+          rejectCompanion = reject
+          init.signal?.addEventListener('abort', () => {
+            reject(new DOMException('aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const harness = createControllerHarness()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: harness.env,
+      fetch: mock.fetch,
+    })
+    controller.mount()
+    await flush()
+    const dialog = findOneByLaunch(harness.doc.body, 'collection-dialog')
+    const row = findByCollection(dialog, 'row')
+      .find(item => item.attributes['data-rel-dir'] === 'alpha') as FakeElement
+    const details = findOneCollection(row, 'row-details')
+    details.open = true
+    details.dispatchEvent({ type: 'toggle' })
+    await flush()
+    expect(companionSignal?.aborted).toBe(false)
+    findOneCollection(dialog, 'cancel').click()
+    expect(controller.hasPendingLaunch()).toBe(false)
+    expect(companionSignal?.aborted).toBe(true)
+    rejectCompanion?.(new Error('late rejection'))
+    await flush()
+    expect(harness.clearGh).toBe(1)
   })
 })
 
