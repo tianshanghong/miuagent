@@ -240,23 +240,7 @@ Instead of the pre-digested "5M rows, 200 RPS, 80ms", they'd start from:
 - **Open-loop results at 200 RPS and at 1.5×**, across multiple runs: p50/p95/p99, error rate, achieved RPS — with p95 under 80ms and meaningful headroom.
 - **Server-side evidence:** `pg_stat_statements` query latency, `EXPLAIN ANALYZE` confirming index use and bounded rows, CPU < ~70%, low pool wait, zero errors/dropped requests.
 - **A/B measurements of each prototype under identical load**, so the recommendation rests on observed deltas, not opinion.
-- **Regression check on writes:** ingest/update throughput and tsvector maintenance cost, plus a staleness bound if caching is used.
-
----
-
-## Rewritten prompt
-
-> Act as a senior PostgreSQL + Node.js performance engineer. I need a reproducible benchmark and an evidence-backed optimization plan to bring p95 latency under 80ms for a Node.js + PostgreSQL full-text search API at 5M rows and 200 RPS.
->
-> **Start from raw material, not assumptions.** Reconstruct the baseline from: the current schema (DDL, tsvector column/config, indexes), the actual Node handler + driver + pool setup, `postgresql.conf` and hardware specs (vCPUs, RAM, storage), and the query mix (query shapes, lengths, filters, result sizes). If production query logs or `pg_stat_statements` aren't available, build a synthetic corpus of 5M realistic documents with a Zipfian term distribution and document lengths matching the domain, and state that it's synthetic.
->
-> **Build the measurement rig first.** Provide a committed, re-runnable benchmark: dataset generator, an **open-loop** load test (k6 `constant-arrival-rate`, wrk2, or vegeta — not closed-loop autocannon), warmup, and repeated runs. Measure latency end-to-end and per stage (event-loop/HTTP, pool wait, PG execution, serialization). Capture p50/p95/p99, error rate, achieved RPS, CPU, event-loop lag, and `pg_stat_statements`/`EXPLAIN (ANALYZE, BUFFERS)` evidence. Run at 200 RPS and at 1.5× (300 RPS) to test headroom.
->
-> **Prototype anything an experiment can settle.** For each candidate, implement the minimal version and A/B it under identical load, reporting the observed delta: index strategy (GIN vs GiST, stored generated `tsvector`, index-only/candidate-then-fetch), query formulation (`websearch_to_tsquery` vs `plainto_tsquery`, ranking cost, partial indexes), pagination (keyset vs `OFFSET`), PG tuning (`work_mem`, `fastupdate`, JIT), Node/driver tuning (prepared statements, pool sizing, PgBouncer transaction pooling), and caching (in-process LRU vs Redis) where measured. Recommend options **only** according to what the measurements show, and note any candidate that didn't help.
->
-> **Leave product/preference choices to me.** Do not decide things experiments can't settle: acceptable staleness for cached results, tolerance for write-path cost from stored tsvectors, budget for Redis/replica infrastructure, and the p99/error-rate bar. Present these as explicit open decisions with tradeoffs and measured implications.
->
-> **Deliverable:** (1) the benchmark harness and how to run it, (2) baseline numbers, (3) an A/B results table for each prototype, (4) a ranked optimization plan with expected impact, risk, and validation criteria, and (5) clear pass/fail evidence that p95 < 80ms at 200 RPS with headroom, including the write-path regression check.</pre>
+- **Regression check on writes:** ingest/update throughput and tsvector maintenance cost, plus a staleness bound if caching is used.</pre>
           </details>
         </div>
       </section>

@@ -101,7 +101,7 @@
     <main>
       <section class="hero" aria-labelledby="hero-title">
         <p class="eyebrow">Community Skill Spotlight · Official blader/humanizer v5.0.2</p>
-        <h1 id="hero-title">Run the Official Blader Humanizer Skill Online in Your Browser</h1>
+        <h1 id="hero-title">Run Blader Humanizer Online Directly in Your Browser</h1>
         <p class="lede">Paste AI-sounding prose, review the official MIT-licensed <code>blader/humanizer</code> skill, and get a locally rewritten draft with edits shown. No CLI, Claude Code install, account login, or Node.js setup.</p>
         <form class="skill-form" action="/app" method="get" data-skill-draft-form="blader/humanizer/main/skills/humanizer">
           <input type="hidden" name="skill" value="blader/humanizer/main/skills/humanizer" />
@@ -112,7 +112,7 @@
             <a class="button button-secondary" href="/app?skill=blader/humanizer/main/skills/humanizer">Open Empty Workspace</a>
           </div>
         </form>
-        <p class="note">Full repository chain: <a href="/app?skill=blader/humanizer/main">/app?skill=blader/humanizer/main</a> (11 files). miuAgent includes a built-in daily free allowance; you can also connect your own DeepSeek API key with BYOK in about 30 seconds from Settings → General.</p>
+        <p class="note">Want the full repository? Open <a href="/app?skill=blader/humanizer/main">blader/humanizer</a> (11 files). miuAgent includes a built-in daily free allowance; you can also connect your own DeepSeek API key with BYOK in about 30 seconds from Settings → General.</p>
       </section>
 
       <section class="block" id="comparison" aria-labelledby="comparison-title">
@@ -181,16 +181,8 @@
               <pre class="example-output">This release isn't just a routine maintenance patch—it represents a pivotal shift in how our checkout pipeline handles retries. On March 14, we replaced the polling loop with an idempotent queue, bringing p95 latency down from 420ms to 115ms and cutting timeouts to 1.8%—making the service faster, cleaner, and more resilient. Our payments lead called it "zero double-charges in 72 hours of replay," which serves as a testament to the team's seamless execution, ensuring smoother customer experiences and paving the way for future scalability. Simple. Fast. Reliable.</pre>
             </div>
             <div>
-              <h3>After — humanizer-output.txt</h3>
-              <pre class="example-output">On March 14, we replaced the polling loop in our checkout pipeline with an idempotent queue. p95 latency fell from 420ms to 115ms, and timeouts dropped to 1.8%. Our payments lead called it "zero double-charges in 72 hours of replay."
-
-**What changed**
-
-- Cut "isn't just a routine maintenance patch—it represents a pivotal shift" and led with what changed and when.
-- Replaced "bringing... down" and the dash-added "making the service faster, cleaner, and more resilient" with the two measured results. "Cleaner" wasn't supported by a number.
-- Removed "serves as a testament to... seamless execution," "ensuring smoother customer experiences," and "paving the way for future scalability," which repeated the result in promotional language.
-- Dropped "Simple. Fast. Reliable." as a slogan closer that added no information.
-- Kept the payments lead's quotation exactly, along with the date and all three metrics.</pre>
+              <h3>After — rewritten draft</h3>
+              <pre class="example-output">On March 14, we replaced the polling loop in our checkout pipeline with an idempotent queue. p95 latency fell from 420ms to 115ms, and timeouts dropped to 1.8%. Our payments lead called it "zero double-charges in 72 hours of replay."</pre>
             </div>
           </div>
           <h3>What changed — all 5 edits</h3>
@@ -214,38 +206,38 @@
               <tbody>
                 <tr>
                   <td>§1</td>
-                  <td>Cut inflated framing and filler openers; lead with the concrete change.</td>
-                  <td>Removed "isn't just a routine maintenance patch—it represents a pivotal shift"; opened with "On March 14, we replaced the polling loop..."</td>
+                  <td>Not X but Y</td>
+                  <td>Removed "isn't just a routine maintenance patch—it represents a pivotal shift" and stated the March 14 queue replacement directly.</td>
                 </tr>
                 <tr>
                   <td>§2</td>
-                  <td>Replace vague benefit claims with measured outcomes.</td>
-                  <td>Replaced "bringing... down" and "faster, cleaner, and more resilient" with 420ms → 115ms p95 and 1.8% timeouts.</td>
+                  <td>One-line closers & dramatic fragments</td>
+                  <td>Deleted the closing slogan "Simple. Fast. Reliable." from the end of the update.</td>
                 </tr>
                 <tr>
                   <td>§6</td>
-                  <td>Remove promotional and corporate boilerplate.</td>
-                  <td>Removed "serves as a testament to... seamless execution," "ensuring smoother customer experiences," and "paving the way for future scalability."</td>
+                  <td>Forced triads</td>
+                  <td>Replaced "faster, cleaner, and more resilient" with the two measured outcomes, noting "Cleaner" had no numeric support.</td>
                 </tr>
                 <tr>
                   <td>§8</td>
-                  <td>Drop slogan closers that add no information.</td>
-                  <td>Dropped "Simple. Fast. Reliable." from the end of the update.</td>
+                  <td>Dashes as the universal connector</td>
+                  <td>Removed multiple clauses forced together with em dashes (—).</td>
                 </tr>
                 <tr>
                   <td>§12/13/18</td>
-                  <td>Preserve facts, dates, numbers, and direct quotations.</td>
-                  <td>Kept the exact quote "zero double-charges in 72 hours of replay.", March 14, 420ms, 115ms, and 1.8%.</td>
+                  <td>Overused AI words / Inflated significance / Avoiding is, are, has</td>
+                  <td>Removed "pivotal", "serves as a testament", and "seamless".</td>
                 </tr>
                 <tr>
                   <td>§15</td>
-                  <td>Keep the rewritten prose and edit report concise.</td>
-                  <td>Final output is one rewritten paragraph plus five short What changed bullets, with no extra meta-commentary.</td>
+                  <td>Shallow -ing phrases</td>
+                  <td>Deleted "ensuring smoother customer experiences and paving the way for future scalability".</td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <h3>Hard protection checks</h3>
+          <h3>What to protect — hard protection checks</h3>
           <ul class="steps">
             <li>Direct quotation preserved verbatim: <code>"zero double-charges in 72 hours of replay."</code></li>
             <li>Date preserved: <code>March 14</code>.</li>

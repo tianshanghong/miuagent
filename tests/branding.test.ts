@@ -1473,7 +1473,9 @@ describe('packed miuAgent brand assets', () => {
     expect(pstackHtml).toContain('npx skills add backnotprop/pstack')
     expect(pstackHtml).toContain('src="/skills/pstack/sharpen-demo.webp"')
     expect(pstackHtml).toContain('Act as a senior PostgreSQL + Node.js performance engineer.')
-    expect(pstackHtml).toContain('## Rewritten prompt')
+    expect(pstackHtml).toContain('## 1. What a top performance engineer')
+    expect(pstackHtml).toContain('## 4. What would show the result is right')
+    expect(pstackHtml).not.toContain('## Rewritten prompt')
     expect(pstackHtml).toContain('https://github.com/cursor/plugins/blob/main/pstack/LICENSE')
     expect(pstackHtml).toContain('v0.15.51')
     expect(pstackHtml).toContain('Copyright (c) 2026 Lauren Tan')
@@ -1506,6 +1508,15 @@ describe('packed miuAgent brand assets', () => {
     for (const rule of ['§1', '§2', '§6', '§8', '§12/13/18', '§15']) {
       expect(humanizerHtml).toContain(rule)
     }
+    expect(humanizerHtml).toContain('<h1 id="hero-title">Run Blader Humanizer Online Directly in Your Browser</h1>')
+    expect(humanizerHtml).toContain('Want the full repository? Open <a href="/app?skill=blader/humanizer/main">blader/humanizer</a> (11 files).')
+    expect(humanizerHtml).toContain('<h3>After — rewritten draft</h3>')
+    expect(humanizerHtml).toContain('<h3>What to protect — hard protection checks</h3>')
+    for (const ruleName of [
+      'Not X but Y', 'One-line closers & dramatic fragments', 'Forced triads',
+      'Dashes as the universal connector', 'Overused AI words / Inflated significance / Avoiding is, are, has',
+      'Shallow -ing phrases',
+    ]) expect(humanizerHtml).toContain(ruleName)
     expect(humanizerHtml).toContain('v5.0.2')
     expect(humanizerHtml).toContain('Copyright (c) 2025 Siqi Chen')
     expect(humanizerHtml).toContain('https://github.com/blader/humanizer')
