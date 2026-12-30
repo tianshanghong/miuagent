@@ -1485,6 +1485,10 @@ describe('packed miuAgent brand assets', () => {
     expect(pstackHtml).toContain('/arena')
     expect(pstackHtml).toContain('/swarm')
     expect(pstackHtml).toContain('/setup-pstack')
+    expect(pstackHtml).not.toContain('id="boundary"')
+    expect(pstackHtml).not.toContain('Honest capability boundary')
+    expect(pstackHtml).toContain('Local Git/CLI commands stay in Cursor or local CLI')
+    expect(pstackHtml).toContain('<strong>Scope:</strong> Standalone writing skills')
 
     const humanizerHtml = readFileSync(resolve(process.cwd(), 'public', 'skills', 'humanizer', 'index.html'), 'utf8')
     expect(humanizerHtml).toContain('data-skill-draft-form="blader/humanizer/main/skills/humanizer"')

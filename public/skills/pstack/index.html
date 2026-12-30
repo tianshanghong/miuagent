@@ -171,7 +171,7 @@
               </tr>
               <tr>
                 <td>Git/CLI-dependent commands</td>
-                <td>Not available; see honest capability boundary below</td>
+                <td>Local Git/CLI commands stay in Cursor or local CLI</td>
                 <td>Available with local repository context</td>
                 <td>Available in a local Git repository shell</td>
               </tr>
@@ -184,6 +184,7 @@
             </tbody>
           </table>
         </div>
+        <p class="note"><strong>Scope:</strong> Standalone writing skills (<code>/unslop</code>, <code>/reframe</code>, <code>/sharpen</code>, <code>/technical-writing</code>) run end-to-end in your browser. Repo-aware CLI commands (<code>/poteto-mode</code>, <code>/arena</code>, <code>/swarm</code>, <code>/setup-pstack</code>) require local Git access and stay in Cursor or your local CLI.</p>
       </section>
 
       <section class="block" id="sharpen-demo" aria-labelledby="sharpen-demo-title">
@@ -242,29 +243,6 @@ Instead of the pre-digested "5M rows, 200 RPS, 80ms", they'd start from:
 - **A/B measurements of each prototype under identical load**, so the recommendation rests on observed deltas, not opinion.
 - **Regression check on writes:** ingest/update throughput and tsvector maintenance cost, plus a staleness bound if caching is used.</pre>
           </details>
-        </div>
-      </section>
-
-      <section class="block" id="boundary" aria-labelledby="boundary-title">
-        <h2 id="boundary-title">Honest capability boundary</h2>
-        <p class="block-intro">miuAgent runs the standalone pstack writing skills as plain-text <code>SKILL.md</code> bundles in a browser-local workspace. Commands that orchestrate local Git repositories, worktrees, or CLI tooling are intentionally out of scope.</p>
-        <div class="grid">
-          <article class="card">
-            <h3><code>/poteto-mode</code></h3>
-            <p>Requires a local Git repository and CLI workflow for repository-aware planning; not available in the browser-only runner.</p>
-          </article>
-          <article class="card">
-            <h3><code>/arena</code></h3>
-            <p>Needs local Git worktrees and command-line agents to run parallel branches; not available in miuAgent.</p>
-          </article>
-          <article class="card">
-            <h3><code>/swarm</code></h3>
-            <p>Orchestrates multiple local CLI workers and repository state; not available in the browser-only runner.</p>
-          </article>
-          <article class="card">
-            <h3><code>/setup-pstack</code></h3>
-            <p>Configures local CLI/Git tooling on your machine; not available in miuAgent.</p>
-          </article>
         </div>
       </section>
 
