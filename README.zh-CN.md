@@ -7,7 +7,7 @@ miuAgent 是一个免安装、浏览器本地运行、可在线直接体验的 D
 https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 
 - **立即体验：** [立即在线打开工作台（miuagent.com/app）→](https://miuagent.com/app)
-- **一键运行 GitHub Skill：** [了解 GitHub Skill 工作流](#一键运行-github-skill) · [试跑 invoice-pdf-extractor →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
+- **一键运行 GitHub Skill：** [了解 GitHub Skill 工作流](#一键运行-github-skill) · [试跑 invoice-pdf-extractor →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **25 秒中文演示（YouTube 镜像）：** [观看实机演示（youtu.be/LfG_lfEl8xc）→](https://youtu.be/LfG_lfEl8xc)
 - **产品主页：** [DeepSeek Harness 网页版主页](https://miuagent.com/zh) · [English Overview](https://miuagent.com/)
 - **伴生扩展：** [Chrome 应用商店一键安装](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [离线包（.zip）](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip)
@@ -47,20 +47,20 @@ https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 
 ## 一键运行 GitHub Skill
 
-把 GitHub Skill 路径或链接粘贴到 `/app?gh=...`，即可直接从 GitHub 拉取纯文本 `SKILL.md` 技能包。miuAgent 会在写入前展示完整安全审查启动卡，确认后安装到 `/dsh/home/skills/<name>/`，并自动预填一个本地会话供运行。
+把 GitHub Skill 路径或链接粘贴到 `/app?skill=...`，即可直接从 GitHub 拉取纯文本 `SKILL.md` 技能包。miuAgent 会在写入前展示完整安全审查启动卡，确认后安装到 `/dsh/home/skills/<name>/`，并自动预填一个本地会话供运行。
 
 | Skill | 功能简述 | Live Demo |
 | --- | --- | --- |
-| `invoice-pdf-extractor` | 离线生成示例发票 PDF 并提取发票号、日期与金额等字段 | [试跑 invoice-pdf-extractor →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor) |
-| `csv-reconcile` | 用标准库 Python 对比银行流水与账本 CSV，输出匹配与差异摘要 | [试跑 csv-reconcile →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile) |
-| `workspace-organizer` | 只读扫描目录，按文件类型输出整理计划 | [试跑 workspace-organizer →](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer) |
+| `invoice-pdf-extractor` | 离线生成示例发票 PDF 并提取发票号、日期与金额等字段 | [试跑 invoice-pdf-extractor →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor) |
+| `csv-reconcile` | 用标准库 Python 对比银行流水与账本 CSV，输出匹配与差异摘要 | [试跑 csv-reconcile →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/csv-reconcile) |
+| `workspace-organizer` | 只读扫描目录，按文件类型输出整理计划 | [试跑 workspace-organizer →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/workspace-organizer) |
 
-[![Run in miuAgent](./public/badge-run-skill.svg)](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
+[![Run in miuAgent](./public/badge-run-skill.svg)](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 
 复制下面的 Markdown 徽章到任意 Skill 仓库：
 
 ```markdown
-[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)
+[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?skill=owner/repo/main/skills/my-skill)
 ```
 
 ## 隐私保护、沙盒与 API Key 隔离
@@ -186,7 +186,7 @@ npx tsc --noEmit
 
 ### 从 GitHub 运行第三方 `SKILL.md` 安全吗？
 
-miuAgent 只拉取纯文本文件，并校验路径、文件数量、大小、UTF-8 文本与 frontmatter，在写入 `/dsh/home/skills/<name>/` 前展示完整安全审查卡。`?gh=` 链接指向文件夹时，也可以审查并勾选合集内的多个 Skill 后逐个安装。Skill 属于说明性指令而非原生代码，其建议的 Python 或 Shell 命令同样运行在浏览器沙盒中；安装前仍建议先审查技能源码。
+miuAgent 只拉取纯文本文件，并校验路径、文件数量、大小、UTF-8 文本与 frontmatter，在写入 `/dsh/home/skills/<name>/` 前展示完整安全审查卡。`?skill=` 链接指向文件夹时，也可以审查并勾选合集内的多个 Skill 后逐个安装。Skill 属于说明性指令而非原生代码，其建议的 Python 或 Shell 命令同样运行在浏览器沙盒中；安装前仍建议先审查技能源码。
 
 ### miuAgent 与 DeepSeek 官方是什么关系？
 

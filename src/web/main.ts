@@ -55,9 +55,9 @@ interface SkillRunnerWindowBridge {
 }
 
 const initialSearchParams = new URLSearchParams(window.location.search)
-const initialGhRaw = initialSearchParams.get('gh')?.trim() ?? ''
-const initialMcpRaw = initialGhRaw === '' ? (initialSearchParams.get('mcp')?.trim() ?? '') : ''
-let skillLaunchPending = initialGhRaw !== ''
+const initialSkillRaw = initialSearchParams.get('skill')?.trim() || initialSearchParams.get('gh')?.trim() || ''
+const initialMcpRaw = initialSkillRaw === '' ? (initialSearchParams.get('mcp')?.trim() ?? '') : ''
+let skillLaunchPending = initialSkillRaw !== ''
 let mcpLaunchPending = initialMcpRaw !== ''
 let lockConflict = false
 let sessionOpener: ((prompt: string) => void | Promise<void>) | undefined
@@ -274,11 +274,11 @@ const localBackup = new LocalBackupClient({
   },
 })
 
-if (initialGhRaw !== '') {
+if (initialSkillRaw !== '') {
   void import('./skill-runner.ts').then(({ SkillRunnerController: Controller }) => {
     if (skillController !== undefined) return
     const controller = new Controller({
-      rawGh: initialGhRaw,
+      rawGh: initialSkillRaw,
       env: {
         getLocale: () => uiLocale.getLocale(),
         subscribeLocale: listener => uiLocale.subscribe(listener),
@@ -288,6 +288,7 @@ if (initialGhRaw !== '') {
         postToWorker: frame => { worker.postMessage(frame) },
         clearGhFromUrl: () => {
           const url = new URL(window.location.href)
+          url.searchParams.delete('skill')
           url.searchParams.delete('gh')
           window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
         },

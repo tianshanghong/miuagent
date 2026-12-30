@@ -19,7 +19,7 @@ import {
 } from '../src/shared/skill-validation.ts'
 import {
   SkillRunnerController, SkillRunnerError, buildSkillBadgeMarkdown, fetchGitHubSkillBundle, fetchGitHubSkillLaunch,
-  fetchSkillFiles, mapWithConcurrency, mountSkillLaunchModal, parseAndValidateSkillMd, parseGitHubSkillSpec,
+  fetchSkillFiles, mapWithConcurrency, mountSkillCollectionModal, mountSkillLaunchModal, parseAndValidateSkillMd, parseGitHubSkillSpec,
   type SkillBundle, type SkillLaunchViewState, type SkillRunnerEnvironment,
 } from '../src/web/skill-runner.ts'
 import { checkSkillExists, installSkillToVfs } from '../src/worker/skill-installer.ts'
@@ -1268,7 +1268,7 @@ describe('SkillRunnerController', () => {
     expect(installFrame.overwrite).toBe(true)
   })
 
-  it('Cancel and Escape clear ?gh= with zero Worker writes, and error Retry reloads from GitHub', async () => {
+  it('Cancel and Escape clear ?skill= with zero Worker writes, and error Retry reloads from GitHub', async () => {
     const cancelHarness = createControllerHarness()
     const cancelMock = mockFetch(demoFetchHandler())
     const cancelController = new SkillRunnerController({
@@ -2616,26 +2616,63 @@ describe('V2.9 dogfood skills and landing distribution', () => {
       const html = readFileSync(resolve(root, 'public', page), 'utf8')
       expect(html.match(/<script/giu) ?? [], locale).toHaveLength(0)
       expect(html, locale).toContain('<form class="skill-form" action="/app" method="get">')
-      expect(html, locale).toContain('name="gh"')
+      expect(html, locale).toContain('id="skill-url-input" name="skill"')
+      expect(html, locale).toContain('?skill=')
+      expect(html, locale).not.toContain('name="gh"')
       expect(html, locale).toContain('id="skills"')
       for (const name of ['invoice-pdf-extractor', 'csv-reconcile', 'workspace-organizer']) {
         expect(html, `${locale}:${name}`).toContain(`skills/${name}`)
       }
       expect(html, locale).toContain('/badge-run-skill.svg')
       expect(html, locale).toContain('<img src="/badge-run-skill.svg" alt="Run in miuAgent" width="128" height="20" />')
-      expect(html, locale).toContain('<code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)</code>')
-      expect(html, locale).toContain('id="skill-gh-input" name="gh"')
+      expect(html, locale).toContain('<code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?skill=owner/repo/main/skills/my-skill)</code>')
+      expect(html, locale).toContain('id="skill-url-input" name="skill"')
       expect(html, locale).toContain('required />')
     }
   })
 
-  it('builds copyable Markdown badges for root and nested skill coordinates', () => {
+  it('builds copyable Markdown badges for root and nested skill coordinates', async () => {
     expect(buildSkillBadgeMarkdown({ owner: 'demo', repo: 'repo', ref: 'main', dirPath: '' }))
-      .toBe('[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=demo/repo/main)')
+      .toBe('[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?skill=demo/repo/main)')
     expect(buildSkillBadgeMarkdown(
       { owner: 'demo', repo: 'repo', ref: 'main', dirPath: 'skills/invoice-demo' },
       'https://example.test',
-    )).toBe('[![Run in miuAgent](https://example.test/badge-run-skill.svg)](https://example.test/app?gh=demo/repo/main/skills/invoice-demo)')
+    )).toBe('[![Run in miuAgent](https://example.test/badge-run-skill.svg)](https://example.test/app?skill=demo/repo/main/skills/invoice-demo)')
+    const collectionBundle = {
+      owner: 'demo', repo: 'repo', ref: 'main', dirPath: 'skills',
+      totalFound: 0, truncated: false, available: [], unavailable: [],
+    }
+    const collectionDoc = new FakeDocument()
+    const collectionHandle = mountSkillCollectionModal({
+      document: collectionDoc.asDocument(),
+      getLocale: () => 'en',
+      subscribeLocale: () => () => {},
+      earlyAccessUrl: (interest, locale) => buildEarlyAccessUrl(interest, locale),
+      getState: () => ({
+        status: 'ready', collection: collectionBundle, rows: [], selectedCount: 0, selectedKnownBytes: 0,
+        oversize: false, visibleAvailableCount: 0, allVisibleSelected: false, showSearch: false,
+        searchQuery: '', hasConflictsSelected: false, conflictCheckPending: false, conflictCheckFailed: false,
+        overwriteChecked: false, installing: false, installedNames: [], installedCount: 0, failedCount: 0,
+        canInstall: false, preparing: false, hasMountedFolders: false, ephemeral: false, unavailableExpanded: true,
+      }),
+      onCancel: () => {}, onRetry: () => {}, onSearch: () => {}, onToggleSelect: () => {},
+      onSelectVisible: () => {}, onToggleOverwrite: () => {}, onToggleDetails: () => {},
+      onToggleUnavailable: () => {}, onInstall: () => {}, onRetryFailed: () => {}, onOpenWorkspace: () => {},
+    })
+    const copiedBadge = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { clipboard: { writeText: copiedBadge } })
+    try {
+      const collectionBackdrop = collectionHandle.element as unknown as FakeElement
+      ;(findOneCollection(collectionBackdrop, 'copy-badge') as unknown as FakeElement).click()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(copiedBadge).toHaveBeenCalledWith(
+        '[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?skill=demo/repo/main/skills)',
+      )
+    } finally {
+      vi.unstubAllGlobals()
+      collectionHandle.close()
+    }
   })
 
   it('builds an isolated lazy skill-runner chunk with no GitHub/YAML code in the /app main bundle', () => {

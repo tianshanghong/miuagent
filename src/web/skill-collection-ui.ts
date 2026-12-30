@@ -251,7 +251,7 @@ function buildCollectionBadgeMarkdown(collection: SkillCollectionBundle, origin 
   const ghPath = collection.dirPath === ''
     ? `${collection.owner}/${collection.repo}/${collection.ref}`
     : `${collection.owner}/${collection.repo}/${collection.ref}/${collection.dirPath}`
-  return `[![Run in miuAgent](${origin}/badge-run-skill.svg)](${origin}/app?gh=${ghPath})`
+  return `[![Run in miuAgent](${origin}/badge-run-skill.svg)](${origin}/app?skill=${ghPath})`
 }
 
 // ── DOM helpers ─────────────────────────────────────────────────────────────

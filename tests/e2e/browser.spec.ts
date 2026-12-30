@@ -3207,7 +3207,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await route.fulfill({ status: 404, headers: textHeaders, body: 'not found' })
   })
 
-  const ghUrl = `${APP_URL}?gh=demo/repo/main/skills/invoice-demo`
+  const ghUrl = `${APP_URL}?skill=demo/repo/main/skills/invoice-demo`
   const launchDialog = skillPage.locator('[data-miuagent-skill-launch="dialog"]')
   const installButton = skillPage.locator('[data-miuagent-skill-launch="install"]')
   const composer = skillPage.locator('[data-composer-input="true"]')
@@ -3255,10 +3255,10 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     expect(apiGithubRequests).toEqual([])
     expect(externalRequestsSkill).toEqual([])
 
-    // 2. Cancel clears ?gh= and performs zero writes.
+    // 2. Cancel clears ?skill= and performs zero writes.
     await launchDialog.locator('[data-miuagent-skill-launch="cancel"]').click()
     await expect(launchDialog).toHaveCount(0)
-    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
     expect(await readSkillOpfs(skillPage)).toEqual([])
     expect(anthropicRequests).toEqual([])
     expect(quotaRequests).toEqual([])
@@ -3272,7 +3272,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(launchDialog.locator('[data-miuagent-skill-launch="conflict"]')).toHaveCount(0)
     await installButton.click()
     await expect(launchDialog).toHaveCount(0)
-    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
     await expect(composer).toBeVisible({ timeout: 60_000 })
     await expect.poll(async () => (await composer.innerText()).trim(), { timeout: 30_000 })
       .toBe(buildSkillStarterPrompt('invoice-demo', true, 'en'))
@@ -3336,7 +3336,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(installButton).toBeEnabled()
     await installButton.click()
     await expect(launchDialog).toHaveCount(0)
-    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
     await expect(composer).toBeVisible({ timeout: 60_000 })
     await expect.poll(async () => {
       const files = await readSkillOpfs(skillPage)
@@ -3351,7 +3351,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
 
     // 6. 404 and network failure render the bilingual-safe error card with a
     // plain-text drag-and-drop fallback and no file upload input.
-    await skillPage.goto(`${APP_URL}?gh=demo/missing/main`, { waitUntil: 'commit' })
+    await skillPage.goto(`${APP_URL}?skill=demo/missing/main`, { waitUntil: 'commit' })
     await expect(launchDialog).toBeVisible({ timeout: 15_000 })
     await expect(launchDialog.locator('[data-miuagent-skill-launch="error"]')).toBeVisible({ timeout: 30_000 })
     await expect(launchDialog.locator('[data-miuagent-skill-launch="error"]')).toContainText('not found on GitHub')
@@ -3360,12 +3360,12 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(launchDialog.locator('[data-miuagent-skill-launch="retry"]')).toBeVisible()
     await expect(launchDialog.locator('input[type="file"]')).toHaveCount(0)
     expect(await launchDialog.locator('input').count()).toBe(0)
-    expect(new URL(skillPage.url()).searchParams.get('gh')).toBe('demo/missing/main')
+    expect(new URL(skillPage.url()).searchParams.get('skill')).toBe('demo/missing/main')
     await launchDialog.locator('[data-miuagent-skill-launch="close"]').click()
     await expect(launchDialog).toHaveCount(0)
-    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
 
-    await skillPage.goto(`${APP_URL}?gh=demo/offline/main`, { waitUntil: 'commit' })
+    await skillPage.goto(`${APP_URL}?skill=demo/offline/main`, { waitUntil: 'commit' })
     await expect(launchDialog).toBeVisible({ timeout: 15_000 })
     await expect(launchDialog.locator('[data-miuagent-skill-launch="error"]')).toContainText('Could not reach GitHub', { timeout: 30_000 })
     await expect(launchDialog.locator('[data-miuagent-skill-launch="error-fallback"]'))
@@ -3373,10 +3373,10 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(launchDialog.locator('input[type="file"]')).toHaveCount(0)
     await launchDialog.locator('[data-miuagent-skill-launch="close"]').click()
     await expect(launchDialog).toHaveCount(0)
-    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
 
     // 6b. A 429 from /_skill/tree keeps the honest raw SKILL.md fallback card.
-    await skillPage.goto(`${APP_URL}?gh=demo/repo/main/skills/rate-limited`, { waitUntil: 'commit' })
+    await skillPage.goto(`${APP_URL}?skill=demo/repo/main/skills/rate-limited`, { waitUntil: 'commit' })
     await expect(launchDialog).toBeVisible({ timeout: 15_000 })
     await expect(launchDialog.locator('[data-miuagent-skill-launch="title"]')).toHaveText('rate-demo', { timeout: 30_000 })
     await expect(launchDialog.locator('[data-miuagent-skill-launch="partial-notice"]'))
@@ -3387,7 +3387,25 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     expect(treeCalls.some(url => url.includes('owner=demo') && url.includes('path=skills%2Frate-limited'))).toBe(true)
     await launchDialog.locator('[data-miuagent-skill-launch="cancel"]').click()
     await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
+
+    // 6c. Legacy ?gh= links stay compatible; ?skill= wins when both are present,
+    // and closing either card clears both query parameters.
+    await skillPage.goto(`${APP_URL}?skill=demo/repo/main/skills/invoice-demo&gh=demo/missing/main`, { waitUntil: 'domcontentloaded' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="title"]')).toHaveText('invoice-demo')
+    await launchDialog.locator('[data-miuagent-skill-launch="cancel"]').click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
     expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+
+    await skillPage.goto(`${APP_URL}?gh=demo/repo/main/skills/invoice-demo`, { waitUntil: 'domcontentloaded' })
+    await expect(launchDialog).toBeVisible({ timeout: 15_000 })
+    await expect(launchDialog.locator('[data-miuagent-skill-launch="title"]')).toHaveText('invoice-demo')
+    await launchDialog.locator('[data-miuagent-skill-launch="cancel"]').click()
+    await expect(launchDialog).toHaveCount(0)
+    expect(new URL(skillPage.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(skillPage.url()).searchParams.has('skill')).toBe(false)
 
     // 7. Ephemeral / no-OPFS fallback: the card shows a temporary-mode notice,
     // still installs into memory, and opens a prefilled working session.
@@ -3412,7 +3430,7 @@ test('21. Browser Skill Runner loads GitHub SKILL.md directly, installs atomical
     await expect(ephemeralInstall).toBeEnabled({ timeout: 60_000 })
     await ephemeralInstall.click()
     await expect(ephemeralDialog).toHaveCount(0)
-    expect(new URL(ephemeralPage.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(ephemeralPage.url()).searchParams.has('skill')).toBe(false)
     const ephemeralComposer = ephemeralPage.locator('[data-composer-input="true"]')
     await expect(ephemeralComposer).toBeVisible({ timeout: 60_000 })
     await expect.poll(async () => (await ephemeralComposer.innerText()).trim(), { timeout: 30_000 })
@@ -3588,7 +3606,7 @@ test('22. browser-native OAuth 2.1 + PKCE MCP connects, refreshes after reload, 
 })
 
 
-test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses existing servers, preserves CORS recovery, and yields to ?gh=', async ({ browser }) => {
+test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses existing servers, preserves CORS recovery, and yields to ?skill=', async ({ browser }) => {
   test.setTimeout(480_000)
   const demoServer = await startMockMcpServer({ cors: true, token: 'launch-secret-123' })
   let releaseAuthorize: (() => void) | undefined
@@ -3823,7 +3841,7 @@ test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses ex
     await oauthContext.close()
   }
 
-  // 7. ?gh= wins over ?mcp=: only the Skill runner card mounts and mcp-runner stays unloaded.
+  // 7. ?skill= wins over ?mcp=: only the Skill runner card mounts and mcp-runner stays unloaded.
   const coexistContext = await browser.newContext()
   await coexistContext.route(/\/_skill\/tree(?:\?|$)/u, route => route.fulfill({
     status: 404,
@@ -3838,7 +3856,7 @@ test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses ex
   })
   try {
     await coexistPage.goto(
-      `${APP_URL}?gh=${encodeURIComponent('demo/missing/main')}&mcp=${encodeURIComponent('https://mcp-demo.example/mcp')}`,
+      `${APP_URL}?skill=${encodeURIComponent('demo/missing/main')}&mcp=${encodeURIComponent('https://mcp-demo.example/mcp')}`,
       { waitUntil: 'domcontentloaded' },
     )
     await expect(coexistPage.locator('[data-miuagent-skill-launch="dialog"]')).toBeVisible({ timeout: 15_000 })
@@ -3980,14 +3998,14 @@ test('24. GitHub Skill collection discovery reviews eligible skills, lazily expa
 
   try {
     // 1. Preinstall invoice-demo through the unchanged single-skill path.
-    await page.goto(`${APP_URL}?gh=demo/repo/main/skills/invoice-demo`, { waitUntil: 'commit' })
+    await page.goto(`${APP_URL}?skill=demo/repo/main/skills/invoice-demo`, { waitUntil: 'commit' })
     const singleDialog = page.locator('[data-miuagent-skill-launch="dialog"]')
     await expect(singleDialog).toBeVisible({ timeout: 15_000 })
     const singleInstall = singleDialog.locator('[data-miuagent-skill-launch="install"]')
     await expect(singleInstall).toBeEnabled({ timeout: 60_000 })
     await singleInstall.click()
     await expect(singleDialog).toHaveCount(0, { timeout: 30_000 })
-    expect(new URL(page.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(page.url()).searchParams.has('skill')).toBe(false)
     await expect(page.locator('[data-composer-input="true"]')).toBeVisible({ timeout: 60_000 })
     await expect.poll(async () => (await readSkillsOpfs()).map(file => file.path).sort(), { timeout: 30_000 })
       .toEqual(['invoice-demo/SKILL.md', 'invoice-demo/stale.txt'])
@@ -3997,7 +4015,7 @@ test('24. GitHub Skill collection discovery reviews eligible skills, lazily expa
 
     // 2. Open the collection link; review card appears with eligible rows and an unavailable section.
     await page.goto('about:blank')
-    await page.goto(`${APP_URL}?gh=demo/repo/main/skills`, { waitUntil: 'commit' })
+    await page.goto(`${APP_URL}?skill=demo/repo/main/skills`, { waitUntil: 'commit' })
     const dialog = page.locator('[data-miuagent-skill-launch="collection-dialog"]')
     await expect(dialog).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('[data-miuagent-welcome="dialog"]')).toHaveCount(0)
@@ -4035,7 +4053,7 @@ test('24. GitHub Skill collection discovery reviews eligible skills, lazily expa
     const rawBeforeInstall = rawCalls.length
     await install.click()
     await expect(dialog).toHaveCount(0, { timeout: 60_000 })
-    expect(new URL(page.url()).searchParams.has('gh')).toBe(false)
+    expect(new URL(page.url()).searchParams.has('skill')).toBe(false)
     expect(rawCalls.slice(rawBeforeInstall).some(url => url.includes('huge-skill'))).toBe(false)
 
     // 5. Starter prompt is local, prefilled, and not auto-sent.

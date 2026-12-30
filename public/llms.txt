@@ -11,10 +11,10 @@ miuAgent runs the full dsh agent runtime inside a browser Web Worker with local 
 - [Source Code](https://github.com/tianshanghong/miuagent): MIT-licensed source repository and self-hosting guide (Node.js / Cloudflare Workers).
 
 ## GitHub Skill Runner
-- [Skill Runner URL Pattern](https://miuagent.com/app?gh=owner/repo/branch/path): Load any plain-text `SKILL.md` bundle from GitHub with a review card before local install.
-- [Invoice PDF Extractor](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor): Built-in offline PDF invoice generation and extraction skill.
-- [CSV Reconcile](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile): Built-in bank-statement vs ledger CSV reconciliation skill.
-- [Workspace Organizer](https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer): Built-in read-only directory organization planner.
+- [Skill Runner URL Pattern](https://miuagent.com/app?skill=owner/repo/branch/path): Load any plain-text `SKILL.md` bundle from GitHub with a review card before local install.
+- [Invoice PDF Extractor](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor): Built-in offline PDF invoice generation and extraction skill.
+- [CSV Reconcile](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/csv-reconcile): Built-in bank-statement vs ledger CSV reconciliation skill.
+- [Workspace Organizer](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/workspace-organizer): Built-in read-only directory organization planner.
 
 ## Companion Extension
 - [Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea): Optional MV3 bridge for remote or localhost MCP servers without CORS headers.

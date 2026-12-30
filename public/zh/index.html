@@ -147,9 +147,9 @@
         <h2 id="skills-title">一键运行 GitHub Skill</h2>
         <p class="block-intro">直接从 GitHub 拉取标准 <code>SKILL.md</code> 纯文本技能包到浏览器本地工作台。页面会先展示安全审查启动卡，点击安装后才写入本地并预填工作台会话。</p>
         <form class="skill-form" action="/app" method="get">
-          <label for="skill-gh-input">GitHub Skill 路径或链接</label>
+          <label for="skill-url-input">GitHub Skill 路径或链接</label>
           <div class="skill-form-row">
-            <input id="skill-gh-input" name="gh" type="text" placeholder="owner/repo/main/skills/invoice-pdf-extractor" autocomplete="off" spellcheck="false" required />
+            <input id="skill-url-input" name="skill" type="text" placeholder="owner/repo/main/skills/invoice-pdf-extractor" autocomplete="off" spellcheck="false" required />
             <button class="button button-primary" type="submit">加载 Skill →</button>
           </div>
         </form>
@@ -157,20 +157,20 @@
           <article class="card skill-card">
             <h3>Invoice PDF Extractor</h3>
             <p>离线用 <code>fpdf2</code> + PyMuPDF 生成示例发票 PDF，并提取发票号、开票方、日期与总额。</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor">试跑 invoice-pdf-extractor →</a>
+            <a class="button button-secondary" href="/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor">试跑 invoice-pdf-extractor →</a>
           </article>
           <article class="card skill-card">
             <h3>CSV Reconcile</h3>
             <p>用标准库 Python 对比银行流水与账本 CSV，输出匹配、金额差异与未匹配条目。</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile">试跑 csv-reconcile →</a>
+            <a class="button button-secondary" href="/app?skill=tianshanghong/miuagent/main/skills/csv-reconcile">试跑 csv-reconcile →</a>
           </article>
           <article class="card skill-card">
             <h3>Workspace Organizer</h3>
             <p>只读扫描目录，按文件类型输出可审查的整理计划，不移动也不删除任何文件。</p>
-            <a class="button button-secondary" href="/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer">试跑 workspace-organizer →</a>
+            <a class="button button-secondary" href="/app?skill=tianshanghong/miuagent/main/skills/workspace-organizer">试跑 workspace-organizer →</a>
           </article>
         </div>
-        <p class="badge-template">README 徽章：<a href="/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor"><img src="/badge-run-skill.svg" alt="Run in miuAgent" width="128" height="20" /></a> <code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?gh=owner/repo/main/skills/my-skill)</code></p>
+        <p class="badge-template">README 徽章：<a href="/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor"><img src="/badge-run-skill.svg" alt="Run in miuAgent" width="128" height="20" /></a> <code>[![Run in miuAgent](https://miuagent.com/badge-run-skill.svg)](https://miuagent.com/app?skill=owner/repo/main/skills/my-skill)</code></p>
       </section>
 
       <section class="block" id="privacy" aria-labelledby="privacy-title">

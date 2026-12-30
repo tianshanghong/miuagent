@@ -2,7 +2,7 @@
  * Lazy Browser Skill Runner: parses GitHub skill links, fetches bounded
  * directory metadata from the same-origin discovery endpoint and pulls file
  * bodies directly from raw.githubusercontent.com, then renders the zero-click
- * safe launch card. Only loaded when `/app` has a non-empty `?gh=` parameter.
+ * safe launch card. Only loaded when `/app` has a non-empty `?skill=` parameter.
  */
 import { parse as parseYaml } from 'yaml'
 import type { PageToWorkerFrame } from '../shared/protocol.ts'
@@ -116,7 +116,7 @@ export function buildSkillBadgeMarkdown(
   const ghPath = bundle.dirPath === ''
     ? `${bundle.owner}/${bundle.repo}/${bundle.ref}`
     : `${bundle.owner}/${bundle.repo}/${bundle.ref}/${bundle.dirPath}`
-  return `[![Run in miuAgent](${origin}/badge-run-skill.svg)](${origin}/app?gh=${ghPath})`
+  return `[![Run in miuAgent](${origin}/badge-run-skill.svg)](${origin}/app?skill=${ghPath})`
 }
 
 export interface FetchSkillBundleOptions {

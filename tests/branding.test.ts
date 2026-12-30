@@ -1344,7 +1344,8 @@ describe('packed miuAgent brand assets', () => {
     expect(llms).toContain('https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea')
     expect(llms).toContain('https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip')
     expect(llms).toMatch(/\[[^\]]+\]\(https:\/\//u)
-    expect(llms).toContain('/app?gh=')
+    expect(llms).toContain('/app?skill=')
+    expect(llms).not.toContain('/app?gh=')
     expect(llms.split('\n').filter(line => line.trim() !== '').length).toBeLessThanOrEqual(20)
 
     for (const file of ['public/index.html', 'public/zh/index.html', 'public/llms.txt']) {
@@ -1362,9 +1363,11 @@ describe('packed miuAgent brand assets', () => {
       expect(readme, file).not.toContain('POW_INCREMENT_PER_CLAIM')
       expect(readme, file).toContain('./public/badge-run-skill.svg')
       expect(readme, file).toContain('https://miuagent.com/badge-run-skill.svg')
-      expect(readme, file).toContain('https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/invoice-pdf-extractor')
-      expect(readme, file).toContain('https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/csv-reconcile')
-      expect(readme, file).toContain('https://miuagent.com/app?gh=tianshanghong/miuagent/main/skills/workspace-organizer')
+      expect(readme, file).not.toContain('/app?gh=')
+      expect(readme, file).toContain('/app?skill=')
+      expect(readme, file).toContain('https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor')
+      expect(readme, file).toContain('https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/csv-reconcile')
+      expect(readme, file).toContain('https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/workspace-organizer')
       expect(readme, file).toContain('skills/')
     }
     const readmeEn = readFileSync(resolve(process.cwd(), 'README.md'), 'utf8')
