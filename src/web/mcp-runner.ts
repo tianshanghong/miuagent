@@ -604,7 +604,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
       class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'unavailable-notice',
     }, tr(locale, 'unavailableNotice')))
   }
-  if (state.error !== undefined) {
+  if (state.error !== undefined && state.error.kind !== 'oauth-required' && state.error.kind !== 'dcr') {
     const errorText = formatError(locale, state.error.kind, state.error.detail)
     notices.appendChild(createEl(doc, 'div', {
       class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'error',
@@ -615,7 +615,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
       class: 'dsh-mcp-launch-highlight', role: 'status', 'data-miuagent-mcp-launch': 'oauth-highlight',
     }, tr(locale, 'oauthRequired')))
   }
-  if (state.oauthHighlight) {
+  if (state.oauthHighlight || state.error?.kind === 'dcr') {
     notices.appendChild(createEl(doc, 'div', {
       class: 'dsh-mcp-launch-highlight', role: 'alert', 'data-miuagent-mcp-launch': 'dcr-highlight',
     }, tr(locale, 'dcrFailed')))
@@ -649,23 +649,7 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
     corsBox.appendChild(createEl(doc, 'p', {
       style: 'margin:0;', 'data-miuagent-mcp-launch': 'cors-body',
     }, tr(locale, 'corsBody', { origin: state.cors.origin })))
-    if (state.cors.desktopChromium && state.extensionAvailable) {
-      const extensionLink = createEl(doc, 'a', {
-        href: locale === 'zh' ? '/zh#extension' : '/#extension',
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        'data-miuagent-mcp-launch': 'extension-link',
-      }, tr(locale, 'corsExtension'))
-      corsBox.appendChild(extensionLink)
-      corsBox.appendChild(createEl(doc, 'p', {
-        style: 'margin:0;', 'data-miuagent-mcp-launch': 'cors-trust',
-      }, tr(locale, 'corsTrust')))
-      const reload = createEl(doc, 'button', {
-        type: 'button', class: 'dsh-mcp-launch-button', 'data-miuagent-mcp-launch': 'reload-retry',
-      }, tr(locale, 'reloadRetry')) as HTMLButtonElement
-      reload.addEventListener('click', () => { options.onReloadRetry() })
-      corsBox.appendChild(reload)
-    } else if (state.cors.desktopChromium) {
+    if (state.cors.desktopChromium) {
       const extensionLink = createEl(doc, 'a', {
         href: locale === 'zh' ? '/zh#extension' : '/#extension',
         target: '_blank',
@@ -694,9 +678,10 @@ function buildCard(doc: Document, options: McpLaunchModalOptions): HTMLElement {
     progress.appendChild(createEl(doc, 'div', {
       'data-miuagent-mcp-launch': 'progress-label',
     }, tr(locale, state.form.auth === 'oauth' ? 'oauthWaiting' : 'connecting')))
-    if (state.authUrl !== undefined && state.authUrl !== '') {
+    const safeAuthUrl = safeAuthorizationUrl(state.authUrl)
+    if (safeAuthUrl !== undefined) {
       const authLink = createEl(doc, 'a', {
-        href: state.authUrl,
+        href: safeAuthUrl,
         target: '_blank',
         rel: 'noopener noreferrer',
         'data-miuagent-mcp-launch': 'auth-link',
@@ -1105,6 +1090,7 @@ export interface McpRunnerControllerOptions {
   readonly env: McpRunnerEnvironment
   readonly initTimeoutMs?: number
   readonly connectTimeoutMs?: number
+  readonly oauthInteractionTimeoutMs?: number
   readonly oauthEntryTimeoutMs?: number
   readonly successDelayMs?: number
   readonly rowTimeoutMs?: number
@@ -1190,7 +1176,22 @@ function statusToolCount(status: McpServerStatus | undefined): number {
   return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0
 }
 
+const LOOPBACK_AUTH_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+function safeAuthorizationUrl(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string' || raw === '') return undefined
+  try {
+    const parsed = new URL(raw)
+    const host = parsed.hostname.toLowerCase()
+    if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_AUTH_HOSTS.has(host))) {
+      return raw
+    }
+  } catch { /* invalid URL */ }
+  return undefined
+}
+
 function defaultOpenWindow(url: string): void {
+  if (safeAuthorizationUrl(url) === undefined) return
   if (typeof window !== 'undefined' && typeof window.open === 'function') {
     try { window.open(url, '_blank', 'noopener,noreferrer') } catch { /* ignore */ }
   }
@@ -1200,6 +1201,7 @@ export class McpRunnerController {
   private readonly env: McpRunnerEnvironment
   private readonly initTimeoutMs: number
   private readonly connectTimeoutMs: number
+  private readonly oauthInteractionTimeoutMs: number
   private readonly oauthEntryTimeoutMs: number
   private readonly successDelayMs: number
   private readonly rowTimeoutMs: number
@@ -1261,6 +1263,7 @@ export class McpRunnerController {
     this.env = options.env
     this.initTimeoutMs = options.initTimeoutMs ?? 15_000
     this.connectTimeoutMs = options.connectTimeoutMs ?? 20_000
+    this.oauthInteractionTimeoutMs = options.oauthInteractionTimeoutMs ?? 600_000
     this.oauthEntryTimeoutMs = options.oauthEntryTimeoutMs ?? 5_000
     this.successDelayMs = options.successDelayMs ?? 600
     this.rowTimeoutMs = options.rowTimeoutMs ?? 1_500
@@ -1321,7 +1324,7 @@ export class McpRunnerController {
           else void this.connect()
         },
         onRetry: () => { void this.connect() },
-        onReconfigure: () => { this.reconfigure = true; this.phase = 'form'; this.clearError(); this.render() },
+        onReconfigure: () => { this.reconfigureExisting() },
         onExistingEnable: () => { void this.enableExisting() },
         onExistingReauth: () => { void this.reauthorizeExisting() },
         onExistingRetry: () => { void this.retryExisting() },
@@ -1675,6 +1678,30 @@ export class McpRunnerController {
     this.render()
   }
 
+  private reconfigureExisting(): void {
+    const existing = this.findSameUrlRow()
+    if (existing !== undefined) {
+      const isOAuth = rowIsOAuth(existing)
+      const auth: McpLaunchAuth = isOAuth ? 'oauth' : extractTokenRef(existing) !== undefined ? 'bearer' : 'none'
+      const clientId = rowOAuthField(existing, 'clientId')
+      const scope = rowOAuthField(existing, 'scope')
+      this.form = {
+        ...this.form,
+        name: existing.name,
+        auth,
+        token: '',
+        clientId,
+        scope,
+        showOAuthAdvanced: isOAuth && (clientId !== '' || scope !== '' || this.spec?.hasUrlOAuthParams === true),
+      }
+    }
+    this.reconfigure = true
+    this.phase = 'form'
+    this.clearError()
+    this.oauthHighlight = false
+    this.render()
+  }
+
   selectAuth(auth: McpLaunchAuth): void {
     if (this.phase === 'connecting' || this.phase === 'connected') return
     this.form = { ...this.form, auth }
@@ -1749,7 +1776,8 @@ export class McpRunnerController {
       this.render()
       return
     }
-    const existingRow = sameUrl ?? (conflictRow !== undefined && form.overwriteChecked ? conflictRow : undefined)
+    const selectedExisting = sameUrl ?? (conflictRow !== undefined && form.overwriteChecked ? conflictRow : undefined)
+    const existingRow = selectedExisting !== undefined && selectedExisting.name === name ? selectedExisting : undefined
     if (form.auth === 'bearer' && form.token.trim() === '' && extractTokenRef(existingRow) === undefined) {
       this.errorKind = 'token-missing'
       this.phase = 'form'
@@ -1796,7 +1824,7 @@ export class McpRunnerController {
       await this.saveDraft(draft, existingRow?.id)
       op.saved = true
     } catch (error) {
-      if (op.cancelled || this.closed) return
+      if (op.failing || op.cancelled || this.closed) return
       this.activeOp = undefined
       this.phase = 'form'
       this.errorKind = isConflictError(error) ? 'save-conflict' : 'save-failed'
@@ -1806,7 +1834,7 @@ export class McpRunnerController {
     } finally {
       resolveSave?.()
     }
-    if (op.cancelled || this.closed || !this.pendingLaunch) {
+    if (op.failing || op.cancelled || this.closed || !this.pendingLaunch) {
       await this.cleanupNew(op)
       return
     }
@@ -1948,7 +1976,8 @@ export class McpRunnerController {
       return
     }
     op.oauthOpId = opId
-    const deadline = Date.now() + this.connectTimeoutMs
+    let deadline = Date.now() + this.connectTimeoutMs
+    let interactionDeadlineSet = false
     let lastDetail = ''
     for (;;) {
       if (op.cancelled || this.closed || !this.pendingLaunch) {
@@ -1961,8 +1990,9 @@ export class McpRunnerController {
       }
       const serverView = this.statusSeq > op.statusSeqAtSave ? this.statusFor(op.name) : undefined
       const accountEntry = this.findAccountEntry(op.name)
-      const authUrl = serverView?.authorization?.authorizationUrl ?? accountEntry?.operation?.authorizationUrl
-      if (typeof authUrl === 'string' && authUrl !== '') {
+      const authUrl = safeAuthorizationUrl(serverView?.authorization?.authorizationUrl)
+        ?? safeAuthorizationUrl(accountEntry?.operation?.authorizationUrl)
+      if (authUrl !== undefined) {
         if (!op.authUrlOpened) {
           op.authUrlOpened = true
           this.authUrl = authUrl
@@ -1978,6 +2008,10 @@ export class McpRunnerController {
       }
       const status = serverView?.status
       const phase = serverView?.authorization?.phase
+      if (!interactionDeadlineSet && (authUrl !== undefined || phase === 'waiting-browser')) {
+        interactionDeadlineSet = true
+        deadline = Date.now() + this.oauthInteractionTimeoutMs
+      }
       if (accountEntry?.operation !== undefined || phase === 'starting' || phase === 'waiting-browser' ||
         phase === 'exchanging' || phase === 'committing' || phase === 'authorized') {
         op.sawOAuthProgress = true
@@ -2103,11 +2137,13 @@ export class McpRunnerController {
   }
 
   private cleanupNew(op: ActiveOperation): Promise<void> {
-    if (!op.isNew || !op.saved || this.bridge === undefined) return Promise.resolve()
+    if (!op.isNew || this.bridge === undefined) return Promise.resolve()
     if (op.cleanupPromise !== undefined) return op.cleanupPromise
-    op.cleanedUp = true
     const bridge = this.bridge
     op.cleanupPromise = (async () => {
+      if (!op.saved && op.saveDone !== undefined) await op.saveDone
+      if (!op.saved) return
+      op.cleanedUp = true
       if (this.serversSeq <= op.serversSeqAtSave) {
         await this.waitForServersSince(op.serversSeqAtSave, this.rowTimeoutMs)
       }
@@ -2278,7 +2314,10 @@ export class McpRunnerController {
   private async retryExisting(): Promise<void> {
     const existing = this.findSameUrlRow()
     if (existing === undefined || this.bridge === undefined || this.closed) return
-    this.errorKind = undefined
+    const origin = this.specOrigin()
+    if (origin !== undefined) this.clearSignalsForOrigin(origin)
+    this.clearError()
+    this.authUrl = undefined
     this.reconfigure = true
     this.phase = 'connecting'
     this.render()

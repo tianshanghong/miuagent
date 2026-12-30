@@ -59,6 +59,7 @@ const initialGhRaw = initialSearchParams.get('gh')?.trim() ?? ''
 const initialMcpRaw = initialGhRaw === '' ? (initialSearchParams.get('mcp')?.trim() ?? '') : ''
 let skillLaunchPending = initialGhRaw !== ''
 let mcpLaunchPending = initialMcpRaw !== ''
+let lockConflict = false
 let sessionOpener: ((prompt: string) => void | Promise<void>) | undefined
 const sessionOpenerListeners = new Set<() => void>()
 let skillController: SkillRunnerController | undefined
@@ -379,6 +380,7 @@ if (initialMcpRaw !== '') {
     })
     mcpController = controller
     controller.mount()
+    if (lockConflict) controller.handleWorkerFrame({ t: 'dsh-web:lock-conflict' })
   }).catch((error: unknown) => {
     console.error('dsh-web: failed to load the MCP runner', error)
   })
@@ -387,6 +389,7 @@ if (initialMcpRaw !== '') {
 worker.addEventListener('message', (event: MessageEvent) => {
   const data = event.data as { t?: unknown; ok?: unknown; message?: unknown; origin?: unknown; root?: unknown; busy?: unknown } | null
   if (data === null || typeof data !== 'object' || typeof data.t !== 'string') return
+  if (data.t === 'dsh-web:lock-conflict') lockConflict = true
   if (skillController !== undefined && skillController.handleWorkerFrame(data)) return
   if (data.t === 'dsh-web:mcp-http-status' || data.t === 'dsh-web:mcp-cors-blocked'
     || data.t === 'dsh-web:mcp-cors-cleared' || data.t === 'dsh-web:ephemeral-mode'

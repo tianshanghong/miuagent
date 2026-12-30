@@ -2204,6 +2204,7 @@ async function mountReadyController(options: {
   readonly controllerOptions?: {
     readonly initTimeoutMs?: number
     readonly connectTimeoutMs?: number
+    readonly oauthInteractionTimeoutMs?: number
     readonly oauthEntryTimeoutMs?: number
     readonly successDelayMs?: number
     readonly rowTimeoutMs?: number
@@ -2221,6 +2222,7 @@ async function mountReadyController(options: {
     env: envHarness.env,
     initTimeoutMs: options.controllerOptions?.initTimeoutMs ?? 100,
     connectTimeoutMs: options.controllerOptions?.connectTimeoutMs ?? 40,
+    oauthInteractionTimeoutMs: options.controllerOptions?.oauthInteractionTimeoutMs ?? 600_000,
     oauthEntryTimeoutMs: options.controllerOptions?.oauthEntryTimeoutMs ?? 30,
     successDelayMs: options.controllerOptions?.successDelayMs ?? 5,
     rowTimeoutMs: options.controllerOptions?.rowTimeoutMs ?? 5,
@@ -2565,7 +2567,11 @@ describe('V2.10a MCP launch runner', () => {
   })
 
   it('auto-switches 401 with resource_metadata to OAuth and maps 404 to a precise non-MCP endpoint error', async () => {
-    const first = await mountReadyController({ controllerOptions: { connectTimeoutMs: 30, rowTimeoutMs: 2 } })
+    const switchDoc = new FakeMcpDocument()
+    const first = await mountReadyController({
+      envOptions: { document: switchDoc.asDocument() },
+      controllerOptions: { connectTimeoutMs: 30, rowTimeoutMs: 2 },
+    })
     const p1 = first.controller.connect()
     await tick()
     first.bridge.emitServers({
@@ -2584,6 +2590,8 @@ describe('V2.10a MCP launch runner', () => {
     expect(oauthView.error?.kind).toBe('oauth-required')
     expect(oauthView.focusTarget).toBe('connect')
     expect(first.bridge.calls.remove).toHaveLength(1)
+    expect(findMcpDom(switchDoc.body, 'oauth-highlight')).toHaveLength(1)
+    expect(findMcpDom(switchDoc.body, 'error')).toHaveLength(0)
 
     const second = await mountReadyController({ controllerOptions: { connectTimeoutMs: 30, rowTimeoutMs: 2 } })
     const p2 = second.controller.connect()
@@ -2834,6 +2842,7 @@ describe('V2.10a MCP launch runner', () => {
     expect(dcrView.focusTarget).toBe('client-id')
     expect(findMcpDom(dcrDoc.body, 'oauth-advanced-fields')).toHaveLength(1)
     expect(findMcpDom(dcrDoc.body, 'dcr-highlight')).toHaveLength(1)
+    expect(findMcpDom(dcrDoc.body, 'error')).toHaveLength(0)
     expect(findOneMcpDom(dcrDoc.body, 'client-id-input').focused).toBe(true)
     expect(dcr.bridge.calls.remove).toHaveLength(1)
     await dcrConnecting.catch(() => {})
@@ -2863,4 +2872,184 @@ describe('V2.10a MCP launch runner', () => {
     expect(controller.hasPendingLaunch()).toBe(false)
     expect(doc.keydownListeners.size).toBe(0)
   })
+
+  it('keeps waiting for browser OAuth interaction past discovery timeout once authorizationUrl/waiting-browser appears and rejects unsafe auth URLs', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller, bridge, envHarness } = await mountReadyController({
+      extra: { auth: 'oauth', name: 'oauth-slow' },
+      envOptions: { document: doc.asDocument() },
+      controllerOptions: {
+        connectTimeoutMs: 25,
+        oauthInteractionTimeoutMs: 160,
+        oauthEntryTimeoutMs: 30,
+        successDelayMs: 5,
+        rowTimeoutMs: 2,
+      },
+    })
+    const connecting = controller.connect()
+    await tick(5)
+    bridge.emitAccounts({ accounts: [{ key: 'mcp:oauth-slow' }] })
+    await waitForCondition(() => bridge.calls.startOAuth.length === 1)
+    bridge.emitStatus([{
+      name: 'oauth-slow',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'slow-attempt', phase: 'waiting-browser', authorizationUrl: 'javascript:alert(1)' },
+    }])
+    await tick(4)
+    expect(envHarness.state.windows).toEqual([])
+    expect(controller.getViewState().authUrl).toBeUndefined()
+    expect(findMcpDom(doc.body, 'auth-link')).toHaveLength(0)
+
+    const validUrl = 'https://auth.example/authorize?state=slow'
+    bridge.emitStatus([{
+      name: 'oauth-slow',
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: '' },
+      authorization: { id: 'slow-attempt', phase: 'waiting-browser', authorizationUrl: validUrl },
+    }])
+    await tick(4)
+    expect(envHarness.state.windows).toEqual([validUrl])
+    expect(findMcpDom(doc.body, 'auth-link')).toHaveLength(1)
+    await tick(55)
+    expect(controller.getViewState().phase).toBe('connecting')
+    expect(bridge.calls.cancelOAuth).toHaveLength(0)
+    expect(bridge.calls.remove).toHaveLength(0)
+    expect(envHarness.state.cleared).toBe(0)
+
+    bridge.emitStatus([{
+      name: 'oauth-slow',
+      status: { state: 'connected', toolCount: 1, connectedAt: 1 },
+      authorization: { id: 'slow-attempt', phase: 'authorized' },
+    }])
+    await connecting
+    await tick(10)
+    expect(envHarness.state.prompts).toEqual([buildMcpStarterPrompt('oauth-slow', 1, 'en')])
+    expect(controller.hasPendingLaunch()).toBe(false)
+
+    // Before authorizationUrl/waiting-browser, discovery still fails closed at connectTimeoutMs.
+    const discovery = await mountReadyController({
+      extra: { auth: 'oauth', name: 'oauth-discovery' },
+      controllerOptions: {
+        connectTimeoutMs: 25,
+        oauthInteractionTimeoutMs: 160,
+        oauthEntryTimeoutMs: 30,
+        successDelayMs: 2,
+        rowTimeoutMs: 1,
+      },
+    })
+    const discoveryConnecting = discovery.controller.connect()
+    await tick(5)
+    discovery.bridge.emitAccounts({ accounts: [{ key: 'mcp:oauth-discovery' }] })
+    await waitForCondition(() => discovery.bridge.calls.startOAuth.length === 1)
+    await tick(45)
+    expect(discovery.controller.getViewState().phase).toBe('form')
+    expect(discovery.controller.getViewState().error?.kind).toBe('oauth-failed')
+    expect(discovery.bridge.calls.remove).toHaveLength(1)
+    await discoveryConnecting.catch(() => {})
+  })
+
+  it('cleans up a newly saved row when mcp-cors-blocked arrives before saveServer resolves', async () => {
+    let resolveSave: ((value: unknown) => void) | undefined
+    const bridge = createBridgeHarness()
+    bridge.saveHandler = () => new Promise<unknown>(resolve => { resolveSave = resolve })
+    const { controller, envHarness } = await mountReadyController({
+      bridge,
+      controllerOptions: { connectTimeoutMs: 80, rowTimeoutMs: 5 },
+    })
+    const connecting = controller.connect()
+    await tick()
+    expect(bridge.calls.save).toHaveLength(1)
+    controller.handleWorkerFrame({ t: 'dsh-web:mcp-cors-blocked', origin: 'https://mcp-demo.example' })
+    await tick(4)
+    expect(controller.getViewState().phase).toBe('connecting')
+    resolveSave?.(undefined)
+    await tick(2)
+    bridge.emitServers({
+      available: true,
+      revision: 'rev-after-save',
+      servers: [{ id: 'row-late-cors', name: 'mcp-demo', state: 'on', raw: { url: 'https://mcp-demo.example/mcp' } }],
+    })
+    await waitForCondition(() => controller.getViewState().phase === 'cors')
+    await tick(4)
+    expect(bridge.calls.remove).toEqual([{ id: 'row-late-cors', revision: 'rev-after-save' }])
+    expect(envHarness.state.cleared).toBe(0)
+    await connecting.catch(() => {})
+  })
+
+  it('backfills existing names/auth/OAuth fields on Reconfigure and passes the old row id only when the name is unchanged', async () => {
+    const oauthDoc = new FakeMcpDocument()
+    const oauthExisting = await mountReadyController({
+      envOptions: { document: oauthDoc.asDocument() },
+      servers: {
+        available: true,
+        revision: 'rev-old',
+        servers: [{
+          id: 'old-oauth-row', name: 'my-demo', state: 'on',
+          raw: {
+            transport: 'streamable-http', url: 'https://mcp-demo.example/mcp',
+            oauth: { clientId: 'old-client', scope: 'old-scope' },
+          },
+        }],
+      },
+      statuses: [{ name: 'my-demo', status: { state: 'connected', toolCount: 2, connectedAt: 1 } }],
+    })
+    findOneMcpDom(oauthDoc.body, 'reconfigure').click()
+    expect(oauthExisting.controller.getViewState().form).toMatchObject({
+      name: 'my-demo', auth: 'oauth', clientId: 'old-client', scope: 'old-scope', showOAuthAdvanced: true,
+    })
+    await oauthExisting.controller.cancel()
+
+    const bearerRaw = {
+      transport: 'streamable-http', url: 'https://mcp-demo.example/mcp',
+      headers: { Authorization: 'Bearer ${credential:MCP_MY_DEMO_TOKEN}' },
+    }
+    // Go through the mounted controller's Reconfigure via the DOM to exercise the handler.
+    const bearerDoc = new FakeMcpDocument()
+    const existingBearerDoc = await mountReadyController({
+      envOptions: { document: bearerDoc.asDocument() },
+      servers: {
+        available: true,
+        revision: 'rev-old',
+        servers: [{ id: 'old-bearer-row', name: 'my-demo', state: 'on', raw: bearerRaw }],
+      },
+      statuses: [{ name: 'my-demo', status: { state: 'connected', toolCount: 2, connectedAt: 1 } }],
+      controllerOptions: { connectTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    findOneMcpDom(bearerDoc.body, 'reconfigure').click()
+    expect(existingBearerDoc.controller.getViewState().form.name).toBe('my-demo')
+    expect(existingBearerDoc.controller.getViewState().form.auth).toBe('bearer')
+    const keepingId = existingBearerDoc.controller.connect()
+    await tick()
+    expect(existingBearerDoc.bridge.calls.save).toHaveLength(1)
+    expect(existingBearerDoc.bridge.calls.save[0]?.id).toBe('old-bearer-row')
+    expect(existingBearerDoc.bridge.calls.save[0]?.draft.name).toBe('my-demo')
+    existingBearerDoc.bridge.emitStatus([{ name: 'my-demo', status: { state: 'connected', toolCount: 2, connectedAt: 1 } }])
+    await keepingId
+    await tick(10)
+    expect(existingBearerDoc.envHarness.state.prompts).toEqual([buildMcpStarterPrompt('my-demo', 2, 'en')])
+
+    const renameDoc = new FakeMcpDocument()
+    const renamed = await mountReadyController({
+      envOptions: { document: renameDoc.asDocument() },
+      servers: {
+        available: true,
+        revision: 'rev-old',
+        servers: [{ id: 'old-bearer-row', name: 'my-demo', state: 'on', raw: bearerRaw }],
+      },
+      statuses: [{ name: 'my-demo', status: { state: 'connected', toolCount: 2, connectedAt: 1 } }],
+      controllerOptions: { connectTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 2 },
+    })
+    findOneMcpDom(renameDoc.body, 'reconfigure').click()
+    renamed.controller.setFormValue({ name: 'renamed-demo', token: 'new-token' })
+    const newRow = renamed.controller.connect()
+    await tick()
+    expect(renamed.bridge.calls.save).toHaveLength(1)
+    expect(renamed.bridge.calls.save[0]?.id).toBeUndefined()
+    expect(renamed.bridge.calls.save[0]?.draft.name).toBe('renamed-demo')
+    renamed.bridge.emitStatus([{ name: 'my-demo', status: { state: 'connected', toolCount: 2, connectedAt: 1 } }])
+    renamed.bridge.emitStatus([{ name: 'renamed-demo', status: { state: 'connected', toolCount: 1, connectedAt: 1 } }])
+    await newRow
+    await tick(10)
+    expect(renamed.envHarness.state.prompts).toEqual([buildMcpStarterPrompt('renamed-demo', 1, 'en')])
+  })
+
 })
