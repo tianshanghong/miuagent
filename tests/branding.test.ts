@@ -1107,6 +1107,9 @@ describe('packed miuAgent brand assets', () => {
       'deepseek-account', 'ui-settings-account', 'ui-account-notifications',
       'session-log-deepseek', 'ui-settings-session-log', 'ui-message-feedback',
       'message-feedback', 'command-feedback',
+      'action-cards', 'client-ui-action-cards',
+      'creation-recommendations', 'client-ui-creation-recommendations',
+      'plugin-recommendations', 'client-ui-plugin-recommendations',
     ]) {
       expect(homePatch, disabledRow).toMatch(new RegExp(`id:\\s*${disabledRow}[\\s\\S]{0,160}?disabled:\\s*true`, 'u'))
     }
@@ -1118,6 +1121,9 @@ describe('packed miuAgent brand assets', () => {
     const clientText = new TextDecoder().decode(clientBytes)
     expect(clientText.startsWith('window.__ModuleLoader__.load(')).toBe(true)
     expect(clientText).toContain("id: 'miuagent-branding'")
+    expect(clientText).toContain('span:has(+ [data-presented-files-row])')
+    expect(clientText).toContain('[data-connectors] > ul:has(> [data-connector])')
+    expect(clientText).toContain('[data-connectors]:has(> ul > [data-connector]) > div:first-child > h3')
     expect(entries.has('node_modules/miuagent-branding/lib/index.js')).toBe(true)
     const officialBundlesSource = new TextDecoder().decode(
       entries.get('node_modules/@deepseek-ai/dsh-official-bundles/lib/index.js'),

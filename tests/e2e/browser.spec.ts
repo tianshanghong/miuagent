@@ -1303,6 +1303,7 @@ test('3. second tab hits navigator.locks conflict and shows the minimal banner',
   await expect(launcherSettings).not.toContainText('Upload session log')
   await expect(launcherSettings).not.toContainText('Sign in to DeepSeek')
   await launcherSettings.getByRole('button', { name: 'General', exact: true }).click()
+  await expect(launcherSettings).not.toContainText('Personalized recommendations')
   await launcherSettings.getByRole('button', { name: 'English', exact: true }).click()
   await page.getByRole('menuitem', { name: '中文' }).click()
   await expect(page.getByText('本地备份', { exact: true })).toBeVisible({ timeout: 20_000 })
@@ -3549,16 +3550,25 @@ test('22. browser-native OAuth 2.1 + PKCE MCP connects, refreshes after reload, 
     await expect(accountAfterReload).toHaveAttribute('data-connector-account', 'disconnected', { timeout: 30_000 })
     await expect(accountAfterReload.getByRole('button', { name: 'Connect', exact: true })).toBeVisible({ timeout: 30_000 })
 
-    // Desktop-only official CLI connector install surfaces an honest sandbox boundary error.
+    // Official desktop-only connectors are hidden while custom MCP management remains visible.
     await bootAfterReload(oauthPage)
     await openConnectorsTab(oauthPage)
-    const feishuRow = oauthPage.locator('[data-connector="feishu"]')
-    await expect(feishuRow).toBeVisible({ timeout: 30_000 })
-    const installButton = feishuRow.getByRole('button', { name: /Install Feishu/i })
-    await expect(installButton).toBeVisible({ timeout: 30_000 })
-    await installButton.click()
+    await expect(oauthPage.locator('[data-connector="feishu"]')).toBeHidden({ timeout: 30_000 })
+    await expect(oauthPage.locator('[data-connector="linear"]')).toBeHidden({ timeout: 30_000 })
+    await expect(oauthPage.locator('[data-custom-servers]')).toBeVisible({ timeout: 30_000 })
+    await expect(oauthPage.getByRole('button', { name: /Add MCP server/i })).toBeVisible({ timeout: 30_000 })
+
+    // Installing a desktop-only npm/CLI plugin via Add plugin still surfaces an honest sandbox boundary error.
+    await oauthPage.getByRole('tab', { name: /Installed/i }).first().click()
+    const addPluginButton = oauthPage.getByRole('button', { name: 'Add plugin', exact: true })
+    await expect(addPluginButton).toBeVisible({ timeout: 30_000 })
+    await addPluginButton.click()
     const installDialog = oauthPage.getByRole('dialog')
     await expect(installDialog).toBeVisible({ timeout: 15_000 })
+    const specInput = installDialog.locator('input[data-modal-autofocus]')
+    await expect(specInput).toBeVisible({ timeout: 15_000 })
+    await specInput.fill('@deepseek-ai/dsh-linear')
+    await specInput.press('Enter')
     const confirmInstall = installDialog.getByRole('button', { name: 'Install', exact: true })
     if (await confirmInstall.isVisible().catch(() => false)) await confirmInstall.click()
     await expect.poll(async () => (await oauthPage.locator('body').innerText()).includes('Desktop-only plugin:'), {
