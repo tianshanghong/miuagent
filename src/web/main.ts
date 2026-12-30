@@ -306,6 +306,7 @@ if (initialGhRaw !== '') {
     skillController = controller
     controller.mount()
     if (workerConnected) controller.markWorkerReady()
+    if (lockConflict) controller.markLockConflict()
   }).catch((error: unknown) => {
     console.error('dsh-web: failed to load the skill runner', error)
   })
@@ -479,6 +480,7 @@ worker.addEventListener('message', (event: MessageEvent) => {
     return
   }
   if (data.t === 'dsh-web:lock-conflict') {
+    skillController?.markLockConflict()
     showBanner('lock-conflict', locale => ({ message: formatLockConflictBanner(locale) }))
   }
 })
@@ -488,7 +490,17 @@ navigator.storage?.persist?.().catch(() => {})
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') worker.postMessage({ t: 'dsh-web:flush' })
 })
-window.addEventListener('pagehide', () => { worker.postMessage({ t: 'dsh-web:flush' }) })
+window.addEventListener('pagehide', (event) => {
+  if (event.persisted) worker.terminate()
+  else worker.postMessage({ t: 'dsh-web:flush' })
+})
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) {
+    reloadBypass = true
+    setBusyGuard(false)
+    window.location.reload()
+  }
+})
 
 // The tunnel's client throws on unknown frame types. Give connectWorkerHost a
 // filtered view of the same worker so the shell's own dsh-web:* frames reach
@@ -520,9 +532,14 @@ try {
   // the Host Worker before the boot init frame is sent.
   await mcpBridge.initialize()
   const { tunnel } = await connectWorkerHost(tunnelWorker, { image })
-  installOAuthCallbackBridge(tunnel, { origin: window.location.origin })
+  if (lockConflict) {
+    lockConflict = false
+    clearBannerIfKind('lock-conflict')
+    mcpController?.clearLockConflict()
+  }
   workerConnected = true
   skillController?.markWorkerReady()
+  installOAuthCallbackBridge(tunnel, { origin: window.location.origin })
   // The session export client uses raw window.fetch / <a download>; route only
   // its same-origin export routes through the Worker tunnel.
   installTunnelBridge(tunnel, {

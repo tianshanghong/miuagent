@@ -107,6 +107,7 @@ export interface SkillCollectionViewState {
   readonly failedCount: number
   readonly canInstall: boolean
   readonly preparing: boolean
+  readonly lockConflict?: boolean
   readonly hasMountedFolders: boolean
   readonly ephemeral: boolean
   readonly unavailableExpanded: boolean
@@ -203,6 +204,10 @@ const COPY: Record<string, CopyEntry> = {
   skippedNotice: { en: 'Skipped {count} unsupported or oversized file(s): {names}', zh: '已跳过 {count} 个不支持或超限文件：{names}' },
   progress: { en: 'Installing {current} / {total}: {name}…', zh: '正在安装 {current} / {total}：{name}…' },
   preparing: { en: 'Preparing workspace…', zh: '正在初始化本地工作区…' },
+  lockConflict: {
+    en: 'Another tab is already running miuAgent. Close the other tab and reload, or close this card.',
+    zh: '检测到另一个标签页正在运行 miuAgent，请关闭旧标签页后刷新重试，或关闭此卡片。',
+  },
   installing: { en: 'Installing…', zh: '正在安装…' },
   install: { en: 'Install selected ({count})', zh: '安装所选（{count}）' },
   retryFailed: { en: 'Retry failed ({count})', zh: '重试失败项（{count}）' },
@@ -793,8 +798,9 @@ function syncDom(doc: Document, refs: CardRefs, state: SkillCollectionViewState,
   if (badgeCopied) refs.badge.setAttribute('data-copied', 'true')
   else refs.badge.removeAttribute('data-copied')
 
+  const lockConflict = state.lockConflict === true
   setHidden(refs.oversize, !state.oversize)
-  setHidden(refs.checking, !state.conflictCheckPending)
+  setHidden(refs.checking, lockConflict || !state.conflictCheckPending)
   setHidden(refs.checkFailed, !state.conflictCheckFailed)
   setHidden(refs.conflictBox, !state.hasConflictsSelected)
   if (state.hasConflictsSelected) {
@@ -884,10 +890,19 @@ function syncDom(doc: Document, refs: CardRefs, state: SkillCollectionViewState,
       })
   }
   const failedSelected = state.rows.filter(row => row.kind === 'available' && row.failedMessage !== undefined)
-  setHidden(refs.errorBox, failedSelected.length === 0)
-  if (failedSelected.length > 0) {
-    const lines = failedSelected.map(row => `${row.name}: ${row.failedMessage ?? ''}`)
-    refs.errorBox.textContent = lines.join(' · ')
+  if (lockConflict) {
+    setHidden(refs.errorBox, false)
+    refs.errorBox.setAttribute('data-lock-conflict', 'true')
+    refs.errorBox.textContent = tr(locale, 'lockConflict')
+  } else {
+    refs.errorBox.removeAttribute('data-lock-conflict')
+    setHidden(refs.errorBox, failedSelected.length === 0)
+    if (failedSelected.length > 0) {
+      const lines = failedSelected.map(row => `${row.name}: ${row.failedMessage ?? ''}`)
+      refs.errorBox.textContent = lines.join(' · ')
+    } else {
+      refs.errorBox.textContent = ''
+    }
   }
 
   setDisabled(refs.cancel, state.installing)
@@ -896,18 +911,19 @@ function syncDom(doc: Document, refs: CardRefs, state: SkillCollectionViewState,
   setDisabled(
     refs.retryFailed,
     state.installing
+      || lockConflict
       || state.conflictCheckPending
       || state.conflictCheckFailed
       || (state.hasConflictsSelected && !state.overwriteChecked),
   )
   setHidden(refs.openWorkspace, !(state.installedCount > 0 && !state.installing))
   refs.openWorkspace.textContent = tr(locale, 'openWorkspace', { count: String(state.installedCount) })
-  refs.install.textContent = state.preparing
+  refs.install.textContent = state.preparing && !lockConflict
     ? tr(locale, 'preparing')
     : state.installing
       ? tr(locale, 'installing')
       : tr(locale, 'install', { count: String(state.selectedCount) })
-  setDisabled(refs.install, state.preparing || state.installing || !state.canInstall)
+  setDisabled(refs.install, lockConflict || state.preparing || state.installing || !state.canInstall)
   void availableVisible
 }
 

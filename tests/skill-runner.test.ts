@@ -1352,6 +1352,39 @@ describe('SkillRunnerController', () => {
     controller.handleWorkerFrame({ t: 'dsh-web:skill-install-result', reqId: installFrame.reqId, ok: true })
     expect(harness.opened).toEqual([buildSkillStarterPrompt('admin-tool', false, 'en')])
   })
+  it('shows single-skill lock conflict copy and self-heals when markWorkerReady follows', async () => {
+    const harness = createControllerHarness()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills/invoice-demo',
+      env: harness.env,
+      fetch: mockFetch(demoFetchHandler()).fetch,
+    })
+    controller.mount()
+    await flush()
+    expect(findOneByLaunch(harness.doc.body, 'title').textContent).toBe('invoice-demo')
+    controller.markLockConflict()
+    const lockBox = findOneByLaunch(harness.doc.body, 'lock-conflict')
+    expect(lockBox.textContent).toBe(
+      'Another tab is already running miuAgent. Close the other tab and reload, or close this card.',
+    )
+    expect(lockBox.className).toBe('dsh-skill-launch-error')
+    expect(findByLaunch(harness.doc.body, 'conflict-pending')).toHaveLength(0)
+    const lockedInstall = findOneByLaunch(harness.doc.body, 'install') as unknown as FakeElement
+    expect(lockedInstall.disabled).toBe(true)
+    expect(lockedInstall.textContent).toBe('Install & Open')
+    expect(harness.frames).toHaveLength(0)
+
+    controller.markWorkerReady()
+    expect(findByLaunch(harness.doc.body, 'lock-conflict')).toHaveLength(0)
+    const exists = harness.frames.find(frame => frame.t === 'dsh-web:skill-exists')
+    expect(exists).toBeDefined()
+    expect(findByLaunch(harness.doc.body, 'conflict-pending')).toHaveLength(1)
+    controller.handleWorkerFrame({
+      t: 'dsh-web:skill-exists-result', reqId: exists!.reqId, exists: false, existingFiles: [],
+    })
+    harness.registerOpener()
+    expect((findOneByLaunch(harness.doc.body, 'install') as unknown as FakeElement).disabled).toBe(false)
+  })
 })
 
 // ── Worker installer and control-router isolation ───────────────────────────
@@ -2406,6 +2439,54 @@ describe('V2.11 skill collection validation and fetching', () => {
     rejectCompanion?.(new Error('late rejection'))
     await flush()
     expect(harness.clearGh).toBe(1)
+  })
+  it('shows collection lock conflict, disables install/retry, and self-heals on markWorkerReady', async () => {
+    const harness = createControllerHarness()
+    const controller = new SkillRunnerController({
+      rawGh: 'demo/repo/main/skills',
+      env: harness.env,
+      fetch: mockFetch(collectionFetchHandler()).fetch,
+    })
+    controller.mount()
+    await flush()
+    const dialog = findOneByLaunch(harness.doc.body, 'collection-dialog')
+    controller.markLockConflict()
+    expect(controller.getCollectionViewState()).toMatchObject({
+      lockConflict: true,
+      conflictCheckPending: false,
+      preparing: false,
+      canInstall: false,
+    })
+    const errorBox = findOneCollection(dialog, 'error')
+    expect(errorBox.hidden).toBe(false)
+    expect(errorBox.getAttribute('data-lock-conflict')).toBe('true')
+    expect(errorBox.textContent).toBe(
+      'Another tab is already running miuAgent. Close the other tab and reload, or close this card.',
+    )
+    expect(findOneCollection(dialog, 'checking-notice').hidden).toBe(true)
+    const lockedInstall = findOneCollection(dialog, 'install') as unknown as FakeElement
+    expect(lockedInstall.disabled).toBe(true)
+    expect(lockedInstall.textContent).toBe('Install selected (2)')
+    expect((findOneCollection(dialog, 'retry-failed') as unknown as FakeElement).disabled).toBe(true)
+
+    controller.markWorkerReady()
+    expect(controller.getCollectionViewState()).toMatchObject({
+      lockConflict: false,
+      conflictCheckPending: true,
+      preparing: false,
+    })
+    expect(errorBox.hidden).toBe(true)
+    expect(errorBox.getAttribute('data-lock-conflict')).toBeNull()
+    expect(findOneCollection(dialog, 'checking-notice').hidden).toBe(false)
+    const existsFrames = harness.frames.filter(frame => frame.t === 'dsh-web:skill-exists')
+    expect(existsFrames).toHaveLength(2)
+    for (const frame of existsFrames) {
+      controller.handleWorkerFrame({
+        t: 'dsh-web:skill-exists-result', reqId: frame.reqId, exists: false, existingFiles: [],
+      })
+    }
+    harness.registerOpener()
+    expect((findOneCollection(dialog, 'install') as unknown as FakeElement).disabled).toBe(false)
   })
 })
 

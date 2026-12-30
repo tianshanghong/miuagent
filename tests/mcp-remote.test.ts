@@ -3076,6 +3076,23 @@ describe('V2.10a MCP launch runner', () => {
   })
 
 
+  it('clears the lock conflict phase through clearLockConflict() and returns to the form', async () => {
+    const doc = new FakeMcpDocument()
+    const { controller } = await mountReadyController({
+      envOptions: { document: doc.asDocument() },
+    })
+    expect(controller.getViewState().phase).toBe('form')
+    expect(controller.handleWorkerFrame({ t: 'dsh-web:lock-conflict' })).toBe(true)
+    expect(controller.getViewState().phase).toBe('locked')
+    expect(findOneMcpDom(doc.body, 'locked-notice').textContent).toContain('Another tab is already running')
+    controller.clearLockConflict()
+    expect(controller.getViewState().phase).toBe('form')
+    expect(findMcpDom(doc.body, 'locked-notice')).toHaveLength(0)
+    controller.clearLockConflict()
+    expect(controller.getViewState().phase).toBe('form')
+    await controller.cancel()
+  })
+
   it('copies the MCP endpoint URL from the locked card without a redundant disabled button and ships spacing/banner/dark-safe styles', async () => {
     const doc = new FakeMcpDocument()
     const { controller } = await mountReadyController({

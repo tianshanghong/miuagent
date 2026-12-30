@@ -1371,6 +1371,13 @@ export class McpRunnerController {
     return this.viewState()
   }
 
+  clearLockConflict(): void {
+    if (this.spec === undefined || !this.locked) return
+    this.locked = false
+    this.recomputePhase()
+    this.render()
+  }
+
   private specOrigin(): string | undefined {
     if (this.spec === undefined) return undefined
     try { return new URL(this.spec.url).origin } catch { return undefined }

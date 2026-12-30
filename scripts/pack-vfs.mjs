@@ -200,6 +200,7 @@ const overrides = [
   ['harness-dev-context', () => ({ id: 'harness-dev-context', disabled: true })],
   ['ui-brand-official', () => ({ id: 'ui-brand-official', disabled: true })],
   ['credentials', () => ({ id: 'credentials', disabled: true })],
+  ['remote-connection', () => ({ id: 'remote-connection', disabled: true })],
 ]
 
 const homePatch = []

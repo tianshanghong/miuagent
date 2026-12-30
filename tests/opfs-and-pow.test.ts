@@ -10,6 +10,9 @@ import {
   isOpfsExcludedRelativePath, isPlatformConfigRelativePath, openOpfs, opfsPathFor, parseAndValidateBackup, snapshotVfsToTarGz,
 } from '../src/worker/opfs.ts'
 import { LocalBackupClient } from '../src/web/local-backup.ts'
+import {
+  acquireWriterLock, WRITER_LOCK_CONFLICT_DELAY_MS, WRITER_LOCK_NAME, type WriterLockManager,
+} from '../src/worker/writer-lock.ts'
 import type { PageToWorkerFrame } from '../src/shared/protocol.ts'
 import { getVaultSnapshot, sanitizeCredentialsText, scrubCredentialsText, setByokApiKey, type CredentialScrubState } from '../src/worker/vault.ts'
 import { VFS_INTEGRITY, WASM_INTEGRITY } from '../src/generated/vfs-integrity.ts'
@@ -54,6 +57,217 @@ describe('SHA-256 proof of work', () => {
     await expect(solvePow('nonce', -1)).rejects.toThrow(RangeError)
     expect(await verifyPow('nonce', 999, '1')).toBe(false)
     expect(await verifyPow('nonce', 4, '')).toBe(false)
+  })
+})
+
+describe('writer lock onboarding', () => {
+  interface FakeLockEntry {
+    readonly name: string
+    readonly options: LockOptions
+    readonly callback: (lock: Lock | null) => Promise<void> | void
+    readonly resolve: (value: unknown) => void
+    readonly reject: (error: unknown) => void
+    aborted: boolean
+    started: boolean
+  }
+
+  class FakeWriterLockManager implements WriterLockManager {
+    active: FakeLockEntry | undefined
+    readonly queue: FakeLockEntry[] = []
+    readonly calls: Array<{ readonly name: string; readonly options: LockOptions }> = []
+
+    request(
+      name: string,
+      options: LockOptions,
+      callback: (lock: Lock | null) => Promise<void> | void,
+    ): Promise<unknown> {
+      this.calls.push({ name, options })
+      return new Promise((resolve, reject) => {
+        const entry: FakeLockEntry = { name, options, callback, resolve, reject, aborted: false, started: false }
+        options.signal?.addEventListener('abort', () => {
+          if (entry.started) return
+          entry.aborted = true
+          const index = this.queue.indexOf(entry)
+          if (index >= 0) this.queue.splice(index, 1)
+          if (this.active === entry) {
+            this.active = undefined
+            this.drain()
+          }
+          reject(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+        if (this.active === undefined) {
+          this.active = entry
+          this.schedule(entry)
+        } else {
+          this.queue.push(entry)
+        }
+      })
+    }
+
+    private schedule(entry: FakeLockEntry): void {
+      queueMicrotask(() => {
+        if (entry.aborted || this.active !== entry) return
+        entry.started = true
+        Promise.resolve().then(() => entry.callback({} as Lock)).then(
+          value => {
+            if (this.active === entry) this.active = undefined
+            entry.resolve(value)
+            this.drain()
+          },
+          error => {
+            if (this.active === entry) this.active = undefined
+            entry.reject(error)
+            this.drain()
+          },
+        )
+      })
+    }
+
+    private drain(): void {
+      const next = this.queue.shift()
+      if (next === undefined || next.aborted) {
+        if (next !== undefined) this.drain()
+        return
+      }
+      this.active = next
+      this.schedule(next)
+    }
+  }
+
+  const tick = (ms = 0): Promise<void> => new Promise(resolvePromise => setTimeout(resolvePromise, ms))
+
+  it('acquires immediately when idle and holds until release', async () => {
+    const lockManager = new FakeWriterLockManager()
+    const onAcquired = vi.fn()
+    const onConflict = vi.fn()
+    const onError = vi.fn()
+    const handle = acquireWriterLock({ lockManager, onAcquired, onConflict, onError })
+    await tick()
+    expect(onAcquired).toHaveBeenCalledTimes(1)
+    expect(lockManager.calls[0]?.name).toBe(WRITER_LOCK_NAME)
+    expect(lockManager.calls[0]?.name).toBe('dsh-opfs-writer')
+    expect(lockManager.calls[0]?.options.signal).toBeInstanceOf(AbortSignal)
+    expect(lockManager.active).toBeDefined()
+    await tick(WRITER_LOCK_CONFLICT_DELAY_MS + 20)
+    expect(onConflict).not.toHaveBeenCalled()
+    expect(onError).not.toHaveBeenCalled()
+    handle.release()
+    await tick()
+    expect(lockManager.active).toBeUndefined()
+    expect(onConflict).not.toHaveBeenCalled()
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('hands off within the conflict window without reporting a conflict', async () => {
+    const lockManager = new FakeWriterLockManager()
+    const firstAcquired = vi.fn()
+    const first = acquireWriterLock({ lockManager, conflictDelayMs: 30, onAcquired: firstAcquired })
+    await tick()
+    expect(firstAcquired).toHaveBeenCalledTimes(1)
+    const secondAcquired = vi.fn()
+    const secondConflict = vi.fn()
+    const secondError = vi.fn()
+    const second = acquireWriterLock({
+      lockManager, conflictDelayMs: 30,
+      onAcquired: secondAcquired, onConflict: secondConflict, onError: secondError,
+    })
+    await tick(5)
+    expect(secondAcquired).not.toHaveBeenCalled()
+    expect(lockManager.queue).toHaveLength(1)
+    first.release()
+    await tick(5)
+    expect(secondAcquired).toHaveBeenCalledTimes(1)
+    expect(secondConflict).not.toHaveBeenCalled()
+    await tick(40)
+    expect(secondConflict).not.toHaveBeenCalled()
+    expect(secondError).not.toHaveBeenCalled()
+    second.release()
+  })
+
+  it('reports conflict after the delay while remaining queued and starts once the lock is released', async () => {
+    const lockManager = new FakeWriterLockManager()
+    const first = acquireWriterLock({ lockManager, conflictDelayMs: 30, onAcquired: () => {} })
+    await tick()
+    const secondAcquired = vi.fn()
+    const secondConflict = vi.fn()
+    const secondError = vi.fn()
+    const second = acquireWriterLock({
+      lockManager, conflictDelayMs: 15,
+      onAcquired: secondAcquired, onConflict: secondConflict, onError: secondError,
+    })
+    await tick(25)
+    expect(secondConflict).toHaveBeenCalledTimes(1)
+    expect(secondAcquired).not.toHaveBeenCalled()
+    first.release()
+    await tick(5)
+    expect(secondAcquired).toHaveBeenCalledTimes(1)
+    expect(secondConflict).toHaveBeenCalledTimes(1)
+    expect(secondError).not.toHaveBeenCalled()
+    second.release()
+  })
+
+  it('releases a queued waiter without false conflict or errors', async () => {
+    const lockManager = new FakeWriterLockManager()
+    const first = acquireWriterLock({ lockManager, conflictDelayMs: 30, onAcquired: () => {} })
+    await tick()
+    const secondAcquired = vi.fn()
+    const secondConflict = vi.fn()
+    const secondError = vi.fn()
+    const second = acquireWriterLock({
+      lockManager, conflictDelayMs: 15,
+      onAcquired: secondAcquired, onConflict: secondConflict, onError: secondError,
+    })
+    await tick()
+    expect(lockManager.queue).toHaveLength(1)
+    second.release()
+    second.release()
+    await tick(25)
+    expect(secondAcquired).not.toHaveBeenCalled()
+    expect(secondConflict).not.toHaveBeenCalled()
+    expect(secondError).not.toHaveBeenCalled()
+    expect(lockManager.calls[1]?.options.signal?.aborted).toBe(true)
+    first.release()
+  })
+
+  it('releases the lock automatically when release happens during startup', async () => {
+    const lockManager = new FakeWriterLockManager()
+    let finishBoot: (() => void) | undefined
+    const started = vi.fn(() => new Promise<void>(resolvePromise => { finishBoot = resolvePromise }))
+    const onConflict = vi.fn()
+    const onError = vi.fn()
+    const handle = acquireWriterLock({
+      lockManager, conflictDelayMs: 15,
+      onAcquired: started, onConflict, onError,
+    })
+    await tick()
+    expect(started).toHaveBeenCalledTimes(1)
+    expect(lockManager.active).toBeDefined()
+    handle.release()
+    await tick(25)
+    expect(onConflict).not.toHaveBeenCalled()
+    expect(lockManager.active).toBeDefined()
+    finishBoot?.()
+    await tick()
+    expect(lockManager.active).toBeUndefined()
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('reports boot errors and releases the lock when onAcquired throws', async () => {
+    const lockManager = new FakeWriterLockManager()
+    const failure = new Error('boot failed')
+    const onError = vi.fn()
+    const onConflict = vi.fn()
+    const handle = acquireWriterLock({
+      lockManager, conflictDelayMs: 15,
+      onAcquired: () => { throw failure },
+      onError, onConflict,
+    })
+    await tick()
+    expect(onError).toHaveBeenCalledWith(failure)
+    expect(lockManager.active).toBeUndefined()
+    await tick(25)
+    expect(onConflict).not.toHaveBeenCalled()
+    handle.release()
   })
 })
 

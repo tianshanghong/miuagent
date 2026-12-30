@@ -1110,6 +1110,7 @@ describe('packed miuAgent brand assets', () => {
       'action-cards', 'client-ui-action-cards',
       'creation-recommendations', 'client-ui-creation-recommendations',
       'plugin-recommendations', 'client-ui-plugin-recommendations',
+      'remote-connection',
     ]) {
       expect(homePatch, disabledRow).toMatch(new RegExp(`id:\\s*${disabledRow}[\\s\\S]{0,160}?disabled:\\s*true`, 'u'))
     }

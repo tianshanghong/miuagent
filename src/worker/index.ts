@@ -27,6 +27,7 @@ import {
 import { gzipBytes, isCredentialsPath, openOpfs, snapshotVfsToTarGz, type OpfsPersistence } from './opfs.ts'
 import { LocalMountHost } from './local-mount-host.ts'
 import { checkSkillExists, installSkillToVfs } from './skill-installer.ts'
+import { acquireWriterLock, WRITER_LOCK_NAME } from './writer-lock.ts'
 import {
   applyPyodideWriteback, buildPyodideSnapshot, createPyodideAssetLoader, installTmpAlias, resolvePyodideGrants,
   sanitizePyodideEnv, type PyodideAssetLoader, type PyodidePolicy, type PyodideVfs,
@@ -687,25 +688,12 @@ async function handleInit(data: { image: string }): Promise<void> {
   const realFetch = globalThis.fetch.bind(globalThis)
 
   const lockManager = (navigator as Navigator & { locks?: LockManager }).locks
-  if (lockManager === undefined || typeof lockManager.request !== 'function') {
-    await bootHost(data, origin, realFetch)
-    return
-  }
-  void lockManager.request('dsh-opfs-writer', { ifAvailable: true }, async (lock) => {
-    if (lock === null) {
-      notify({ t: 'dsh-web:lock-conflict' })
-      return
-    }
-    try {
-      await bootHost(data, origin, realFetch)
-    } catch (error) {
-      console.error('dsh-web worker: host boot failed', error)
-      return
-    }
-    // Hold the writer lock for the Worker's lifetime.
-    await new Promise<void>(() => {})
-  }).catch((error: unknown) => {
-    console.error('dsh-web worker: lock request failed', error)
+  acquireWriterLock({
+    lockManager,
+    lockName: WRITER_LOCK_NAME,
+    onAcquired: () => bootHost(data, origin, realFetch),
+    onConflict: () => { notify({ t: 'dsh-web:lock-conflict' }) },
+    onError: (error) => { console.error('dsh-web worker: host boot or lock failed', error) },
   })
 }
 

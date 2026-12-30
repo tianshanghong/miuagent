@@ -1100,6 +1100,7 @@ export interface SkillLaunchViewState {
   readonly preparing?: boolean
   readonly installError?: string
   readonly canInstall?: boolean
+  readonly lockConflict?: boolean
 }
 
 export interface SkillLaunchModalOptions {
@@ -1210,6 +1211,7 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     footerGuide: 'Runs locally · Daily free allowance · Private key isolation',
     cloudSandbox: 'Cloud Sandbox Pro',
     errorTitle: 'Skill load failed',
+    lockConflict: 'Another tab is already running miuAgent. Close the other tab and reload, or close this card.',
   }
   const zh: Record<string, string> = {
     loadingTitle: '正在加载 Skill…',
@@ -1232,6 +1234,7 @@ function copyFor(locale: EarlyAccessLocale, key: string): string {
     footerGuide: '本地运行 · 每日免费额度 · 私密 Key 隔离',
     cloudSandbox: 'Cloud Sandbox Pro',
     errorTitle: 'Skill 加载失败',
+    lockConflict: '检测到另一个标签页正在运行 miuAgent，请关闭旧标签页后刷新重试，或关闭此卡片。',
   }
   return (locale === 'zh' ? zh : en)[key] ?? en[key] ?? key
 }
@@ -1424,9 +1427,14 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
       class: 'dsh-skill-launch-error', role: 'alert', 'data-miuagent-skill-launch': 'install-error',
     }, state.installError))
   }
+  if (state.lockConflict === true) {
+    body.appendChild(createElement(doc, 'div', {
+      class: 'dsh-skill-launch-error', role: 'alert', 'data-miuagent-skill-launch': 'lock-conflict',
+    }, copyFor(locale, 'lockConflict')))
+  }
 
   const conflict = state.conflict
-  if (conflict !== undefined && conflict.checkPending) {
+  if (conflict !== undefined && conflict.checkPending && state.lockConflict !== true) {
     body.appendChild(createElement(doc, 'p', {
       class: 'dsh-skill-launch-notice', 'data-miuagent-skill-launch': 'conflict-pending',
     }, locale === 'zh' ? '正在检查同名 Skill…' : 'Checking for an existing skill…'))
@@ -1479,14 +1487,17 @@ function buildLaunchCard(doc: Document, options: SkillLaunchModalOptions): HTMLE
     type: 'button',
     class: 'dsh-skill-launch-button dsh-skill-launch-button-primary',
     'data-miuagent-skill-launch': 'install',
-  }, state.preparing === true
+  }, state.preparing === true && state.lockConflict !== true
     ? (locale === 'zh' ? '正在初始化本地工作区…' : 'Preparing workspace…')
     : state.installing === true
       ? (locale === 'zh' ? '正在安装…' : 'Installing…')
       : copyFor(locale, 'install')) as HTMLButtonElement
-  setButtonDisabled(installButton, state.canInstall !== true || state.installing === true || state.preparing === true)
+  setButtonDisabled(
+    installButton,
+    state.canInstall !== true || state.installing === true || state.preparing === true || state.lockConflict === true,
+  )
   installButton.addEventListener('click', () => {
-    if (state.canInstall !== true || state.installing === true) return
+    if (state.canInstall !== true || state.installing === true || state.lockConflict === true) return
     options.onInstall(conflict !== undefined && conflict.exists && conflict.checked)
   })
   appendAll(actions, [cancelButton, installButton])
@@ -1666,6 +1677,7 @@ export class SkillRunnerController {
   private loadSeq = 0
   private pendingLaunch = true
   private workerReady = false
+  private lockConflict = false
   private openerReady = false
   private requestSeq = 0
   private readonly pendingRequests = new Map<number, PendingWorkerRequest>()
@@ -1729,7 +1741,13 @@ export class SkillRunnerController {
     if (this.mounted) this.render()
   }
 
+  markLockConflict(): void {
+    this.lockConflict = true
+    this.render()
+  }
+
   markWorkerReady(): void {
+    this.lockConflict = false
     this.workerReady = true
     if (this.mode === 'collection') this.requestCollectionExistsChecks()
     else this.maybeRequestConflictCheck()
@@ -1741,6 +1759,7 @@ export class SkillRunnerController {
     const canInstall = this.mode === 'single'
       && this.state.status === 'ready'
       && this.workerReady
+      && !this.lockConflict
       && this.openerReady
       && this.state.installing !== true
       && conflict !== undefined
@@ -1748,7 +1767,8 @@ export class SkillRunnerController {
       && !(conflict.exists && !conflict.checked)
     return {
       ...this.state,
-      preparing: this.state.status === 'ready' && !this.workerReady,
+      lockConflict: this.lockConflict,
+      preparing: this.state.status === 'ready' && !this.workerReady && !this.lockConflict,
       canInstall,
     }
   }
@@ -2129,7 +2149,7 @@ export class SkillRunnerController {
     const selectedKnownBytes = selectedRows.reduce((sum, row) => sum + row.knownBytes, 0)
     const oversize = selectedKnownBytes > SKILL_COLLECTION_MAX_TOTAL_BYTES
     const hasConflictsSelected = selectedRows.some(row => row.exists)
-    const conflictCheckPending = this.workerReady && selectedRows.some(row => row.checkPending)
+    const conflictCheckPending = !this.lockConflict && this.workerReady && selectedRows.some(row => row.checkPending)
     const conflictCheckFailed = selectedRows.some(row => row.checkError !== undefined)
     const visibleAvailable = availableRows.filter(row => !row.hidden && !row.installed)
     const allVisibleSelected = visibleAvailable.length > 0 && visibleAvailable.every(row => row.selected)
@@ -2137,9 +2157,10 @@ export class SkillRunnerController {
       .filter(skill => this.collectionRuntime(skill.relDir).installed)
       .map(skill => skill.name)
     const failedCount = availableRows.filter(row => row.failedMessage !== undefined).length
-    const preparing = !this.workerReady
+    const preparing = !this.lockConflict && !this.workerReady
     const canInstall = this.mode === 'collection'
       && !this.collectionInstalling
+      && !this.lockConflict
       && !preparing
       && this.openerReady
       && selectedRows.length > 0
@@ -2170,6 +2191,7 @@ export class SkillRunnerController {
       failedCount,
       canInstall,
       preparing,
+      lockConflict: this.lockConflict,
       hasMountedFolders: this.env.hasMountedFolders(),
       ephemeral: this.env.isEphemeral(),
       unavailableExpanded: this.collectionUnavailableExpanded,
