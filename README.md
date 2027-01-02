@@ -91,7 +91,7 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
 ## Companion Extension for No-CORS MCP Servers
 
-Most remote MCP servers with proper CORS headers—including OAuth 2.1 + PKCE servers using the browser callback tab—connect directly without an extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra permissions, source-available) only when a remote MCP server blocks browser CORS requests (including OAuth servers that block CORS) or runs on localhost / an intranet without CORS headers.
+Most remote MCP servers with proper CORS headers—including OAuth 2.1 + PKCE servers using the browser callback tab—connect directly without an extension. Install the optional **miuAgent Companion MCP Bridge** (MV3, no extra install warnings, source-available) only when a remote MCP server blocks browser CORS requests (including OAuth servers that block CORS) or runs on localhost / an intranet without CORS headers.
 
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
@@ -100,7 +100,7 @@ Most remote MCP servers with proper CORS headers—including OAuth 2.1 + PKCE se
 - **Source review:** [`extension/`](./extension)
 - **Production packaging:** `npm run pack:extension -- --origin=https://<your-domain>`
 
-The packaged extension swaps the development loopback allowlist for one explicit HTTPS origin, strips cookies, blocks redirects, and refuses non-HTTP(S) schemes. Never publish a universal `http://*/*` or `https://*/*` content-script allowlist.
+The packaged extension swaps the development loopback allowlist for one explicit HTTPS origin, strips cookies, blocks cross-origin redirects, and refuses non-HTTP(S) schemes. Never publish a universal `http://*/*` or `https://*/*` content-script allowlist.
 
 The download ZIP is built from the same seven runtime files as `dist/extension-prod/` and carries a production `manifest.json` whose content-script matches and `ALLOWED_APP_ORIGINS` both point at a single HTTPS origin.
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **15 Vitest files / 373 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **24 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow for single skills and GitHub Skill collections (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, collection review and sequential batch install, native VFS skill injection, overwrite, errors, ephemeral mode), browser-native OAuth 2.1 + PKCE MCP authorization and refresh, right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
+`npm test` runs **15 Vitest files / 374 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **24 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow for single skills and GitHub Skill collections (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, collection review and sequential batch install, native VFS skill injection, overwrite, errors, ephemeral mode), browser-native OAuth 2.1 + PKCE MCP authorization and refresh, right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline package loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner with zero browser `api.github.com` requests.
 

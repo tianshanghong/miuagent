@@ -320,7 +320,11 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
     urls.push(`${nextUrl.origin}/.well-known/oauth-protected-resource`)
     urls.push(`${nextUrl.origin}/.well-known/oauth-authorization-server`)
     const controller = new AbortController()
-    const timer = setTimeout(() => { controller.abort() }, OAUTH_DISCOVERY_FALLBACK_TIMEOUT_MS)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, OAUTH_DISCOVERY_FALLBACK_TIMEOUT_MS)
     const onOuterAbort = (): void => { controller.abort() }
     signal?.addEventListener('abort', onOuterAbort, { once: true })
     let found = false
@@ -365,7 +369,7 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onOuterAbort)
-      if (!signal?.aborted) cacheOAuthDiscoveryFallback(nextUrl.origin, found)
+      if (!signal?.aborted && (found || !timedOut)) cacheOAuthDiscoveryFallback(nextUrl.origin, found)
     }
     return found
   }

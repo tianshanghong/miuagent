@@ -2889,6 +2889,63 @@ describe('V2.10a MCP launch runner', () => {
     expect(notifications.some(frame => frame.t === 'dsh-web:mcp-cors-blocked')).toBe(false)
   }, 10_000)
 
+  it('does not cache an OAuth discovery fallback false result when the probe times out', async () => {
+    vi.useFakeTimers()
+    try {
+      const notifications: Array<Record<string, unknown>> = []
+      let probeCalls = 0
+      let hangProbe = true
+      installFetchInterceptor({
+        origin: 'https://app.example',
+        realFetch: async (input, init) => {
+          const url = new URL(String(input))
+          if (url.pathname === '/mcp') return new Response('unauthorized', { status: 401 })
+          probeCalls += 1
+          if (!hangProbe) return new Response('missing', { status: 404 })
+          return await new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal
+            if (signal?.aborted === true) {
+              reject(new DOMException('Aborted', 'AbortError'))
+              return
+            }
+            signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'))
+            }, { once: true })
+          })
+        },
+        quotaClient: noQuota,
+        getByok: async () => undefined,
+        notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+        getMcpConfig: () => ({
+          origins: ['https://mcp.probe-timeout.example'],
+          refsByOrigin: {},
+          oauthOrigins: [],
+        }),
+        getNamedRefEntry,
+      })
+      const pending = globalThis.fetch('https://mcp.probe-timeout.example/mcp')
+      await vi.advanceTimersByTimeAsync(2_600)
+      const first = await pending
+      expect(first.status).toBe(401)
+      expect(probeCalls).toBe(1)
+      expect(notifications).toEqual([{
+        t: 'dsh-web:mcp-http-status', origin: 'https://mcp.probe-timeout.example', status: 401, oauthChallenge: false,
+      }])
+      // Timeout must not poison the cache: the next request probes all discovery paths again.
+      hangProbe = false
+      probeCalls = 0
+      notifications.length = 0
+      const second = await globalThis.fetch('https://mcp.probe-timeout.example/mcp')
+      expect(second.status).toBe(401)
+      expect(probeCalls).toBe(3)
+      expect(notifications).toEqual([{
+        t: 'dsh-web:mcp-http-status', origin: 'https://mcp.probe-timeout.example', status: 401, oauthChallenge: false,
+      }])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shows bilingual forbidden guidance on 403 Forbidden and rolls back a newly saved server row without switching auth tabs', async () => {
     const doc = new FakeMcpDocument()
     const { controller, bridge, envHarness } = await mountReadyController({
@@ -3635,7 +3692,8 @@ describe('V2.10a MCP launch runner', () => {
           expect(link.getAttribute('href')).toBe('/#extension')
           expect(link.getAttribute('target')).toBe('_blank')
           expect(link.getAttribute('rel')).toBe('noopener noreferrer')
-          expect(link.textContent).toBe('Get the companion extension')
+          expect(link.textContent).toBe(entry.state === 'outdated' ? 'Update the companion extension' : 'Get the companion extension')
+          expect(link.parent?.getAttribute('class')).toBe('dsh-mcp-launch-error-actions')
         } else {
           expect(findMcpDom(doc.body, 'forbidden-extension-link')).toHaveLength(0)
         }
@@ -3653,7 +3711,9 @@ describe('V2.10a MCP launch runner', () => {
         envHarness.setLocale('zh')
         expect(findOneMcpDom(doc.body, 'error').textContent).toContain(entry.zh)
         if (entry.link) {
-          expect(findOneMcpDom(doc.body, 'forbidden-extension-link').getAttribute('href')).toBe('/zh#extension')
+          const zhLink = findOneMcpDom(doc.body, 'forbidden-extension-link')
+          expect(zhLink.getAttribute('href')).toBe('/zh#extension')
+          expect(zhLink.textContent).toBe(entry.state === 'outdated' ? '前往更新伴生扩展' : '前往安装伴生扩展')
         }
         expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
         await controller.cancel()

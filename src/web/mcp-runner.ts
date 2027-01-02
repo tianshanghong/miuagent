@@ -381,6 +381,7 @@ const COPY: Record<string, CopyEntry> = {
     zh: '当前浏览器阻止了对 {origin} 的直接跨源请求。miuAgent 坚持纯本地运行，不会经服务端中转你的 MCP 流量，因此需要服务端允许浏览器来源，或使用可选的桌面 Chrome/Edge 伴生扩展。',
   },
   corsExtension: { en: 'Get the companion extension', zh: '前往安装伴生扩展' },
+  corsExtensionUpdate: { en: 'Update the companion extension', zh: '前往更新伴生扩展' },
   corsTrust: {
     en: 'Open source & transparent · bridges only MCP servers you connect inside miuagent.com, never reads other pages',
     zh: '开源透明 · 仅在 miuagent.com 内桥接你主动连接的 MCP，不读取其他网页',
@@ -482,6 +483,8 @@ const MCP_LAUNCH_STYLE = [
   '.dsh-mcp-launch-notice[data-kind="warning"]{background:var(--miu-warning-bg, var(--dsh-launch-warning-bg, #FDF2DC));color:var(--miu-warning, var(--dsh-launch-warning, #8E5312));}',
   '.dsh-mcp-launch-notice[data-kind="success"]{background:var(--miu-success-bg, var(--dsh-launch-success-bg, #E8F3EC));color:var(--miu-success, var(--dsh-launch-success, #266844));font-weight:600;}',
   '.dsh-mcp-launch-error{padding:12px;border-radius:10px;border:1px solid var(--miu-error, var(--dsh-launch-error, #B4322B));background:var(--miu-error-bg, var(--dsh-launch-error-bg, #FDECEB));color:var(--miu-error, var(--dsh-launch-error, #B4322B));font-size:13px;line-height:1.55;}',
+  '.dsh-mcp-launch-error-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;}',
+  '.dsh-mcp-launch-error a{color:var(--miu-primary, var(--dsh-launch-primary, #C4532A));font-weight:600;text-decoration:underline;text-underline-offset:2px;}',
   '.dsh-mcp-launch-highlight{padding:10px 12px;border-radius:10px;border:1px solid var(--miu-warning, var(--dsh-launch-warning, #8E5312));background:var(--miu-warning-bg, var(--dsh-launch-warning-bg, #FDF2DC));color:var(--miu-warning, var(--dsh-launch-warning, #8E5312));font-size:12px;line-height:1.55;}',
   '.dsh-mcp-launch-field{display:flex;flex-direction:column;gap:5px;}',
   '.dsh-mcp-launch-label{font-size:12px;font-weight:600;color:var(--miu-text, var(--dsh-launch-text, #1C1917));}',
@@ -881,12 +884,13 @@ function buildForbiddenNotice(
       : tr(locale, 'forbiddenNone')
   notice.appendChild(createEl(doc, 'div', undefined, message))
   if (bridgeState === 'none' || bridgeState === 'outdated') {
-    notice.appendChild(createEl(doc, 'a', {
+    const actions = createEl(doc, 'div', { class: 'dsh-mcp-launch-error-actions' })
+    actions.appendChild(createEl(doc, 'a', {
       href: locale === 'zh' ? '/zh#extension' : '/#extension',
       target: '_blank',
       rel: 'noopener noreferrer',
       'data-miuagent-mcp-launch': 'forbidden-extension-link',
-    }, tr(locale, 'corsExtension')))
+    }, tr(locale, bridgeState === 'outdated' ? 'corsExtensionUpdate' : 'corsExtension')))
     if (bridgeState === 'none') {
       const copy = createEl(doc, 'button', {
         type: 'button',
@@ -894,8 +898,9 @@ function buildForbiddenNotice(
         'data-miuagent-mcp-launch': 'copy-cors',
       }, tr(locale, options.isCorsCopied?.() === true ? 'copiedCors' : 'copyCors')) as HTMLButtonElement
       copy.addEventListener('click', () => { options.onCopyCors?.() })
-      notice.appendChild(copy)
+      actions.appendChild(copy)
     }
+    notice.appendChild(actions)
   }
   return notice
 }

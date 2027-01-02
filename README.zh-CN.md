@@ -91,7 +91,7 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 
 ## 伴生扩展（解决无 CORS 远端 MCP）
 
-大多数正确返回 CORS 头的远端 MCP 服务器（包括通过浏览器回调标签页完成 OAuth 2.1 + PKCE 授权的服务器）可直接使用，无需扩展。只有远端 MCP 阻止浏览器 CORS 请求（包括阻止 CORS 的 OAuth 服务器），或位于无 CORS 头的 localhost / 内网时，才需要安装可选的 **miuAgent Companion MCP Bridge**（MV3、无额外权限、源码可审查）。
+大多数正确返回 CORS 头的远端 MCP 服务器（包括通过浏览器回调标签页完成 OAuth 2.1 + PKCE 授权的服务器）可直接使用，无需扩展。只有远端 MCP 阻止浏览器 CORS 请求（包括阻止 CORS 的 OAuth 服务器），或位于无 CORS 头的 localhost / 内网时，才需要安装可选的 **miuAgent Companion MCP Bridge**（MV3、不新增安装警告、源码可审查）。
 
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
@@ -100,7 +100,7 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 - **源码审查：** [`extension/`](./extension)
 - **生产打包：** `npm run pack:extension -- --origin=https://<your-domain>`
 
-生产扩展会把开发环境的回环白名单替换为单一明确的 HTTPS Origin，同时不携带 Cookie、阻止重定向并拒绝非 HTTP(S) 协议。请勿发布允许 `http://*/*` 或 `https://*/*` 的通用 content script 白名单。
+生产扩展会把开发环境的回环白名单替换为单一明确的 HTTPS Origin，同时不携带 Cookie、阻止跨源重定向并拒绝非 HTTP(S) 协议。请勿发布允许 `http://*/*` 或 `https://*/*` 的通用 content script 白名单。
 
 下载 ZIP 与 `dist/extension-prod/` 内的七个运行时文件一致，其生产版 `manifest.json` 的 content script 匹配规则与 `ALLOWED_APP_ORIGINS` 都指向单一 HTTPS Origin。
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **15 个 Vitest 测试文件 / 373 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **24 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 的单 Skill 与 GitHub Skill 合集流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、合集审查与顺序批量安装、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、浏览器原生 OAuth 2.1 + PKCE MCP 授权与刷新、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
+`npm test` 运行 **15 个 Vitest 测试文件 / 374 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **24 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 的单 Skill 与 GitHub Skill 合集流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、合集审查与顺序批量安装、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、浏览器原生 OAuth 2.1 + PKCE MCP 授权与刷新、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线包加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复与伴生扩展桥接，并驱动 Browser Skill Runner 的离线 Mock 流程与浏览器零 `api.github.com` 请求。
 
