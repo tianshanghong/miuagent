@@ -5,6 +5,7 @@
  * plugin, and keeps all credentials in the existing private Vault flow.
  */
 import type { EarlyAccessInterest, EarlyAccessLocale } from '../shared/early-access.ts'
+import type { McpExtensionBridgeState } from './mcp-bridge.ts'
 import {
   McpLaunchError,
   buildMcpBadgeMarkdown,
@@ -128,6 +129,7 @@ export interface McpRunnerEnvironment {
   readonly openWindow?: (url: string) => void
   readonly userAgent?: string
   readonly maxTouchPoints?: number
+  readonly getBridgeState?: () => McpExtensionBridgeState
   readonly onPendingChange?: (pending: boolean) => void
 }
 
@@ -199,6 +201,7 @@ export interface McpLaunchViewState {
   readonly connected?: { readonly name: string; readonly toolCount: number }
   readonly cors?: { readonly origin: string; readonly desktopChromium: boolean }
   readonly oauthHighlight: boolean
+  readonly extensionBridgeState?: McpExtensionBridgeState
   readonly focusNonce: number
   readonly focusTarget?: 'connect' | 'token' | 'client-id' | 'name'
   readonly currentUrl: string
@@ -226,14 +229,14 @@ export function buildCorsRequestText(origin: string, locale: EarlyAccessLocale):
       '你好！我正在用一个纯本地运行、不经服务端中转的浏览器客户端（miuAgent）连接这个 MCP 服务。',
       `能否考虑为浏览器客户端开启 CORS 支持（来源 ${origin}）？`,
       '需要：Access-Control-Allow-Origin 允许该来源，允许 Authorization、Content-Type、Mcp-Session-Id、MCP-Protocol-Version、Mcp-Method、Mcp-Name 请求头，',
-      '并在响应中暴露 Mcp-Session-Id 与 WWW-Authenticate，同时允许 OPTIONS 预检请求。谢谢！',
+      '并在响应中暴露 Mcp-Session-Id 与 WWW-Authenticate，同时允许 OPTIONS 预检请求，并允许浏览器来源的 Origin 请求头（不要以 403 拒绝合法浏览器 Origin）。谢谢！',
     ].join('')
   }
   return [
     'Hi! I am connecting to this MCP server from a local-first browser client (miuAgent) that connects directly from the browser and does not proxy traffic through a server. ',
     `Could you consider enabling CORS for browser clients from ${origin}? `,
     'Useful headers: allow Access-Control-Allow-Origin for that origin, allow the Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, and Mcp-Name request headers, ',
-    'expose Mcp-Session-Id and WWW-Authenticate on responses, and allow OPTIONS preflight requests. Thank you!',
+    'expose Mcp-Session-Id and WWW-Authenticate on responses, and allow OPTIONS preflight requests. Please also allow browser Origin requests rather than rejecting them with 403. Thank you!',
   ].join('')
 }
 
@@ -325,6 +328,14 @@ const COPY: Record<string, CopyEntry> = {
   forbidden: {
     en: 'Access denied by the server (403 Forbidden). This MCP endpoint may restrict access by client/IP allowlist or require additional permissions.',
     zh: '服务端拒绝访问（403 Forbidden）。该 MCP 端点可能限制了客户端/IP 白名单，或当前凭据缺少访问权限。',
+  },
+  forbiddenNone: {
+    en: 'Access denied by the server (403 Forbidden). Some remote MCP servers reject browser Origins with 403—installing the miuAgent Companion extension often resolves this—or the endpoint may restrict access by IP/client allowlist or permissions.',
+    zh: '服务端拒绝访问（403 Forbidden）。部分远端 MCP 会以 403 拒绝浏览器 Origin（安装 miuAgent 伴生扩展通常可解决），也可能是该端点限制了客户端/IP 白名单或当前凭据缺少权限。',
+  },
+  forbiddenOutdated: {
+    en: 'Access denied by the server (403 Forbidden). Your miuAgent Companion extension is outdated and still sends a browser Origin header that some MCP servers reject. Update to v0.1.2+ and reload, or check IP/permission restrictions.',
+    zh: '服务端拒绝访问（403 Forbidden）。当前安装的 miuAgent 伴生扩展版本较旧，仍会附带浏览器 Origin 头并可能被部分 MCP 拒绝。请将扩展更新至 v0.1.2+ 后刷新重试，或检查 IP/权限限制。',
   },
   invalidName: { en: 'Invalid server name.', zh: '服务名称无效。' },
   tokenMissing: { en: 'Enter an API key before connecting.', zh: '请先填写 API Key。' },
@@ -853,10 +864,47 @@ function syncFormView(
   panel.vaultHint.textContent = tr(locale, 'credentialsVault')
 }
 
+function buildForbiddenNotice(
+  doc: Document,
+  locale: EarlyAccessLocale,
+  state: McpLaunchViewState,
+  options: McpLaunchModalOptions,
+): HTMLElement {
+  const bridgeState = state.extensionBridgeState ?? 'none'
+  const notice = createEl(doc, 'div', {
+    class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'error',
+  })
+  const message = bridgeState === 'outdated'
+    ? tr(locale, 'forbiddenOutdated')
+    : bridgeState === 'current'
+      ? tr(locale, 'forbidden')
+      : tr(locale, 'forbiddenNone')
+  notice.appendChild(createEl(doc, 'div', undefined, message))
+  if (bridgeState === 'none' || bridgeState === 'outdated') {
+    notice.appendChild(createEl(doc, 'a', {
+      href: locale === 'zh' ? '/zh#extension' : '/#extension',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      'data-miuagent-mcp-launch': 'forbidden-extension-link',
+    }, tr(locale, 'corsExtension')))
+    if (bridgeState === 'none') {
+      const copy = createEl(doc, 'button', {
+        type: 'button',
+        class: 'dsh-mcp-launch-button',
+        'data-miuagent-mcp-launch': 'copy-cors',
+      }, tr(locale, options.isCorsCopied?.() === true ? 'copiedCors' : 'copyCors')) as HTMLButtonElement
+      copy.addEventListener('click', () => { options.onCopyCors?.() })
+      notice.appendChild(copy)
+    }
+  }
+  return notice
+}
+
 function buildNoticeNodes(
   doc: Document,
   locale: EarlyAccessLocale,
   state: McpLaunchViewState,
+  options: McpLaunchModalOptions,
 ): HTMLElement[] {
   const nodes: HTMLElement[] = []
   nodes.push(createEl(doc, 'p', {
@@ -883,9 +931,13 @@ function buildNoticeNodes(
     }, tr(locale, 'unavailableNotice')))
   }
   if (state.error !== undefined && state.error.kind !== 'oauth-required' && state.error.kind !== 'dcr') {
-    nodes.push(createEl(doc, 'div', {
-      class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'error',
-    }, formatError(locale, state.error.kind, state.error.detail)))
+    if (state.error.kind === 'forbidden') {
+      nodes.push(buildForbiddenNotice(doc, locale, state, options))
+    } else {
+      nodes.push(createEl(doc, 'div', {
+        class: 'dsh-mcp-launch-error', role: 'alert', 'data-miuagent-mcp-launch': 'error',
+      }, formatError(locale, state.error.kind, state.error.detail)))
+    }
   }
   if (state.error?.kind === 'oauth-required') {
     nodes.push(createEl(doc, 'div', {
@@ -1124,7 +1176,7 @@ function syncShell(
   shell.copyBadge.setAttribute('title', tr(locale, 'copyBadgeTitle'))
   if (badgeCopied) shell.copyBadge.setAttribute('data-copied', 'true')
   else shell.copyBadge.removeAttribute('data-copied')
-  shell.noticesSlot.replaceChildren(...buildNoticeNodes(doc, locale, state))
+  shell.noticesSlot.replaceChildren(...buildNoticeNodes(doc, locale, state, options))
   shell.footerGuide.textContent = tr(locale, 'footerGuide')
   shell.cloudLink.setAttribute('href', options.earlyAccessUrl('cloud_sandbox', locale))
   shell.cloudLink.textContent = tr(locale, 'cloudSandbox')
@@ -1326,6 +1378,7 @@ export function mountMcpLaunchModal(options: McpLaunchModalOptions): McpLaunchMo
 
 export interface McpRunnerControllerOptions {
   readonly env: McpRunnerEnvironment
+  readonly getBridgeState?: () => McpExtensionBridgeState
   readonly initTimeoutMs?: number
   readonly connectTimeoutMs?: number
   readonly oauthInteractionTimeoutMs?: number
@@ -1444,6 +1497,7 @@ export class McpRunnerController {
   private readonly oauthEntryTimeoutMs: number
   private readonly successDelayMs: number
   private readonly rowTimeoutMs: number
+  private readonly getBridgeState: () => McpExtensionBridgeState
   private spec: McpLaunchSpec | undefined
   private invalidMessage: string | undefined
   private phase: McpRunnerPhase = 'preparing'
@@ -1500,6 +1554,7 @@ export class McpRunnerController {
 
   constructor(options: McpRunnerControllerOptions) {
     this.env = options.env
+    this.getBridgeState = options.getBridgeState ?? options.env.getBridgeState ?? (() => 'none')
     this.initTimeoutMs = options.initTimeoutMs ?? 15_000
     this.connectTimeoutMs = options.connectTimeoutMs ?? 20_000
     this.oauthInteractionTimeoutMs = options.oauthInteractionTimeoutMs ?? 600_000
@@ -1905,6 +1960,7 @@ export class McpRunnerController {
       ...(this.connected === undefined ? {} : { connected: this.connected }),
       ...(this.corsOrigin === undefined ? {} : { cors: { origin: this.corsOrigin, desktopChromium: this.corsDesktopChromium } }),
       oauthHighlight: this.oauthHighlight,
+      extensionBridgeState: this.getBridgeState(),
       focusNonce: this.focusNonce,
       ...(this.focusTarget === undefined ? {} : { focusTarget: this.focusTarget }),
       currentUrl,

@@ -22,7 +22,10 @@ import {
   OAUTH_CALLBACK_CHANNEL, installOAuthCallbackBridge, isValidOAuthCallbackPath,
 } from '../src/web/oauth-callback-bridge.ts'
 import { dispatchWorkerControlFrame } from '../src/worker/control-router.ts'
-import { McpPageBridge, MCP_BRIDGE_CHANNEL, MCP_BRIDGE_READY_TIMEOUT_MS, MCP_BRIDGE_SOURCE_EXTENSION } from '../src/web/mcp-bridge.ts'
+import {
+  McpPageBridge, MCP_BRIDGE_CHANNEL, MCP_BRIDGE_MIN_ORIGIN_STRIP_VERSION, MCP_BRIDGE_READY_TIMEOUT_MS,
+  MCP_BRIDGE_SOURCE_EXTENSION, isVersionAtLeast, type McpExtensionBridgeState,
+} from '../src/web/mcp-bridge.ts'
 import { base64ToBytes, bytesToBase64 } from '../src/shared/base64.ts'
 import {
   McpLaunchError, buildMcpBadgeMarkdown, buildMcpStarterPrompt, buildSkillStarterPrompt, deriveMcpServerName,
@@ -1412,6 +1415,124 @@ describe('page MCP bridge and MV3 companion extension', () => {
     expect(noExtFrames).toContainEqual({ t: 'dsh-web:mcp-bridge-ready', ready: true, extension: false })
   })
 
+  it('reports deterministic extension compatibility from pong.version', async () => {
+    expect(MCP_BRIDGE_MIN_ORIGIN_STRIP_VERSION).toBe('0.1.2')
+    expect(isVersionAtLeast('0.1.2', '0.1.2')).toBe(true)
+    expect(isVersionAtLeast('0.1.10', '0.1.2')).toBe(true)
+    expect(isVersionAtLeast('1.0.0', '0.1.2')).toBe(true)
+    expect(isVersionAtLeast('0.1.1', '0.1.2')).toBe(false)
+    expect(isVersionAtLeast('0.1.9', '0.1.10')).toBe(false)
+    expect(isVersionAtLeast('0.1', '0.1.2')).toBe(false)
+    expect(isVersionAtLeast(undefined, '0.1.2')).toBe(false)
+    expect(isVersionAtLeast('banana', '0.1.2')).toBe(false)
+    const cases: Array<{ version: string | undefined; expected: McpExtensionBridgeState }> = [
+      { version: undefined, expected: 'outdated' },
+      { version: '0.1.1', expected: 'outdated' },
+      { version: '0.1.2', expected: 'current' },
+      { version: '0.1.10', expected: 'current' },
+      { version: '1.0.0', expected: 'current' },
+    ]
+    for (const entry of cases) {
+      const window = new FakeBridgeWindow()
+      const bridge = new McpPageBridge({ window, postToWorker: () => {}, readyTimeoutMs: 20 })
+      const pending = bridge.initialize()
+      const ping = window.messages.find(message => message.type === 'ping')
+      window.emit({
+        channel: MCP_BRIDGE_CHANNEL,
+        source: MCP_BRIDGE_SOURCE_EXTENSION,
+        type: 'pong',
+        id: ping?.id,
+        ...(entry.version === undefined ? {} : { version: entry.version }),
+      })
+      expect(await pending).toBe(true)
+      expect(bridge.hasExtension).toBe(true)
+      expect(bridge.extensionVersion).toBe(entry.version)
+      expect(bridge.extensionState).toBe(entry.expected)
+      bridge.dispose()
+    }
+    const noPongWindow = new FakeBridgeWindow()
+    const noPong = new McpPageBridge({ window: noPongWindow, postToWorker: () => {}, readyTimeoutMs: 10 })
+    expect(await noPong.initialize()).toBe(false)
+    expect(noPong.extensionVersion).toBeUndefined()
+    expect(noPong.extensionState).toBe('none')
+  })
+
+  it('builds the scoped public-HTTPS origin-strip DNR rule and validates same-origin 307/308 redirects', () => {
+    const root = resolve(process.cwd(), 'extension')
+    const coreSource = readFileSync(resolve(root, 'bridge-core.js'), 'utf8')
+    new Function(coreSource)()
+    const coreApi = (globalThis as unknown as { DshMcpBridgeCore: {
+      ORIGIN_STRIP_RULE_ID: number
+      PUBLIC_HTTPS_FQDN_REGEX: string
+      EXCLUDED_INTERNAL_DOMAINS: readonly string[]
+      MAX_SAME_ORIGIN_REDIRECTS: number
+      buildOriginStripRule: (id: string) => Record<string, unknown>
+      resolveSafeSameOriginRedirect: (currentUrl: string, status: number, location: string | null | undefined) =>
+        { ok: boolean; url?: string; error?: string }
+    } }).DshMcpBridgeCore
+    try {
+      expect(coreApi.ORIGIN_STRIP_RULE_ID).toBe(1)
+      expect(coreApi.MAX_SAME_ORIGIN_REDIRECTS).toBe(2)
+      expect(coreApi.EXCLUDED_INTERNAL_DOMAINS).toEqual([
+        'localhost', 'local', 'localdomain', 'internal', 'intranet', 'lan', 'home', 'corp', 'arpa', 'test', 'invalid', 'example',
+      ])
+      expect(Object.isFrozen(coreApi.EXCLUDED_INTERNAL_DOMAINS)).toBe(true)
+      const regex = new RegExp(coreApi.PUBLIC_HTTPS_FQDN_REGEX, 'i')
+      for (const url of [
+        'https://mcp.splitpro.app',
+        'https://mcp.splitpro.app?a=1',
+        'https://docs.mcp.cloudflare.com/mcp',
+        'https://mcp.example.com:8443/mcp',
+        'https://mcp.xn--bcher-kva.example/mcp',
+      ]) expect(regex.test(url), url).toBe(true)
+      for (const url of [
+        'http://mcp.splitpro.app',
+        'https://127.0.0.1/mcp',
+        'https://10.0.0.5/mcp',
+        'https://192.168.1.1/mcp',
+        'https://172.16.0.1/mcp',
+        'https://[::1]/mcp',
+        'https://localhost/mcp',
+        'https://intranet/mcp',
+        'https://localhost./mcp',
+      ]) expect(regex.test(url), url).toBe(false)
+      expect(coreApi.buildOriginStripRule('extension-id')).toEqual({
+        id: 1,
+        priority: 1,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: [
+            { header: 'Origin', operation: 'remove' },
+            { header: 'Sec-Fetch-Site', operation: 'remove' },
+          ],
+        },
+        condition: {
+          regexFilter: coreApi.PUBLIC_HTTPS_FQDN_REGEX,
+          isUrlFilterCaseSensitive: false,
+          initiatorDomains: ['extension-id'],
+          excludedRequestDomains: [...coreApi.EXCLUDED_INTERNAL_DOMAINS],
+          resourceTypes: ['xmlhttprequest', 'other'],
+        },
+      })
+      expect(coreApi.resolveSafeSameOriginRedirect('https://mcp.example/mcp', 307, '/mcp/'))
+        .toEqual({ ok: true, url: 'https://mcp.example/mcp/' })
+      expect(coreApi.resolveSafeSameOriginRedirect('https://mcp.example/mcp', 308, 'https://mcp.example/mcp/'))
+        .toEqual({ ok: true, url: 'https://mcp.example/mcp/' })
+      expect(coreApi.resolveSafeSameOriginRedirect('https://mcp.example/mcp', 307, 'https://other.example/mcp'))
+        .toMatchObject({ ok: false, error: expect.stringMatching(/cross-origin/i) })
+      expect(coreApi.resolveSafeSameOriginRedirect('https://mcp.example/mcp', 301, '/mcp/'))
+        .toMatchObject({ ok: false, error: expect.stringMatching(/307\/308|status/i) })
+      expect(coreApi.resolveSafeSameOriginRedirect('https://mcp.example/mcp', 302, '/mcp/'))
+        .toMatchObject({ ok: false })
+      expect(coreApi.resolveSafeSameOriginRedirect('https://mcp.example/mcp', 307, 'file:///etc/passwd'))
+        .toMatchObject({ ok: false, error: expect.stringMatching(/http/i) })
+      expect(coreApi.resolveSafeSameOriginRedirect('https://mcp.example/mcp', 307, '  '))
+        .toMatchObject({ ok: false })
+    } finally {
+      delete (globalThis as Record<string, unknown>).DshMcpBridgeCore
+    }
+  })
+
   it('relays extension streaming responses, handles 204 without a body, and aborts cleanly', async () => {
     const window = new FakeBridgeWindow()
     const workerFrames: Array<Record<string, unknown>> = []
@@ -1479,7 +1600,8 @@ describe('page MCP bridge and MV3 companion extension', () => {
     expect(manifest.icons).toEqual({
       16: 'icons/icon-16.png', 48: 'icons/icon-48.png', 128: 'icons/icon-128.png',
     })
-    expect('permissions' in manifest).toBe(false)
+    expect(manifest.permissions).toEqual(['declarativeNetRequestWithHostAccess'])
+    expect(manifest.permissions as string[]).not.toContain('declarativeNetRequest')
     expect('action' in manifest).toBe(false)
     expect(manifest.background).toEqual({ service_worker: 'background.js' })
     const contentScripts = manifest.content_scripts as Array<{ matches?: string[] }>
@@ -1488,7 +1610,7 @@ describe('page MCP bridge and MV3 companion extension', () => {
     const background = readFileSync(resolve(root, 'background.js'), 'utf8')
     const core = readFileSync(resolve(root, 'bridge-core.js'), 'utf8')
     const readme = readFileSync(resolve(root, 'README.md'), 'utf8')
-    expect(manifest.version).toBe('0.1.1')
+    expect(manifest.version).toBe('0.1.2')
     expect(content).toContain('chrome.runtime.connect')
     expect(content).toContain("name: 'dsh-mcp-bridge'")
     expect(content).toContain('window.postMessage')
@@ -1498,7 +1620,17 @@ describe('page MCP bridge and MV3 companion extension', () => {
     expect(background).toContain("message.type === 'keepalive'")
     expect(background).toContain("type: 'keepalive'")
     expect(background).toContain('credentials: \'omit\'')
-    expect(background).toContain('redirect: \'error\'')
+    expect(background).toContain("redirect: 'manual'")
+    expect(background).toContain('ensureOriginStripRule')
+    expect(background).toContain('updateSessionRules')
+    expect(background).toContain('chrome.runtime.onInstalled')
+    expect(background).toContain('chrome.runtime.onStartup')
+    expect(background).toContain('MAX_SAME_ORIGIN_REDIRECTS')
+    expect(content).toContain('extensionVersion')
+    expect(content).toContain('version: extensionVersion')
+    expect(core).toContain('ORIGIN_STRIP_RULE_ID')
+    expect(core).toContain('buildOriginStripRule')
+    expect(core).toContain('resolveSafeSameOriginRedirect')
     expect(background).toContain('AbortController')
     expect(background).toContain('onDisconnect')
     expect(core).toContain('ALLOWED_METHODS')
@@ -1511,6 +1643,11 @@ describe('page MCP bridge and MV3 companion extension', () => {
     expect(content).not.toContain('allowedOrigins')
     expect(readme).toContain('base64')
     expect(readme).toContain('80ms')
+    expect(readme).toContain('declarativeNetRequestWithHostAccess')
+    expect(readme).toContain('v0.1.2')
+    expect(readme).toContain('Origin')
+    expect(readme).toContain('307')
+    expect(readme).toContain('308')
     expect(readme).toContain('https://<your-domain>/*')
     expect(readme).toContain('npm run pack:extension -- --origin=https://<your-domain>')
 
@@ -1557,7 +1694,7 @@ describe('page MCP bridge and MV3 companion extension', () => {
 
 
 describe('MV3 companion extension 20s keepalive heartbeat', () => {
-  it('sends keepalives at 20s/40s/60s, echoes through background, leaks no window frames, and clears timers on every termination path', () => {
+  it('sends keepalives at 20s/40s/60s, echoes through background, leaks no window frames, and clears timers on every termination path', async () => {
     vi.useFakeTimers()
     const root = resolve(process.cwd(), 'extension')
     const coreSource = readFileSync(resolve(root, 'bridge-core.js'), 'utf8')
@@ -1657,7 +1794,7 @@ describe('MV3 companion extension 20s keepalive heartbeat', () => {
       )
       new Function('window', 'chrome', contentSource)(fakeWindow, chromeStub)
 
-      const startRequest = (id: number): void => {
+      const startRequest = async (id: number): Promise<void> => {
         emitFromPage({
           channel: coreApi.CHANNEL,
           source: coreApi.PAGE_SOURCE,
@@ -1668,12 +1805,14 @@ describe('MV3 companion extension 20s keepalive heartbeat', () => {
           headers: [],
           body: null,
         })
+        await Promise.resolve()
+        await Promise.resolve()
       }
       const keepalives = (messages: Array<Record<string, unknown>>, id: number): Array<Record<string, unknown>> =>
         messages.filter(message => message.type === 'keepalive' && message.id === id)
 
       // Slow 65s fetch: per-request keepalive fires at 20s, 40s and 60s.
-      startRequest(1)
+      await startRequest(1)
       expect(vi.getTimerCount()).toBe(1)
       expect(slowFetch).toHaveBeenCalledTimes(1)
       expect(keepalives(contentSent, 1)).toHaveLength(0)
@@ -1697,20 +1836,20 @@ describe('MV3 companion extension 20s keepalive heartbeat', () => {
       expect(keepalives(contentSent, 1)).toHaveLength(3)
 
       // Termination 2: error frame releases the timer.
-      startRequest(2)
+      await startRequest(2)
       expect(vi.getTimerCount()).toBe(1)
       backgroundPort.postMessage({ type: 'error', id: 2, message: 'upstream failed' })
       expect(pageMessages.some(message => message.type === 'error' && message.id === 2)).toBe(true)
       expect(vi.getTimerCount()).toBe(0)
 
       // Termination 3: page abort releases the timer.
-      startRequest(3)
+      await startRequest(3)
       expect(vi.getTimerCount()).toBe(1)
       emitFromPage({ channel: coreApi.CHANNEL, source: coreApi.PAGE_SOURCE, type: 'abort', id: 3 })
       expect(vi.getTimerCount()).toBe(0)
 
       // Termination 4: port disconnect releases the timer.
-      startRequest(4)
+      await startRequest(4)
       expect(vi.getTimerCount()).toBe(1)
       backgroundPort.disconnect()
       expect(pageMessages.some(message => message.type === 'error' && message.id === 4)).toBe(true)
@@ -1718,7 +1857,7 @@ describe('MV3 companion extension 20s keepalive heartbeat', () => {
 
       // Send failure catches, clears the keepalive timer, and notifies the
       // page so the pending Host Worker request fails instead of hanging.
-      startRequest(5)
+      await startRequest(5)
       expect(vi.getTimerCount()).toBe(1)
       throwOnKeepalive = true
       vi.advanceTimersByTime(20_000)
@@ -1758,12 +1897,12 @@ describe('production companion extension packaging', () => {
     }
     const sourceRoot = resolve(process.cwd(), 'extension')
     const outputRoot = resolve(process.cwd(), 'dist', 'extension-prod')
-    const expectedZip = resolve(process.cwd(), 'public', 'downloads', 'miuagent-companion-v0.1.1.zip')
+    const expectedZip = resolve(process.cwd(), 'public', 'downloads', 'miuagent-companion-v0.1.2.zip')
     const sourceBefore = readTree(sourceRoot)
     const result = mod.buildProdExtension({ origin: 'https://miuagent.com' })
     expect(result.origin).toBe('https://miuagent.com')
     expect(result.outputDir).toBe(outputRoot)
-    expect(result.version).toBe('0.1.1')
+    expect(result.version).toBe('0.1.2')
     expect(result.zipPath).toBe(expectedZip)
     expect(result.zipBytes).toBeGreaterThan(0)
     expect(readTree(sourceRoot)).toEqual(sourceBefore)
@@ -1818,13 +1957,13 @@ describe('production companion extension packaging', () => {
       mkdirSync(zipDir, { recursive: true })
       writeFileSync(join(zipDir, 'miuagent-companion-v0.0.9.zip'), 'stale old archive')
       writeFileSync(join(zipDir, 'miuagent-companion-v0.0.10.zip'), 'stale older archive')
-      const nextZip = join(zipDir, 'miuagent-companion-v0.1.1.zip')
+      const nextZip = join(zipDir, 'miuagent-companion-v0.1.2.zip')
       mod.buildProdExtension({
         origin: 'https://miuagent.com',
         outputDir: join(tempRoot, 'extension-prod'),
         zipPath: nextZip,
       })
-      expect(readdirSync(zipDir).sort()).toEqual(['miuagent-companion-v0.1.1.zip'])
+      expect(readdirSync(zipDir).sort()).toEqual(['miuagent-companion-v0.1.2.zip'])
       expect(readFileSync(nextZip).subarray(0, 4).toString('binary')).toBe('PK\x03\x04')
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
@@ -1841,7 +1980,9 @@ describe('production companion extension packaging', () => {
     const bridgeCore = new TextDecoder().decode(Buffer.from(output['bridge-core.js'] as string, 'base64'))
     expect(bridgeCore).toContain("const ALLOWED_APP_ORIGINS = Object.freeze(['https://miuagent.com'])")
     expect(bridgeCore).not.toContain('127.0.0.1')
-    expect(bridgeCore).not.toContain('localhost')
+    const packagedAllowedOrigins = /const ALLOWED_APP_ORIGINS = Object\.freeze\(\[[^\n]*\]\)/u.exec(bridgeCore)?.[0] ?? ''
+    expect(packagedAllowedOrigins).not.toContain('localhost')
+    expect(packagedAllowedOrigins).not.toContain('127.0.0.1')
     const sandbox: Record<string, unknown> = {}
     const core = new Function('globalThis', 'self', `${bridgeCore}\nreturn globalThis.DshMcpBridgeCore`)(sandbox, sandbox) as {
       ALLOWED_APP_ORIGINS: readonly string[]
@@ -2200,6 +2341,7 @@ async function mountReadyController(options: {
   readonly statuses?: readonly McpServerStatusView[]
   readonly accounts?: ConnectorAccountsView
   readonly bridge?: BridgeHarness
+  readonly getBridgeState?: () => McpExtensionBridgeState
   readonly envOptions?: Parameters<typeof createEnvHarness>[1]
   readonly controllerOptions?: {
     readonly initTimeoutMs?: number
@@ -2220,6 +2362,7 @@ async function mountReadyController(options: {
   })
   const controller = new McpRunnerController({
     env: envHarness.env,
+    ...(options.getBridgeState === undefined ? {} : { getBridgeState: options.getBridgeState }),
     initTimeoutMs: options.controllerOptions?.initTimeoutMs ?? 100,
     connectTimeoutMs: options.controllerOptions?.connectTimeoutMs ?? 40,
     oauthInteractionTimeoutMs: options.controllerOptions?.oauthInteractionTimeoutMs ?? 600_000,
@@ -2391,6 +2534,8 @@ describe('V2.10a MCP launch runner', () => {
       expect(text.toLowerCase()).toContain('mcp-protocol-version')
       expect(text.toLowerCase()).toContain('mcp-method')
       expect(text.toLowerCase()).toContain('mcp-name')
+      expect(text).toContain('403')
+      expect(text).toContain('Origin')
     }
   })
 
@@ -2548,10 +2693,207 @@ describe('V2.10a MCP launch runner', () => {
     expect(bridgeNotifications).toEqual([])
   })
 
+  it('auto-detects OAuth discovery on bare login-free 401 fallback via path PRM, root PRM, or AS and caches hits', async () => {
+    const cases = [
+      { origin: 'https://mcp.path.example', prmPath: true, root: false, as: false, body: { authorization_servers: ['https://as.path.example'] } },
+      { origin: 'https://mcp.root.example', prmPath: false, root: true, as: false, body: { authorization_endpoint: 'https://as.root.example/authorize' } },
+      { origin: 'https://mcp.as.example', prmPath: false, root: false, as: true, body: { authorization_servers: ['https://as.as.example'] } },
+    ]
+    for (const testCase of cases) {
+      const notifications: Array<Record<string, unknown>> = []
+      const probeCalls: Array<{ url: string; init?: RequestInit }> = []
+      installFetchInterceptor({
+        origin: 'https://app.example',
+        realFetch: async (input, init) => {
+          const url = new URL(String(input))
+          if (url.pathname === '/mcp') return new Response('unauthorized', { status: 401 })
+          probeCalls.push({ url: url.href, ...(init === undefined ? {} : { init }) })
+          if (url.pathname.endsWith('/.well-known/oauth-protected-resource/mcp')) {
+            if (testCase.prmPath) {
+              return new Response(JSON.stringify(testCase.body), { status: 200, headers: { 'content-type': 'application/json' } })
+            }
+            return new Response('missing', { status: 404 })
+          }
+          if (url.pathname === '/.well-known/oauth-protected-resource') {
+            if (testCase.root) {
+              return new Response(JSON.stringify(testCase.body), { status: 200, headers: { 'content-type': 'application/json' } })
+            }
+            return new Response('missing', { status: 404 })
+          }
+          if (url.pathname === '/.well-known/oauth-authorization-server') {
+            if (testCase.as) {
+              return new Response(JSON.stringify(testCase.body), { status: 200, headers: { 'content-type': 'application/json' } })
+            }
+            return new Response('missing', { status: 404 })
+          }
+          throw new TypeError('unexpected probe URL')
+        },
+        quotaClient: noQuota,
+        getByok: async () => undefined,
+        notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+        getMcpConfig: () => ({
+          origins: [testCase.origin],
+          refsByOrigin: {},
+          oauthOrigins: [],
+        }),
+        getNamedRefEntry,
+      })
+      const first = await globalThis.fetch(`${testCase.origin}/mcp`)
+      expect(first.status).toBe(401)
+      expect(notifications).toEqual([{
+        t: 'dsh-web:mcp-http-status', origin: testCase.origin, status: 401, oauthChallenge: true,
+      }])
+      const expectedProbes = testCase.prmPath ? 1 : testCase.root ? 2 : 3
+      expect(probeCalls).toHaveLength(expectedProbes)
+      expect(probeCalls.every(call => call.url.startsWith(`${testCase.origin}/.well-known/`))).toBe(true)
+      expect(probeCalls.every(call => new Headers(call.init?.headers).get('accept') === 'application/json')).toBe(true)
+      expect(probeCalls.every(call => call.init?.credentials === 'omit' && call.init?.redirect === 'error')).toBe(true)
+      notifications.length = 0
+      probeCalls.length = 0
+      const second = await globalThis.fetch(`${testCase.origin}/mcp`)
+      expect(second.status).toBe(401)
+      expect(notifications).toEqual([{
+        t: 'dsh-web:mcp-http-status', origin: testCase.origin, status: 401, oauthChallenge: true,
+      }])
+      expect(probeCalls).toHaveLength(0)
+    }
+  })
+
+  it('runs the 401 OAuth discovery fallback through the companion bridge transport', async () => {
+    const notifications: Array<Record<string, unknown>> = []
+    const starts: string[] = []
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async () => { throw new Error('direct fetch should not run') },
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+      postToPage: frame => {
+        if (frame.t !== 'dsh-web:mcp-fetch-start') return
+        starts.push(frame.url)
+        const id = frame.id
+        queueMicrotask(() => {
+          if (frame.url === 'https://mcp.bridge-fallback.example/mcp') {
+            handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-head', id, status: 401, statusText: 'Unauthorized', headers: [] })
+            handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-end', id })
+            return
+          }
+          if (frame.url === 'https://mcp.bridge-fallback.example/.well-known/oauth-protected-resource/mcp') {
+            handleMcpBridgeFrame({
+              t: 'dsh-web:mcp-fetch-head', id, status: 200, statusText: 'OK',
+              headers: [['content-type', 'application/json']],
+            })
+            handleMcpBridgeFrame({
+              t: 'dsh-web:mcp-fetch-chunk', id,
+              data: bytesToBase64(new TextEncoder().encode(JSON.stringify({ authorization_servers: ['https://as.bridge.example'] }))),
+            })
+            handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-end', id })
+            return
+          }
+          handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-head', id, status: 404, statusText: 'Not Found', headers: [] })
+          handleMcpBridgeFrame({ t: 'dsh-web:mcp-fetch-end', id })
+        })
+      },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.bridge-fallback.example'],
+        refsByOrigin: {},
+        oauthOrigins: [],
+      }),
+      getNamedRefEntry,
+      isMcpBridgeAvailable: () => true,
+    })
+    const response = await globalThis.fetch('https://mcp.bridge-fallback.example/mcp')
+    expect(response.status).toBe(401)
+    expect(starts).toEqual([
+      'https://mcp.bridge-fallback.example/mcp',
+      'https://mcp.bridge-fallback.example/.well-known/oauth-protected-resource/mcp',
+    ])
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.bridge-fallback.example', status: 401, oauthChallenge: true,
+    }])
+  })
+
+  it('skips 401 OAuth discovery fallback when Authorization/X-Api-Key is present or the origin is an OAuth owner', async () => {
+    const notifications: Array<Record<string, unknown>> = []
+    const probes: string[] = []
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async (input) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/mcp') return new Response('unauthorized', { status: 401 })
+        probes.push(url.href)
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.header.example', 'https://mcp.xkey.example', 'https://mcp.oauth.example'],
+        refsByOrigin: {},
+        oauthOrigins: ['https://mcp.oauth.example'],
+      }),
+      getNamedRefEntry,
+    })
+    await globalThis.fetch('https://mcp.header.example/mcp', { headers: { authorization: 'Bearer literal-token' } })
+    await globalThis.fetch('https://mcp.xkey.example/mcp', { headers: { 'x-api-key': 'literal-key' } })
+    await globalThis.fetch('https://mcp.oauth.example/mcp')
+    expect(probes).toEqual([])
+    expect(notifications).toEqual([
+      { t: 'dsh-web:mcp-http-status', origin: 'https://mcp.header.example', status: 401, oauthChallenge: false },
+      { t: 'dsh-web:mcp-http-status', origin: 'https://mcp.xkey.example', status: 401, oauthChallenge: false },
+      { t: 'dsh-web:mcp-http-status', origin: 'https://mcp.oauth.example', status: 401, oauthChallenge: false },
+    ])
+  })
+
+  it('silently falls back on OAuth discovery probe TypeError or timeout without CORS-blocked frames', async () => {
+    const notifications: Array<Record<string, unknown>> = []
+    installFetchInterceptor({
+      origin: 'https://app.example',
+      realFetch: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/mcp') return new Response('unauthorized', { status: 401 })
+        if (url.hostname === 'mcp.typeerror.example') throw new TypeError('Failed to fetch')
+        return await new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal
+          if (signal?.aborted === true) {
+            reject(new DOMException('Aborted', 'AbortError'))
+            return
+          }
+          signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          }, { once: true })
+        })
+      },
+      quotaClient: noQuota,
+      getByok: async () => undefined,
+      notify: frame => { notifications.push(frame as unknown as Record<string, unknown>) },
+      getMcpConfig: () => ({
+        origins: ['https://mcp.typeerror.example', 'https://mcp.timeout.example'],
+        refsByOrigin: {},
+        oauthOrigins: [],
+      }),
+      getNamedRefEntry,
+    })
+    const typeErrorResponse = await globalThis.fetch('https://mcp.typeerror.example/mcp')
+    expect(typeErrorResponse.status).toBe(401)
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.typeerror.example', status: 401, oauthChallenge: false,
+    }])
+    expect(notifications.some(frame => frame.t === 'dsh-web:mcp-cors-blocked')).toBe(false)
+    notifications.length = 0
+    const timeoutResponse = await globalThis.fetch('https://mcp.timeout.example/mcp')
+    expect(timeoutResponse.status).toBe(401)
+    expect(notifications).toEqual([{
+      t: 'dsh-web:mcp-http-status', origin: 'https://mcp.timeout.example', status: 401, oauthChallenge: false,
+    }])
+    expect(notifications.some(frame => frame.t === 'dsh-web:mcp-cors-blocked')).toBe(false)
+  }, 10_000)
+
   it('shows bilingual forbidden guidance on 403 Forbidden and rolls back a newly saved server row without switching auth tabs', async () => {
     const doc = new FakeMcpDocument()
     const { controller, bridge, envHarness } = await mountReadyController({
       envOptions: { document: doc.asDocument() },
+      getBridgeState: () => 'current',
       controllerOptions: { connectTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 5 },
     })
     expect(controller.getViewState().phase).toBe('form')
@@ -3235,6 +3577,90 @@ describe('V2.10a MCP launch runner', () => {
       vi.unstubAllGlobals()
     }
     await controller.cancel()
+  })
+
+  it('renders deterministic 403 guidance for none, outdated, and current extension states and keeps input nodes stable', async () => {
+    const cases = [
+      {
+        state: 'none' as const,
+        en: 'Access denied by the server (403 Forbidden). Some remote MCP servers reject browser Origins with 403—installing the miuAgent Companion extension often resolves this—or the endpoint may restrict access by IP/client allowlist or permissions.',
+        zh: '服务端拒绝访问（403 Forbidden）。部分远端 MCP 会以 403 拒绝浏览器 Origin（安装 miuAgent 伴生扩展通常可解决），也可能是该端点限制了客户端/IP 白名单或当前凭据缺少权限。',
+        link: true,
+        copy: true,
+      },
+      {
+        state: 'outdated' as const,
+        en: 'Access denied by the server (403 Forbidden). Your miuAgent Companion extension is outdated and still sends a browser Origin header that some MCP servers reject. Update to v0.1.2+ and reload, or check IP/permission restrictions.',
+        zh: '服务端拒绝访问（403 Forbidden）。当前安装的 miuAgent 伴生扩展版本较旧，仍会附带浏览器 Origin 头并可能被部分 MCP 拒绝。请将扩展更新至 v0.1.2+ 后刷新重试，或检查 IP/权限限制。',
+        link: true,
+        copy: false,
+      },
+      {
+        state: 'current' as const,
+        en: 'Access denied by the server (403 Forbidden). This MCP endpoint may restrict access by client/IP allowlist or require additional permissions.',
+        zh: '服务端拒绝访问（403 Forbidden）。该 MCP 端点可能限制了客户端/IP 白名单，或当前凭据缺少访问权限。',
+        link: false,
+        copy: false,
+      },
+    ]
+    for (const entry of cases) {
+      const doc = new FakeMcpDocument()
+      const writes: string[] = []
+      vi.stubGlobal('navigator', { clipboard: { writeText: async (text: string) => { writes.push(text) } } })
+      try {
+        const { controller, bridge, envHarness } = await mountReadyController({
+          envOptions: { document: doc.asDocument() },
+          getBridgeState: () => entry.state,
+          controllerOptions: { connectTimeoutMs: 40, successDelayMs: 5, rowTimeoutMs: 5 },
+        })
+        const connecting = controller.connect()
+        await tick()
+        bridge.emitServers({
+          available: true,
+          revision: 'rev-2',
+          servers: [{ id: 'row-403', name: 'mcp-demo', state: 'on', raw: { url: 'https://mcp-demo.example/mcp' } }],
+        })
+        controller.handleWorkerFrame({
+          t: 'dsh-web:mcp-http-status', origin: 'https://mcp-demo.example', status: 403, oauthChallenge: false,
+        })
+        bridge.emitStatus([{ name: 'mcp-demo', status: { state: 'failed', reason: 'gave-up', lastError: 'HTTP 403' } }])
+        await connecting
+        await tick(5)
+        expect(controller.getViewState().error?.kind).toBe('forbidden')
+        expect(controller.getViewState().extensionBridgeState).toBe(entry.state)
+        const nameInput = findOneMcpDom(doc.body, 'name-input')
+        expect(findOneMcpDom(doc.body, 'error').textContent).toContain(entry.en)
+        if (entry.link) {
+          const link = findOneMcpDom(doc.body, 'forbidden-extension-link')
+          expect(link.getAttribute('href')).toBe('/#extension')
+          expect(link.getAttribute('target')).toBe('_blank')
+          expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+          expect(link.textContent).toBe('Get the companion extension')
+        } else {
+          expect(findMcpDom(doc.body, 'forbidden-extension-link')).toHaveLength(0)
+        }
+        if (entry.copy) {
+          const copy = findOneMcpDom(doc.body, 'copy-cors')
+          copy.click()
+          await tick(2)
+          expect(writes).toHaveLength(1)
+          expect(writes[0]).toContain('403')
+          expect(writes[0]).toContain('Origin')
+          expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+        } else {
+          expect(findMcpDom(doc.body, 'copy-cors')).toHaveLength(0)
+        }
+        envHarness.setLocale('zh')
+        expect(findOneMcpDom(doc.body, 'error').textContent).toContain(entry.zh)
+        if (entry.link) {
+          expect(findOneMcpDom(doc.body, 'forbidden-extension-link').getAttribute('href')).toBe('/zh#extension')
+        }
+        expect(findOneMcpDom(doc.body, 'name-input')).toBe(nameInput)
+        await controller.cancel()
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
   })
 
   it('cancels an in-flight new non-OAuth save/connection with removeServer rollback and full stream cleanup', async () => {

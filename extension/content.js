@@ -8,6 +8,9 @@
   const core = globalThis.DshMcpBridgeCore
   const active = new Map()
   const KEEPALIVE_INTERVAL_MS = 20_000
+  const extensionVersion = (() => {
+    try { return chrome.runtime.getManifest?.().version } catch { return undefined }
+  })()
 
   function postToPage(message) {
     window.postMessage(Object.assign({
@@ -103,7 +106,7 @@
     if (data === null || typeof data !== 'object') return
     if (data.channel !== core.CHANNEL || data.source !== core.PAGE_SOURCE) return
     if (data.type === 'ping') {
-      postToPage({ type: 'pong', id: data.id })
+      postToPage({ type: 'pong', id: data.id, ...(typeof extensionVersion === 'string' ? { version: extensionVersion } : {}) })
       return
     }
     if (data.type === 'fetch') {

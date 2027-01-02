@@ -102,6 +102,10 @@ function assertNoLoopback(label, content) {
   }
 }
 
+function withoutExcludedInternalDomains(source) {
+  return source.replace(/const EXCLUDED_INTERNAL_DOMAINS = Object\.freeze\(\[[\s\S]*?\]\)/gu, '')
+}
+
 /** Build the Chrome Web Store production extension folder without touching extension/. */
 export function buildProdExtension(options = {}) {
   const origin = validateOrigin(options.origin ?? DEFAULT_ORIGIN)
@@ -125,7 +129,7 @@ export function buildProdExtension(options = {}) {
   const bridgeOutput = bridgeSource.replace(allowedPattern, `const ALLOWED_APP_ORIGINS = Object.freeze(['${origin}'])`)
 
   assertNoLoopback('manifest.json', manifestOutput)
-  assertNoLoopback('bridge-core.js', nonCommentLines(bridgeOutput))
+  assertNoLoopback('bridge-core.js', nonCommentLines(withoutExcludedInternalDomains(bridgeOutput)))
 
   const sandbox = {}
   const core = new Function('globalThis', 'self', `${bridgeOutput}\nreturn globalThis.DshMcpBridgeCore`)(sandbox, sandbox)

@@ -247,6 +247,7 @@ interface MockMcpRequest {
   path: string
   auth: string | undefined
   cookie: string | undefined
+  origin: string | undefined
   rpc: string | undefined
 }
 
@@ -256,7 +257,9 @@ interface MockMcpServer {
   close(): Promise<void>
 }
 
-async function startMockMcpServer(options: { cors: boolean; token: string; sseToolsCall?: boolean; sseInitialize?: boolean }): Promise<MockMcpServer> {
+async function startMockMcpServer(options: {
+  cors: boolean; token: string; sseToolsCall?: boolean; sseInitialize?: boolean; sameOriginRedirect?: boolean
+}): Promise<MockMcpServer> {
   const requests: MockMcpRequest[] = []
   const corsHeaders: Record<string, string> = options.cors
     ? {
@@ -287,9 +290,15 @@ async function startMockMcpServer(options: { cors: boolean; token: string; sseTo
       try { parsed = JSON.parse(body) as typeof parsed } catch { parsed = {} }
       const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
       const cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
-      requests.push({ method: req.method ?? 'GET', path: req.url ?? '/', auth, cookie, rpc: parsed.method })
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined
+      requests.push({ method: req.method ?? 'GET', path: req.url ?? '/', auth, cookie, origin, rpc: parsed.method })
       if (req.method === 'OPTIONS') {
         res.writeHead(204, corsHeaders)
+        res.end()
+        return
+      }
+      if (options.sameOriginRedirect === true && req.url === '/mcp') {
+        res.writeHead(307, { ...corsHeaders, location: '/mcp/' })
         res.end()
         return
       }
@@ -1062,7 +1071,7 @@ test('1. boots the real dsh UI with zero login, auto default workspace, verified
     ['/apple-touch-icon.png', 'image/png'],
     ['/skills/pstack/sharpen-demo.webp', 'image/webp'],
     ['/skills/humanizer/humanizer-demo.webp', 'image/webp'],
-    ['/downloads/miuagent-companion-v0.1.1.zip', 'zip'],
+    ['/downloads/miuagent-companion-v0.1.2.zip', 'zip'],
   ] as const) {
     const res = await fetch(`${BASE_URL}${assetPath}`)
     expect(res.status, assetPath).toBe(200)
@@ -2221,7 +2230,23 @@ test('14. direct remote MCP uses Origin-bound vault refs, survives reload, and r
 })
 
 test('15. real MV3 companion extension bridges a no-CORS remote MCP server without gateway proxying', async () => {
-  const extendedServer = await startMockMcpServer({ cors: false, token: 'ext-secret-789', sseInitialize: true, sseToolsCall: true })
+  const extendedServer = await startMockMcpServer({
+    cors: false, token: 'ext-secret-789', sseInitialize: true, sseToolsCall: true, sameOriginRedirect: true,
+  })
+  const crossOriginTarget = new URL(extendedServer.url).origin
+  const crossRequests: string[] = []
+  const crossRedirectServer = createServer((req, res) => {
+    crossRequests.push(req.url ?? '/')
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(307, { location: `${crossOriginTarget}/mcp` })
+      res.end()
+    })
+  })
+  await new Promise<void>(resolvePromise => { crossRedirectServer.listen(0, '127.0.0.1', resolvePromise) })
+  const crossAddress = crossRedirectServer.address()
+  if (crossAddress === null || typeof crossAddress === 'string') throw new Error('cross-origin redirect server did not bind')
+  const crossRedirectUrl = `http://127.0.0.1:${crossAddress.port}/mcp`
   const extensionPath = resolve(ROOT, 'extension')
   const userDataDir = mkdtempSync(join(tmpdir(), 'dsh-web-extension-'))
   let extContext: BrowserContext | undefined
@@ -2242,25 +2267,49 @@ test('15. real MV3 companion extension bridges a no-CORS remote MCP server witho
 
     await bootAutoWorkspace(extPage)
     // The page's startup ping/pong detects the content script before connecting the Host Worker.
-    const pong = await extPage.evaluate(() => new Promise<boolean>((resolvePromise) => {
+    const pongVersion = await extPage.evaluate(() => new Promise<string | null>((resolvePromise) => {
       const id = `e2e-ping-${String(Date.now())}`
       const listener = (event: MessageEvent): void => {
         const data = event.data as Record<string, unknown> | null
         if (data?.channel === 'dsh-web-mcp-bridge' && data?.source === 'dsh-web-extension'
           && data?.type === 'pong' && data?.id === id) {
           window.removeEventListener('message', listener)
-          resolvePromise(true)
+          resolvePromise(typeof data.version === 'string' ? data.version : null)
         }
       }
       window.addEventListener('message', listener)
       window.postMessage({ channel: 'dsh-web-mcp-bridge', source: 'dsh-web-page', type: 'ping', id }, window.location.origin)
-      setTimeout(() => { window.removeEventListener('message', listener); resolvePromise(false) }, 2000)
+      setTimeout(() => { window.removeEventListener('message', listener); resolvePromise(null) }, 2000)
     }))
-    expect(pong).toBe(true)
+    expect(pongVersion).toBe('0.1.2')
+
+    // Extension service worker installed the scoped DNR session rule and supports regex filters.
+    await expect.poll(() => extContext!.serviceWorkers().some(worker => worker.url().startsWith('chrome-extension://')), { timeout: 20_000 })
+      .toBe(true)
+    const extensionWorker = extContext.serviceWorkers().find(worker => worker.url().startsWith('chrome-extension://'))!
+    const dnrState = await extensionWorker.evaluate(async () => {
+      const api = (globalThis as unknown as { chrome?: { declarativeNetRequest?: {
+        isRegexSupported?: (options: { regex: string; isCaseSensitive?: boolean }) => Promise<{ isSupported: boolean }>
+        getSessionRules?: () => Promise<Array<{ id: number }>>
+      } } }).chrome?.declarativeNetRequest
+      if (api === undefined) return { hasApi: false, regexSupported: false, ruleIds: [] as number[] }
+      const supported = api.isRegexSupported === undefined
+        ? undefined
+        : await api.isRegexSupported({ regex: '^https://example\\.com', isCaseSensitive: false })
+      const rules = api.getSessionRules === undefined ? [] : await api.getSessionRules()
+      return { hasApi: true, regexSupported: supported?.isSupported === true, ruleIds: rules.map(rule => rule.id) }
+    })
+    expect(dnrState.hasApi).toBe(true)
+    expect(dnrState.regexSupported).toBe(true)
+    expect(dnrState.ruleIds).toContain(1)
 
     await addMcpServerViaUi(extPage, 'extdemo', extendedServer.url, 'ext-secret-789')
     await expect.poll(() => extendedServer.requests.some(request => request.rpc === 'initialize'
       && request.auth === 'Bearer ext-secret-789'), { timeout: 30_000 }).toBe(true)
+    expect(extendedServer.requests.some(request => request.path === '/mcp/'
+      && request.rpc === 'initialize' && request.auth === 'Bearer ext-secret-789')).toBe(true)
+    expect(extendedServer.requests.some(request =>
+      typeof request.origin === 'string' && request.origin.startsWith('chrome-extension://'))).toBe(true)
 
     // Explicit probe over SSE initialize/tools-list (first event then EOF) must
     // cancel cleanly without leaking late dsh-web:* frames into the worker tunnel.
@@ -2279,10 +2328,25 @@ test('15. real MV3 companion extension bridges a no-CORS remote MCP server witho
     await expect(extPage.getByText('MCP echo: extension-hello', { exact: false }).last()).toBeVisible({ timeout: 60_000 })
     expect(extendedServer.requests.some(request => request.rpc === 'tools/call')).toBe(true)
     expect(extendedServer.requests.every(request => request.cookie === undefined)).toBe(true)
+
+    // Strict same-origin only: a cross-origin 307 redirect is rejected without contacting its target.
+    const requestsBeforeCrossOrigin = extendedServer.requests.length
+    await addMcpServerViaUi(extPage, 'extcross', crossRedirectUrl, 'ext-secret-789')
+    await extPage.getByRole('button', { name: 'Settings for extcross' }).click()
+    const crossDetail = extPage.locator('[data-custom-server-page="extcross"]')
+    await expect(crossDetail).toBeVisible({ timeout: 20_000 })
+    await crossDetail.getByRole('button', { name: 'Test connection' }).click()
+    const crossFailed = extPage.getByText(/Test failed:/)
+    await expect(crossFailed).toBeVisible({ timeout: 60_000 })
+    await expect(crossFailed).toContainText(/cross-origin redirect/i)
+    expect(crossRequests[0]).toBe('/mcp')
+    expect(extendedServer.requests.length).toBe(requestsBeforeCrossOrigin)
     expect(errors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
   } finally {
     await extContext?.close().catch(() => {})
     rmSync(userDataDir, { recursive: true, force: true })
+    crossRedirectServer.closeAllConnections?.()
+    await new Promise<void>(resolvePromise => { crossRedirectServer.close(() => resolvePromise()) })
     await extendedServer.close()
   }
 })
@@ -3900,6 +3964,95 @@ test('23. ?mcp= Remote MCP launch card connects via API Key and OAuth, reuses ex
     expect(launchErrors).toEqual([])
   } finally {
     await launchContext.close()
+  }
+
+  // 1b. No-extension 403 guidance links to the companion extension and offers copyable CORS/Origin text.
+  const forbiddenContext = await browser.newContext()
+  await forbiddenContext.route('https://mcp-403.example/**', async (route) => {
+    const method = route.request().method()
+    if (method === 'OPTIONS') {
+      await route.fulfill({
+        status: 204,
+        headers: {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+          'access-control-allow-headers': 'authorization, content-type, accept, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name',
+        },
+      })
+      return
+    }
+    await route.fulfill({
+      status: 403,
+      headers: { 'access-control-allow-origin': '*', 'content-type': 'text/plain' },
+      body: 'forbidden',
+    })
+  })
+  const forbiddenPage = await forbiddenContext.newPage()
+  const forbiddenErrors: string[] = []
+  forbiddenPage.on('pageerror', error => { forbiddenErrors.push(error.message) })
+  try {
+    await forbiddenPage.goto(`${APP_URL}?mcp=${encodeURIComponent('https://mcp-403.example/mcp')}`, { waitUntil: 'domcontentloaded' })
+    const forbiddenDialog = forbiddenPage.locator('[data-miuagent-mcp-launch="dialog"]')
+    await expect(forbiddenDialog).toBeVisible({ timeout: 15_000 })
+    await forbiddenPage.locator('[data-miuagent-mcp-launch="connect"]').click()
+    const forbiddenError = forbiddenPage.locator('[data-miuagent-mcp-launch="error"]')
+    await expect(forbiddenError).toContainText('Some remote MCP servers reject browser Origins with 403', { timeout: 30_000 })
+    const extensionLink = forbiddenPage.locator('[data-miuagent-mcp-launch="forbidden-extension-link"]')
+    await expect(extensionLink).toHaveAttribute('href', '/#extension')
+    await expect(extensionLink).toHaveAttribute('target', '_blank')
+    await expect(extensionLink).toHaveAttribute('rel', 'noopener noreferrer')
+    await expect(forbiddenPage.locator('[data-miuagent-mcp-launch="copy-cors"]')).toBeVisible()
+    expect(new URL(forbiddenPage.url()).searchParams.get('mcp')).toBe('https://mcp-403.example/mcp')
+    expect(forbiddenErrors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await forbiddenContext.close()
+  }
+
+  // 1c. Hidden WWW-Authenticate on bare 401 probes same-origin OAuth discovery and switches to OAuth.
+  const oauthFallbackContext = await browser.newContext()
+  await oauthFallbackContext.route('https://mcp-oauth-fallback.example/**', async (route) => {
+    const url = new URL(route.request().url())
+    if (route.request().method() === 'OPTIONS') {
+      await route.fulfill({
+        status: 204,
+        headers: {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+          'access-control-allow-headers': 'authorization, content-type, accept, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name',
+        },
+      })
+      return
+    }
+    if (url.pathname.includes('/.well-known/oauth-protected-resource')
+      || url.pathname.includes('/.well-known/oauth-authorization-server')) {
+      await route.fulfill({
+        status: 200,
+        headers: { 'access-control-allow-origin': '*', 'content-type': 'application/json' },
+        body: JSON.stringify({ authorization_servers: ['https://oauth-fallback-as.example'] }),
+      })
+      return
+    }
+    await route.fulfill({
+      status: 401,
+      headers: { 'access-control-allow-origin': '*', 'content-type': 'text/plain' },
+      body: 'unauthorized',
+    })
+  })
+  const oauthFallbackPage = await oauthFallbackContext.newPage()
+  const oauthFallbackErrors: string[] = []
+  oauthFallbackPage.on('pageerror', error => { oauthFallbackErrors.push(error.message) })
+  try {
+    await oauthFallbackPage.goto(`${APP_URL}?mcp=${encodeURIComponent('https://mcp-oauth-fallback.example/mcp')}`, { waitUntil: 'domcontentloaded' })
+    const oauthFallbackDialog = oauthFallbackPage.locator('[data-miuagent-mcp-launch="dialog"]')
+    await expect(oauthFallbackDialog).toBeVisible({ timeout: 15_000 })
+    await oauthFallbackPage.locator('[data-miuagent-mcp-launch="connect"]').click()
+    await expect(oauthFallbackPage.locator('[data-miuagent-mcp-launch="tab-oauth"]'))
+      .toHaveAttribute('data-active', 'true', { timeout: 30_000 })
+    await expect(oauthFallbackPage.locator('[data-miuagent-mcp-launch="oauth-highlight"]'))
+      .toContainText('requires OAuth sign-in')
+    expect(oauthFallbackErrors.filter(message => !message.includes('Failed to load resource'))).toEqual([])
+  } finally {
+    await oauthFallbackContext.close()
   }
 
   // 2. Unsafe public URL is rejected before any request and guides local development to Connectors.

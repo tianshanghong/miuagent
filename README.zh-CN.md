@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/74942a48-f204-4a47-a654-15b230ade262
 - **直接打开工作台：** [立即在线打开工作台（miuagent.com/app）→](https://miuagent.com/app)
 - **一键运行 GitHub Skill：** [了解 GitHub Skill 工作流](#一键运行-github-skill) · [试跑 invoice-pdf-extractor →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **25 秒中文演示（YouTube 镜像）：** [观看实机演示（youtu.be/LfG_lfEl8xc）→](https://youtu.be/LfG_lfEl8xc)
-- **伴生扩展：** [Chrome 应用商店一键安装](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [离线包（.zip）](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip)
+- **伴生扩展：** [Chrome 应用商店一键安装](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [离线包（.zip）](https://miuagent.com/downloads/miuagent-companion-v0.1.2.zip)
 - **源码与协议：** [GitHub（tianshanghong/miuagent）](https://github.com/tianshanghong/miuagent) · MIT
 
 <details>
@@ -96,7 +96,7 @@ https://github.com/user-attachments/assets/d214e360-f2ed-4b1a-8522-682384f8b4a9
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
 - **Chrome 应用商店（推荐）：** https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
-- **手动/离线下载（.zip）：** https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip
+- **手动/离线下载（.zip）：** https://miuagent.com/downloads/miuagent-companion-v0.1.2.zip
 - **源码审查：** [`extension/`](./extension)
 - **生产打包：** `npm run pack:extension -- --origin=https://<your-domain>`
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` 运行 **15 个 Vitest 测试文件 / 366 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **24 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 的单 Skill 与 GitHub Skill 合集流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、合集审查与顺序批量安装、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、浏览器原生 OAuth 2.1 + PKCE MCP 授权与刷新、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
+`npm test` 运行 **15 个 Vitest 测试文件 / 373 条单测**（网关、PDF 渲染器、OPFS、持久化、Shell/just-bash/zlib、浏览器终端/xterm 加载器、Pyodide 沙盒、MCP 桥接、品牌插件、Skill Runner 与运行时 polyfill）。`npm run test:e2e` 会在本地 Mock 上游上运行 **24 条 Playwright 端到端场景**，覆盖 Browser Skill Runner 的单 Skill 与 GitHub Skill 合集流程（同源 `/_skill/tree` 发现面 Mock、raw 数据面 Mock、合集审查与顺序批量安装、原生 VFS 技能注入、覆盖确认、错误态与临时模式）、浏览器原生 OAuth 2.1 + PKCE MCP 授权与刷新、右侧栏终端完整流程、完整 Bash Shell、离线 Python 包加载以及真实多页 PDF `document_render` 流程。
 
 提交改动前请确保以上三项检查全部通过。端到端套件使用隔离浏览器配置，覆盖真实 OPFS 持久化、落地页与重定向、零外链的离线包加载、PDF.js 懒加载与坏 PDF 处理、备份导出/恢复与伴生扩展桥接，并驱动 Browser Skill Runner 的离线 Mock 流程与浏览器零 `api.github.com` 请求。
 

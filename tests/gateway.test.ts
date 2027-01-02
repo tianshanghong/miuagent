@@ -1223,10 +1223,10 @@ describe('Cloudflare production entry, config and extension packaging', () => {
 
   it('serves downloads as 200 without forcing immutable caching in security headers', async () => {
     const headers = new Headers({ 'content-type': 'application/zip' })
-    applySecurityHeaders(headers, '/downloads/miuagent-companion-v0.1.1.zip')
+    applySecurityHeaders(headers, '/downloads/miuagent-companion-v0.1.2.zip')
     expect(headers.get('cache-control') ?? '').not.toContain('immutable')
     const zipResponse = await handleCloudflareRequest(
-      new Request('https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip'),
+      new Request('https://miuagent.com/downloads/miuagent-companion-v0.1.2.zip'),
       {
         ...cfBase,
         ASSETS: {

@@ -7,6 +7,7 @@
 import type { PageToWorkerFrame, WorkerToPageFrame } from '../shared/protocol.ts'
 
 export const MCP_BRIDGE_READY_TIMEOUT_MS = 80
+export const MCP_BRIDGE_MIN_ORIGIN_STRIP_VERSION = '0.1.2'
 export const MCP_BRIDGE_CHANNEL = 'dsh-web-mcp-bridge'
 export const MCP_BRIDGE_SOURCE_PAGE = 'dsh-web-page'
 export const MCP_BRIDGE_SOURCE_EXTENSION = 'dsh-web-extension'
@@ -19,6 +20,27 @@ export const MCP_BRIDGE_HEAD = 'head'
 export const MCP_BRIDGE_CHUNK = 'chunk'
 export const MCP_BRIDGE_END = 'end'
 export const MCP_BRIDGE_ERROR = 'error'
+
+export type McpExtensionBridgeState = 'none' | 'outdated' | 'current'
+
+/** Compare strict major.minor.patch versions without lexicographic pitfalls. */
+export function isVersionAtLeast(actual: string | undefined, min: string): boolean {
+  if (typeof actual !== 'string' || typeof min !== 'string') return false
+  const parse = (value: string): [number, number, number] | undefined => {
+    const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(value.trim())
+    if (match === null) return undefined
+    const parts = [Number(match[1]), Number(match[2]), Number(match[3])]
+    if (parts.some(part => !Number.isSafeInteger(part))) return undefined
+    return [parts[0] as number, parts[1] as number, parts[2] as number]
+  }
+  const left = parse(actual)
+  const right = parse(min)
+  if (left === undefined || right === undefined) return false
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return (left[index] as number) > (right[index] as number)
+  }
+  return true
+}
 
 export interface BridgeWindow {
   readonly location: { readonly origin: string }
@@ -44,6 +66,7 @@ export class McpPageBridge {
   private readonly readyTimeoutMs: number
   private readonly active = new Map<number, ActiveFetch>()
   private extensionAvailable = false
+  private detectedExtensionVersion: string | undefined
   private listenerAttached = false
   private disposed = false
   private nextPing = 0
@@ -57,6 +80,17 @@ export class McpPageBridge {
   /** Whether the companion extension answered the startup ping/pong. */
   get hasExtension(): boolean {
     return this.extensionAvailable
+  }
+
+  /** Version reported by the companion extension pong, when present. */
+  get extensionVersion(): string | undefined {
+    return this.detectedExtensionVersion
+  }
+
+  /** Deterministic extension compatibility state for launch-card guidance. */
+  get extensionState(): McpExtensionBridgeState {
+    if (!this.extensionAvailable) return 'none'
+    return isVersionAtLeast(this.detectedExtensionVersion, MCP_BRIDGE_MIN_ORIGIN_STRIP_VERSION) ? 'current' : 'outdated'
   }
 
   private attach(): void {
@@ -140,6 +174,7 @@ export class McpPageBridge {
    */
   async initialize(): Promise<boolean> {
     this.attach()
+    this.detectedExtensionVersion = undefined
     const pingId = `ping-${String(++this.nextPing)}`
     const pong = await new Promise<boolean>((resolve) => {
       let settled = false
@@ -151,10 +186,13 @@ export class McpPageBridge {
         resolve(value)
       }
       const onPong = (event: MessageEvent): void => {
+        if (event.origin !== this.window.location.origin) return
+        if (event.source !== undefined && event.source !== null && event.source !== (this.window as unknown)) return
         const data = event.data as Record<string, unknown> | null
         if (data === null || typeof data !== 'object') return
         if (data.channel !== MCP_BRIDGE_CHANNEL || data.source !== MCP_BRIDGE_SOURCE_EXTENSION) return
         if (data.type !== MCP_BRIDGE_PONG || data.id !== pingId) return
+        this.detectedExtensionVersion = typeof data.version === 'string' ? data.version.trim() : undefined
         finish(true)
       }
       const timer = setTimeout(() => { finish(false) }, this.readyTimeoutMs)

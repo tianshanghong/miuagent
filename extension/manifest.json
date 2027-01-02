@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "miuAgent Companion MCP Bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Connect miuAgent (DeepSeek Harness in your browser) to remote or local MCP servers that block browser CORS.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -23,6 +23,9 @@
       ],
       "run_at": "document_start"
     }
+  ],
+  "permissions": [
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "http://*/*",

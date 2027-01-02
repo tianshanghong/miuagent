@@ -267,7 +267,10 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
   const corsBlockedOrigins = new Set<string>()
   const derivedOAuthOrigins = new Map<string, Set<string>>()
   const harvestedResourceMetadataUrls = new Map<string, Set<string>>()
+  const oauthDiscoveryFallbackCache = new Map<string, boolean>()
   const MAX_DERIVED_OAUTH_ORIGINS = 8
+  const MAX_OAUTH_DISCOVERY_FALLBACK_CACHE = 32
+  const OAUTH_DISCOVERY_FALLBACK_TIMEOUT_MS = 2_500
   const pendingBridge = new Map<number, PendingBridge>()
   let bridgeSeq = 0
   const postToPage = deps.postToPage ?? deps.notify
@@ -292,6 +295,79 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
     if (urls.has(metadataUrl)) return
     if (urls.size >= MAX_DERIVED_OAUTH_ORIGINS) return
     urls.add(metadataUrl)
+  }
+
+  const cacheOAuthDiscoveryFallback = (origin: string, value: boolean): void => {
+    if (!oauthDiscoveryFallbackCache.has(origin) && oauthDiscoveryFallbackCache.size >= MAX_OAUTH_DISCOVERY_FALLBACK_CACHE) {
+      const oldest = oauthDiscoveryFallbackCache.keys().next().value
+      if (oldest !== undefined) oauthDiscoveryFallbackCache.delete(oldest)
+    }
+    oauthDiscoveryFallbackCache.set(origin, value)
+  }
+
+  const probeOAuthDiscoveryFallback = async (
+    nextUrl: URL,
+    viaBridge: boolean,
+    signal: AbortSignal | null | undefined,
+  ): Promise<boolean> => {
+    const cached = oauthDiscoveryFallbackCache.get(nextUrl.origin)
+    if (cached !== undefined) return cached
+    const pathSuffix = nextUrl.pathname.startsWith('/') ? nextUrl.pathname : `/${nextUrl.pathname}`
+    const urls: string[] = []
+    if (nextUrl.pathname !== '/') {
+      urls.push(`${nextUrl.origin}/.well-known/oauth-protected-resource${pathSuffix}`)
+    }
+    urls.push(`${nextUrl.origin}/.well-known/oauth-protected-resource`)
+    urls.push(`${nextUrl.origin}/.well-known/oauth-authorization-server`)
+    const controller = new AbortController()
+    const timer = setTimeout(() => { controller.abort() }, OAUTH_DISCOVERY_FALLBACK_TIMEOUT_MS)
+    const onOuterAbort = (): void => { controller.abort() }
+    signal?.addEventListener('abort', onOuterAbort, { once: true })
+    let found = false
+    try {
+      for (const url of urls) {
+        if (controller.signal.aborted) break
+        let response: Response
+        try {
+          if (viaBridge) {
+            response = await fetchViaBridge(url, 'GET', new Headers({ accept: 'application/json' }), null, controller.signal)
+          } else {
+            response = await originalFetch(url, {
+              method: 'GET',
+              headers: { accept: 'application/json' },
+              credentials: 'omit',
+              redirect: 'error',
+              signal: controller.signal,
+            })
+          }
+        } catch {
+          if (controller.signal.aborted) break
+          continue
+        }
+        if (!response.ok) {
+          try { await response.body?.cancel() } catch { /* already closed */ }
+          continue
+        }
+        const payload = await readBoundedJson(response)
+        try { await response.body?.cancel() } catch { /* already closed */ }
+        if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) continue
+        const fields = payload as Record<string, unknown>
+        const hasAuthorizationServer = Array.isArray(fields.authorization_servers)
+          && fields.authorization_servers.some(value =>
+            typeof value === 'string' && toAllowedOAuthOrigin(value) !== undefined)
+        const hasAuthorizationEndpoint = typeof fields.authorization_endpoint === 'string'
+          && toAllowedOAuthOrigin(fields.authorization_endpoint) !== undefined
+        if (hasAuthorizationServer || hasAuthorizationEndpoint) {
+          found = true
+          break
+        }
+      }
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onOuterAbort)
+      if (!signal?.aborted) cacheOAuthDiscoveryFallback(nextUrl.origin, found)
+    }
+    return found
   }
 
   const harvestOAuthResponse = async (
@@ -673,18 +749,23 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
       if (bodyInit instanceof URLSearchParams && !nextHeaders.has('content-type')) {
         nextHeaders.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
       }
-      const notifyMcpHttpStatus = (response: Response): void => {
+      const notifyMcpHttpStatus = async (response: Response, viaBridge: boolean): Promise<void> => {
         if (!isDirectMcpOrigin || isOAuthDiscoveryPath(nextUrl.pathname)) return
         if (response.status !== 401 && response.status !== 403 && response.status !== 404) return
         const wwwAuth = response.headers.get('www-authenticate') ?? ''
-        const oauthChallenge = response.status === 401 && extractResourceMetadataUrl(wwwAuth) !== undefined
+        let oauthChallenge = response.status === 401 && extractResourceMetadataUrl(wwwAuth) !== undefined
+        if (response.status === 401 && !oauthChallenge
+          && !nextHeaders.has('authorization') && !nextHeaders.has('x-api-key')
+          && !oauthOwners.includes(nextUrl.origin)) {
+          oauthChallenge = await probeOAuthDiscoveryFallback(nextUrl, viaBridge, signal)
+        }
         deps.notify({ t: 'dsh-web:mcp-http-status', origin: nextUrl.origin, status: response.status, oauthChallenge })
       }
       if (deps.isMcpBridgeAvailable?.() === true) {
         const body = await bodyToBase64(bodyInit)
         const response = await fetchViaBridge(nextUrl.href, method, nextHeaders, body, signal)
         await harvestOAuthResponse(response, nextUrl, method, activeOAuthOwners)
-        notifyMcpHttpStatus(response)
+        await notifyMcpHttpStatus(response, true)
         return response
       }
       // Direct transport from the Host Worker: never send ambient cookies and
@@ -700,7 +781,7 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
           redirect: 'error',
         })
         await harvestOAuthResponse(response, nextUrl, method, activeOAuthOwners)
-        notifyMcpHttpStatus(response)
+        await notifyMcpHttpStatus(response, false)
         if (corsBlockedOrigins.delete(nextUrl.origin)) {
           deps.notify({ t: 'dsh-web:mcp-cors-cleared', origin: nextUrl.origin })
         }
@@ -742,6 +823,9 @@ export function installFetchInterceptor(deps: FetchInterceptorDeps): FetchInterc
         if (active.has(origin)) continue
         corsBlockedOrigins.delete(origin)
         deps.notify({ t: 'dsh-web:mcp-cors-cleared', origin })
+      }
+      for (const origin of [...oauthDiscoveryFallbackCache.keys()]) {
+        if (!active.has(origin)) oauthDiscoveryFallbackCache.delete(origin)
       }
     },
   }

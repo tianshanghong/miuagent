@@ -1316,7 +1316,7 @@ describe('packed miuAgent brand assets', () => {
       for (const color of ['#EA4335', '#FBBC05', '#34A853', '#4285F4']) {
         expect(html).toContain(color)
       }
-      expect(html).toContain('/downloads/miuagent-companion-v0.1.1.zip')
+      expect(html).toContain('/downloads/miuagent-companion-v0.1.2.zip')
       expect(html).toContain('https://github.com/tianshanghong/miuagent')
       expect(html).toContain(sealPath)
       expect(html).toContain('/fonts/newsreader-latin-500-v1.woff2')
@@ -1345,7 +1345,7 @@ describe('packed miuAgent brand assets', () => {
         expect(onlineCount).toBeGreaterThanOrEqual(2)
         expect(onlineCount).toBeLessThanOrEqual(4)
       }
-      const downloadAnchor = /<a\b[^>]*href="\/downloads\/miuagent-companion-v0\.1\.1\.zip"[^>]*>/iu.exec(html)?.[0] ?? ''
+      const downloadAnchor = /<a\b[^>]*href="\/downloads\/miuagent-companion-v0\.1\.2\.zip"[^>]*>/iu.exec(html)?.[0] ?? ''
       expect(downloadAnchor).toMatch(/\bdownload\b/iu)
     }
     const enOrganization = jsonLdOrganizations.get('index.html')
@@ -1585,7 +1585,7 @@ describe('packed miuAgent brand assets', () => {
     expect(llms).toContain('https://miuagent.com/app')
     expect(llms).toContain('https://github.com/tianshanghong/miuagent')
     expect(llms).toContain('https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea')
-    expect(llms).toContain('https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip')
+    expect(llms).toContain('https://miuagent.com/downloads/miuagent-companion-v0.1.2.zip')
     expect(llms).toMatch(/\[[^\]]+\]\(https:\/\//u)
     expect(llms).toContain('/app?skill=')
     expect(llms).not.toContain('/app?gh=')

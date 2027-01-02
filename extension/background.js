@@ -4,6 +4,33 @@ importScripts('bridge-core.js')
 
 const core = self.DshMcpBridgeCore
 
+let originStripRulePromise
+
+function ensureOriginStripRule() {
+  const dnr = chrome.declarativeNetRequest
+  if (dnr === undefined || dnr === null || typeof dnr.updateSessionRules !== 'function') {
+    return Promise.resolve()
+  }
+  if (originStripRulePromise !== undefined) return originStripRulePromise
+  originStripRulePromise = Promise.resolve()
+    .then(() => dnr.updateSessionRules({
+      removeRuleIds: [core.ORIGIN_STRIP_RULE_ID],
+      addRules: [core.buildOriginStripRule(chrome.runtime.id)],
+    }))
+    .catch(() => {
+      originStripRulePromise = undefined
+    })
+  return originStripRulePromise
+}
+
+void ensureOriginStripRule()
+if (chrome.runtime.onInstalled?.addListener) {
+  chrome.runtime.onInstalled.addListener(() => { void ensureOriginStripRule() })
+}
+if (chrome.runtime.onStartup?.addListener) {
+  chrome.runtime.onStartup.addListener(() => { void ensureOriginStripRule() })
+}
+
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'dsh-mcp-bridge') return
   if (!core.isAllowedAppSender(port.sender, chrome.runtime.id, core.ALLOWED_APP_ORIGINS)) {
@@ -56,19 +83,66 @@ chrome.runtime.onConnect.addListener((port) => {
     const controller = new AbortController()
     active.set(id, { controller })
     try {
+      await ensureOriginStripRule()
+      if (active.get(id) === undefined) return
       const headers = new Headers()
       for (const [name, value] of validated.headers) headers.append(name, value)
-      const init = {
-        method: validated.method,
-        headers,
-        credentials: 'omit',
-        redirect: 'error',
-        signal: controller.signal,
+      const bodyBytes = validated.bodyBase64 !== null && validated.bodyBase64 !== undefined
+        ? core.base64ToBytes(validated.bodyBase64)
+        : undefined
+      let currentUrl = validated.url
+      let redirects = 0
+      let opaqueFallback = false
+      let response
+      for (;;) {
+        if (active.get(id) === undefined) return
+        const init = {
+          method: validated.method,
+          headers,
+          credentials: 'omit',
+          redirect: 'manual',
+          signal: controller.signal,
+        }
+        if (bodyBytes !== undefined) init.body = bodyBytes
+        response = await fetch(currentUrl, init)
+        if (response.type === 'opaqueredirect') {
+          // Chromium hides 3xx status/Location on manual redirects from extension workers.
+          // Only a same-origin trailing-slash retry is safe to infer without following cross-origin.
+          if (redirects >= core.MAX_SAME_ORIGIN_REDIRECTS) {
+            throw new Error('Refusing more than ' + String(core.MAX_SAME_ORIGIN_REDIRECTS) + ' same-origin redirects')
+          }
+          let slashUrl
+          try {
+            const parsed = new URL(currentUrl)
+            if (parsed.pathname.endsWith('/')) throw new Error('already trailing slash')
+            parsed.pathname = parsed.pathname + '/'
+            slashUrl = parsed.href
+          } catch {
+            throw new Error('Refusing cross-origin redirect or unsupported opaque redirect from ' + currentUrl)
+          }
+          opaqueFallback = true
+          redirects += 1
+          currentUrl = slashUrl
+          continue
+        }
+        if (response.status >= 300 && response.status <= 399) {
+          if (redirects >= core.MAX_SAME_ORIGIN_REDIRECTS) {
+            try { await response.body?.cancel() } catch { /* already closed */ }
+            throw new Error('Refusing more than ' + String(core.MAX_SAME_ORIGIN_REDIRECTS) + ' same-origin redirects')
+          }
+          const resolved = core.resolveSafeSameOriginRedirect(currentUrl, response.status, response.headers.get('location'))
+          try { await response.body?.cancel() } catch { /* already closed */ }
+          if (!resolved.ok) throw new Error(resolved.error)
+          redirects += 1
+          currentUrl = resolved.url
+          continue
+        }
+        if (opaqueFallback && (response.status === 404 || response.status === 405)) {
+          try { await response.body?.cancel() } catch { /* already closed */ }
+          throw new Error('Refusing cross-origin redirect or unsupported opaque redirect from ' + validated.url)
+        }
+        break
       }
-      if (validated.bodyBase64 !== null && validated.bodyBase64 !== undefined) {
-        init.body = core.base64ToBytes(validated.bodyBase64)
-      }
-      const response = await fetch(validated.url, init)
       if (active.get(id) !== undefined) {
         port.postMessage({
           type: 'head',

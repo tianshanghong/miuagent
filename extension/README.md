@@ -37,12 +37,18 @@ would let any website bypass CORS.
 3. Reload the miuAgent tab. The page performs an **80ms startup ping/pong** with
    the content script before connecting the Host Worker.
 
-There is **no toolbar popup** and no `permissions` entry in `manifest.json`.
-The extension only requests `host_permissions` for `http://*/*` and
-`https://*/*` so its background service worker can fetch configured MCP
-endpoints; the content script verifies that page messages originate from the
-same page origin. `chrome.runtime.onConnect` additionally validates every port
-with `isAllowedAppSender(port.sender, chrome.runtime.id, ALLOWED_APP_ORIGINS)`
+There is **no toolbar popup**. The extension requests `host_permissions` for
+`http://*/*` and `https://*/*` so its background service worker can fetch
+configured MCP endpoints, plus `declarativeNetRequestWithHostAccess` in
+**v0.1.2** (reusing the existing host permissions, with no additional install
+warning). That permission powers one extension-scoped session rule that removes
+`Origin` and `Sec-Fetch-Site` **only** from this extension's own public HTTPS
+FQDN requests; it never touches normal web tabs, plain `http://`, localhost,
+IP literals, or internal domains. The background service worker follows at most
+**2** strictly same-origin `307`/`308` redirects and rejects cross-origin or
+other redirects. The content script verifies that page messages originate from
+the same page origin. `chrome.runtime.onConnect` additionally validates every
+port with `isAllowedAppSender(port.sender, chrome.runtime.id, ALLOWED_APP_ORIGINS)`
 and disconnects immediately unless the extension id matches and `sender.url`
 origin is in the built-in application origin allowlist.
 
@@ -64,6 +70,7 @@ origin is in the built-in application origin allowlist.
 - **HTTP/HTTPS only:** non-http(s) URL schemes are rejected.
 - **Methods allowlist:** only `GET`, `POST`, `DELETE`, and `HEAD`.
 - **Credential hygiene:** background fetches always use **`credentials: 'omit'`**
-  and **`redirect: 'error'`**.
+  and manual redirects limited to at most 2 strictly same-origin `307`/`308`
+  responses.
 - **Abort cleanup:** aborting a request aborts its `AbortController`, removes it
   from the active map, and disconnects/closes the port on disconnect or abort.

@@ -358,6 +358,7 @@ if (initialMcpRaw !== '') {
       })
     }
     const controller = new Controller({
+      getBridgeState: () => mcpBridge.extensionState,
       env: {
         search: window.location.search,
         getLocale: () => uiLocale.getLocale(),

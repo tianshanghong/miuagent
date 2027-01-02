@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/1dbd8b2b-9aa7-46ff-b69f-f230f76bb269
 - **Direct Workspace:** [Launch DeepSeek Harness Online (`miuagent.com/app`) →](https://miuagent.com/app)
 - **Run a GitHub Skill:** [How GitHub Skills work](#run-any-github-skill-in-one-click) · [Try invoice-pdf-extractor →](https://miuagent.com/app?skill=tianshanghong/miuagent/main/skills/invoice-pdf-extractor)
 - **26s Live Demo (YouTube mirror):** [Watch on YouTube (`youtu.be/i_ubWpl35JY`) →](https://youtu.be/i_ubWpl35JY)
-- **Companion Extension:** [Install from Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [Manual .zip](https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip)
+- **Companion Extension:** [Install from Chrome Web Store](https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea) · [Manual .zip](https://miuagent.com/downloads/miuagent-companion-v0.1.2.zip)
 - **Source & License:** [GitHub (`tianshanghong/miuagent`)](https://github.com/tianshanghong/miuagent) · MIT
 
 <details>
@@ -96,7 +96,7 @@ Most remote MCP servers with proper CORS headers—including OAuth 2.1 + PKCE se
 <a href="https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea"><img src="./public/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="206" height="58" /></a>
 
 - **Chrome Web Store (recommended):** https://chromewebstore.google.com/detail/miuagent-companion-mcp-br/ohhndoojkohppcbicnhpbdapkpcdagea
-- **Manual / offline download (.zip):** https://miuagent.com/downloads/miuagent-companion-v0.1.1.zip
+- **Manual / offline download (.zip):** https://miuagent.com/downloads/miuagent-companion-v0.1.2.zip
 - **Source review:** [`extension/`](./extension)
 - **Production packaging:** `npm run pack:extension -- --origin=https://<your-domain>`
 
@@ -170,7 +170,7 @@ npm run test:e2e
 npx tsc --noEmit
 ```
 
-`npm test` runs **15 Vitest files / 366 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **24 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow for single skills and GitHub Skill collections (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, collection review and sequential batch install, native VFS skill injection, overwrite, errors, ephemeral mode), browser-native OAuth 2.1 + PKCE MCP authorization and refresh, right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
+`npm test` runs **15 Vitest files / 373 unit tests** (gateway, PDF renderer, OPFS, persistence, shell/just-bash/zlib, browser terminal/xterm loader, Pyodide sandbox, MCP bridge, branding, Skill Runner, and runtime polyfills). `npm run test:e2e` runs **24 Playwright browser scenarios** against a local mock upstream, covering the Browser Skill Runner flow for single skills and GitHub Skill collections (same-origin `/_skill/tree` discovery mocks, raw data-plane mocks, collection review and sequential batch install, native VFS skill injection, overwrite, errors, ephemeral mode), browser-native OAuth 2.1 + PKCE MCP authorization and refresh, right-sidebar terminal, full Bash shell, offline Python package loading, and real multi-page `document_render` PDF rendering.
 
 Before opening a pull request, run all three checks above. The end-to-end suite uses an isolated browser profile, exercises real OPFS persistence, checks the landing pages and redirects, verifies offline package loading with zero external requests, exercises PDF.js lazy loading and broken-PDF handling, verifies backup export/restore plus the companion extension bridge, and drives the Browser Skill Runner with zero browser `api.github.com` requests.
 
